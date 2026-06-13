@@ -4,14 +4,33 @@
 // 本 crate 是 zlstack 的 v1 ABI 契约。
 // 上游（zlstack, zlstack-sdk, zlcore）必须通过本 crate 共享类型与句柄编码。
 // 下游（C-FFI 用户）通过 include/zstack_abi.h 包含本契约。
+//
+// =========================================================================
+// P1 架构决策 / Architecture Decisions
+//
+// Handle: 唯一真相源是 zabi.Handle（64-bit 编码），下游通过 zabi.Handle 共享。
+//         允许的"领域别名"是 type alias（如 ConnHandle = u64），不允许再定义
+//         新的 Handle 结构体。
+//
+// Error:  唯一真相源是 zabi.Error（C ABI 兼容 enum(c_int)）。
+//         下游模块若需要"领域错误名"应通过 type alias（pub const X = zabi.Error）
+//         或 v1 ABI 函数（fromZigError）映射，不允许再定义平行的 Error 枚举。
+//
+// Config: zabi.Config 是 C ABI 兼容的 extern struct（runtime 配置）。
+//         不同的 Config 结构体（TOML 加载、KV 抽象、HTTP server 配置等）属于
+//         不同抽象层，**不是** zabi.Config 的镜像。它们应使用领域名
+//         （如 ZlstackConfig / AppConfig / ServerConfig）以避免歧义。
+// =========================================================================
 
 const std = @import("std");
 const builtin = @import("builtin");
+const testing = std.testing;
 
 pub const handle = @import("handle.zig");
 pub const error_mod = @import("error.zig");
 pub const event = @import("event.zig");
 pub const config = @import("config.zig");
+pub const metadata = @import("metadata.zig");
 
 // 重新导出常用类型
 pub const Handle = handle.Handle;
@@ -20,6 +39,7 @@ pub const Error = error_mod.Error;
 pub const Event = event.Event;
 pub const EventType = event.EventType;
 pub const Config = config.Config;
+// pub const Capability = metadata.Capability;  // 任务 2 添加
 
 test "lib re-exports all v1 types" {
     _ = Handle;
@@ -28,6 +48,7 @@ test "lib re-exports all v1 types" {
     _ = Event;
     _ = EventType;
     _ = Config;
+    _ = metadata;
 }
 
 // ============================================================================
@@ -75,4 +96,65 @@ test "drift: Handle encoding is wire-stable" {
     //   bit 48-63: 0xABCD
     const expected: u64 = (@as(u64, 0xABCD) << 48) | 0x12346;
     try std.testing.expectEqual(expected, h);
+}
+
+// ============================================================================
+// P1 验证：Handle/Error/Config 三大类型契约
+// 防止未来再有"镜像类型"破坏单一真相源
+// ============================================================================
+
+test "P1 Handle: encode/decode 双向往返" {
+    // 各种边界：listener/conn, shard=0, shard=0xFFFF, local_id=0
+    const cases = [_]struct { typ: Type, local: u64, shard: u16 }{
+        .{ .typ = .conn, .local = 0, .shard = 0 },
+        .{ .typ = .conn, .local = 0xFFFFFFFFFF, .shard = 0xFFFF },
+        .{ .typ = .listener, .local = 42, .shard = 7 },
+    };
+    for (cases) |c| {
+        const h = Handle.encode(c.typ, c.local, c.shard);
+        try testing.expectEqual(c.typ, Handle.decodeType(h));
+        try testing.expectEqual(c.shard, Handle.decodeShard(h));
+        try testing.expectEqual(c.local, Handle.decodeLocalId(h));
+        try testing.expect(Handle.isValid(h));
+    }
+}
+
+test "P1 Error: 全部错误码为 c_int 且值永不复用" {
+    // v1 契约：所有错误码 = c_int，且值必须稳定
+    try testing.expectEqual(@as(c_int, 0), @intFromEnum(Error.SUCCESS));
+    try testing.expectEqual(@as(c_int, -1), @intFromEnum(Error.WOULD_BLOCK));
+    try testing.expectEqual(@as(c_int, -2), @intFromEnum(Error.BAD_FD));
+    try testing.expectEqual(@as(c_int, -3), @intFromEnum(Error.NO_MEMORY));
+    try testing.expectEqual(@as(c_int, -4), @intFromEnum(Error.INVALID));
+    try testing.expectEqual(@as(c_int, -5), @intFromEnum(Error.NOT_SUPPORTED));
+    try testing.expectEqual(@as(c_int, -6), @intFromEnum(Error.BACKEND_UNAVAILABLE));
+    try testing.expectEqual(@as(c_int, -99), @intFromEnum(Error.UNKNOWN));
+    // sizeof 与 c_int 一致
+    try testing.expectEqual(@sizeOf(c_int), @sizeOf(Error));
+}
+
+test "P1 Error: fromZigError 覆盖已知 + 兜底" {
+    try testing.expectEqual(Error.WOULD_BLOCK, Error.fromZigError(error.WouldBlock));
+    try testing.expectEqual(Error.BAD_FD, Error.fromZigError(error.BadFd));
+    try testing.expectEqual(Error.NO_MEMORY, Error.fromZigError(error.OutOfMemory));
+    try testing.expectEqual(Error.INVALID, Error.fromZigError(error.InvalidArgument));
+    try testing.expectEqual(Error.NOT_SUPPORTED, Error.fromZigError(error.NotSupported));
+    try testing.expectEqual(Error.BACKEND_UNAVAILABLE, Error.fromZigError(error.BackendUnavailable));
+    // 未知错误 → UNKNOWN 兜底（值 -99，永不复用）
+    try testing.expectEqual(Error.UNKNOWN, Error.fromZigError(error.ConnectionResetByPeer));
+}
+
+test "P1 Config: 56 字节 C ABI 布局，append-only" {
+    // 总大小 56 字节（2+2+4+4+4+4+4=24, + 32 保留 = 56）
+    try testing.expectEqual(@as(usize, 56), @sizeOf(Config));
+    // 字段顺序（与 C 头一致）
+    try testing.expectEqual(@as(usize, 0), @offsetOf(Config, "workers"));
+    try testing.expectEqual(@as(usize, 2), @offsetOf(Config, "port"));
+    try testing.expectEqual(@as(usize, 4), @offsetOf(Config, "max_connections"));
+    try testing.expectEqual(@as(usize, 8), @offsetOf(Config, "buffer_size"));
+    try testing.expectEqual(@as(usize, 12), @offsetOf(Config, "rx_batch_size"));
+    try testing.expectEqual(@as(usize, 16), @offsetOf(Config, "tx_batch_size"));
+    try testing.expectEqual(@as(usize, 20), @offsetOf(Config, "close_timeout_ms"));
+    // reserved 区域（32 字节 = 4×u64）必须以 8 字节对齐
+    try testing.expectEqual(@as(usize, 24), @offsetOf(Config, "reserved"));
 }
