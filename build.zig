@@ -38,4 +38,21 @@ pub fn build(b: *std.Build) void {
 
     // drift check 集成到 test 中（同一个 module，不走 exe 路径）
     // 这样 zig build test 既跑单元测试也跑 drift check
+
+    // C 端 ABI Metadata smoke test
+    const c_metadata_mod = b.createModule(.{
+        .root_source_file = b.path("tests/c_abi_metadata.c"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    // 链接 zlstack-abi 静态库（获取 zl_abi_version / zl_capabilities 符号）
+    c_metadata_mod.linkLibrary(lib);
+    const c_metadata_test = b.addTest(.{
+        .root_module = c_metadata_mod,
+    });
+    const run_c_metadata = b.addRunArtifact(c_metadata_test);
+    const c_metadata_step = b.step("test-c", "Run C ABI Metadata smoke test");
+    c_metadata_step.dependOn(&run_c_metadata.step);
+    test_step.dependOn(&run_c_metadata.step);
 }
