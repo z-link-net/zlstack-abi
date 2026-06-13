@@ -27,6 +27,24 @@ pub const Error = enum(c_int) {
     BACKEND_UNAVAILABLE = -6,
     /// 未知错误（兜底）
     UNKNOWN = -99,
+
+    /// 将 Zig `anyerror` 映射到 v1 ABI 错误码
+    ///
+    /// 映射规则：
+    /// - 命中已知变体 → 返回对应 v1 错误码
+    /// - 命中 OutOfMemory → NO_MEMORY
+    /// - 其他错误 → UNKNOWN（兜底，不重新分配值）
+    ///
+    /// 这确保 v1 ABI 错误码单一真相源，不再有镜像枚举（如 ZlResult）。
+    pub fn fromZigError(err: anyerror) Error {
+        if (err == error.WouldBlock) return .WOULD_BLOCK;
+        if (err == error.BadFd) return .BAD_FD;
+        if (err == error.OutOfMemory) return .NO_MEMORY;
+        if (err == error.InvalidArgument) return .INVALID;
+        if (err == error.NotSupported) return .NOT_SUPPORTED;
+        if (err == error.BackendUnavailable) return .BACKEND_UNAVAILABLE;
+        return .UNKNOWN;
+    }
 };
 
 /// C 兼容类型别名

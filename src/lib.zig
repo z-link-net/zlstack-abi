@@ -39,7 +39,7 @@ pub const Error = error_mod.Error;
 pub const Event = event.Event;
 pub const EventType = event.EventType;
 pub const Config = config.Config;
-// pub const Capability = metadata.Capability;  // 任务 2 添加
+pub const Capability = metadata.Capability;
 
 test "lib re-exports all v1 types" {
     _ = Handle;
@@ -49,6 +49,7 @@ test "lib re-exports all v1 types" {
     _ = EventType;
     _ = Config;
     _ = metadata;
+    _ = Capability;
 }
 
 // ============================================================================
