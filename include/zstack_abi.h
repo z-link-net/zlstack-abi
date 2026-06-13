@@ -29,6 +29,55 @@ extern "C" {
 #endif
 
 /* ============================================================================
+ * ABI Metadata (P3, v1)
+ *
+ * v1 ABI 协商接口（预留）：
+ *   - zl_abi_version:    输出语义化 semver 版本号 (major/minor/patch)
+ *   - zl_capabilities:   返回 64 位能力位掩码
+ *
+ * v1 实现状态：
+ *   - version: 硬编码 (0, 1, 0)，与 build.zig.zon 同步
+ *   - capabilities: stub — 永远返回 0（runtime 启动后填实，v1.1 待办）
+ * ============================================================================ */
+
+/* v1 ABI 版本号（与 build.zig.zon 同步） */
+#define ZLSTACK_ABI_VERSION_MAJOR 0
+#define ZLSTACK_ABI_VERSION_MINOR 1
+#define ZLSTACK_ABI_VERSION_PATCH 0
+
+/* 能力位（按语义域分组，bit 位置一旦发布永不复用） */
+/* === 后端能力（bit 0-7） === */
+#define ZL_ABI_CAP_ZERO_COPY          (1ULL <<  0)  /* 零拷贝缓冲区 */
+#define ZL_ABI_CAP_AF_XDP             (1ULL <<  1)  /* AF_XDP 后端 */
+#define ZL_ABI_CAP_DPDK               (1ULL <<  2)  /* DPDK 后端 */
+#define ZL_ABI_CAP_TLS                (1ULL <<  3)  /* TLS/SSL */
+#define ZL_ABI_CAP_HTTP3_QUIC         (1ULL <<  4)  /* HTTP/3 / QUIC */
+/* bit 5-7: 保留（其他后端） */
+
+/* === 协议能力（bit 8-15） === */
+#define ZL_ABI_CAP_TCP_FAST_OPEN      (1ULL <<  8)  /* TCP 快速打开 */
+#define ZL_ABI_CAP_TCP_SACK           (1ULL <<  9)  /* TCP SACK */
+#define ZL_ABI_CAP_BATCH_SEND         (1ULL << 10)  /* 批量发送 */
+/* bit 11-15: 保留（其他协议选项） */
+
+/* === 高级优化（bit 16-23） === */
+/* bit 16-23: 保留 */
+
+/* === ABI 内部（bit 24-31） === */
+/* bit 24-31: ABI 内部使用 */
+
+/* === 用户/扩展自定义（bit 32-63） === */
+/* bit 32-63: 用户/扩展自定义 */
+
+/* === 函数声明 === */
+
+/* 输出 ABI 版本号到 out_* 指针（任一可为 NULL） */
+void zl_abi_version(uint32_t* out_major, uint32_t* out_minor, uint32_t* out_patch);
+
+/* 返回能力位掩码（v1 stub 全部返回 0） */
+uint64_t zl_capabilities(void);
+
+/* ============================================================================
  * Error Codes
  *
  * - 0 是 SUCCESS
