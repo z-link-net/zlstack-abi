@@ -44,6 +44,63 @@ pub const Capability = enum(c_ulonglong) {
 };
 
 // ============================================================================
+// P3 测试：zl_abi_version 输出参数行为
+// ============================================================================
+
+test "P3 zl_abi_version: writes to all 3 out args" {
+    var major: u32 = 99;
+    var minor: u32 = 99;
+    var patch: u32 = 99;
+    zl_abi_version(&major, &minor, &patch);
+    try testing.expectEqual(version.major, major);
+    try testing.expectEqual(version.minor, minor);
+    try testing.expectEqual(version.patch, patch);
+}
+
+test "P3 zl_abi_version: tolerates null out args" {
+    // 全部传 null 不应 panic
+    zl_abi_version(null, null, null);
+    // 部分 null 也不应 panic
+    var major: u32 = 0;
+    zl_abi_version(&major, null, null);
+    try testing.expectEqual(version.major, major);
+}
+
+// ============================================================================
+// P3 测试：zl_capabilities v1 stub 行为
+// ============================================================================
+
+test "P3 zl_capabilities: v1 stub returns 0" {
+    try testing.expectEqual(@as(u64, 0), zl_capabilities());
+}
+
+// ============================================================================
+// P3 实现：2 个 C 入口点
+// ============================================================================
+
+/// 输出 ABI 版本号到 out_* 指针（任一可为 null）
+/// 调用方语义：
+///   - 传 null 表示不关心该段
+///   - 传非 null 指针必须可写
+/// v1 实现：硬编码常量
+pub export fn zl_abi_version(
+    out_major: ?*u32,
+    out_minor: ?*u32,
+    out_patch: ?*u32,
+) callconv(.c) void {
+    if (out_major) |p| p.* = version.major;
+    if (out_minor) |p| p.* = version.minor;
+    if (out_patch) |p| p.* = version.patch;
+}
+
+/// 返回能力位掩码
+/// v1: stub — 永远返回 0
+/// v1.1: runtime 启动后填实（需要 runtime 介入，超出 ABI 层职责）
+pub export fn zl_capabilities() callconv(.c) u64 {
+    return 0;
+}
+
+// ============================================================================
 // P3 测试：version 常量与 C 头 ZLSTACK_ABI_VERSION_* 同步
 // ============================================================================
 
