@@ -17,6 +17,14 @@
 const std = @import("std");
 const testing = std.testing;
 
+/// v1 ABI 版本号（单一真相源：build.zig.zon）
+/// **重要**：修改时必须同步更新 build.zig.zon 和 include/zstack_abi.h
+pub const version: std.SemanticVersion = .{
+    .major = 0,
+    .minor = 1,
+    .patch = 0,
+};
+
 /// 能力位（与 C 头 ZL_ABI_CAP_* 一一对应）
 /// v1 仅声明，不实现实际能力查询
 pub const Capability = enum(c_ulonglong) {
@@ -34,6 +42,22 @@ pub const Capability = enum(c_ulonglong) {
     pub const TCP_SACK:       @This() = @enumFromInt(@as(c_ulonglong, 1) << 9);
     pub const BATCH_SEND:     @This() = @enumFromInt(@as(c_ulonglong, 1) << 10);
 };
+
+// ============================================================================
+// P3 测试：version 常量与 C 头 ZLSTACK_ABI_VERSION_* 同步
+// ============================================================================
+
+test "P3 version: major = 0" {
+    try testing.expectEqual(@as(u32, 0), version.major);
+}
+
+test "P3 version: minor = 1" {
+    try testing.expectEqual(@as(u32, 1), version.minor);
+}
+
+test "P3 version: patch = 0" {
+    try testing.expectEqual(@as(u32, 0), version.patch);
+}
 
 // ============================================================================
 // P3 测试：Capability 位与 C 头 ZL_ABI_CAP_* 一一对应
