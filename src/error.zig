@@ -1,0 +1,65 @@
+// zlstack-abi/src/error.zig
+// zlstack 错误码（v1 ABI 契约）
+//
+// v1 规则：
+//   - 0 是 SUCCESS
+//   - 负数是错误码
+//   - 错误码值**永不复用**：deprecated 错误保留值，不重新分配
+//   - 任何扩展必须 append，绝不修改已有值
+
+const std = @import("std");
+const testing = std.testing;
+
+pub const Error = enum(c_int) {
+    /// 操作成功
+    SUCCESS = 0,
+    /// 操作会阻塞，需重试
+    WOULD_BLOCK = -1,
+    /// 非法 fd/handle
+    BAD_FD = -2,
+    /// 内存不足
+    NO_MEMORY = -3,
+    /// 参数无效
+    INVALID = -4,
+    /// 操作不支持
+    NOT_SUPPORTED = -5,
+    /// 后端不可用
+    BACKEND_UNAVAILABLE = -6,
+    /// 未知错误（兜底）
+    UNKNOWN = -99,
+};
+
+/// C 兼容类型别名
+pub const code_t = c_int;
+
+test "SUCCESS is 0 (matches ZLSTACK_SUCCESS macro)" {
+    try testing.expectEqual(@as(c_int, 0), @intFromEnum(Error.SUCCESS));
+}
+
+test "WOULD_BLOCK is -1 (matches ZLSTACK_ERROR_WOULD_BLOCK)" {
+    try testing.expectEqual(@as(c_int, -1), @intFromEnum(Error.WOULD_BLOCK));
+}
+
+test "BAD_FD is -2 (matches ZLSTACK_ERROR_BAD_FD)" {
+    try testing.expectEqual(@as(c_int, -2), @intFromEnum(Error.BAD_FD));
+}
+
+test "all v1 error codes match C ABI values" {
+    const cases = .{
+        .{ Error.SUCCESS, @as(c_int, 0) },
+        .{ Error.WOULD_BLOCK, @as(c_int, -1) },
+        .{ Error.BAD_FD, @as(c_int, -2) },
+        .{ Error.NO_MEMORY, @as(c_int, -3) },
+        .{ Error.INVALID, @as(c_int, -4) },
+        .{ Error.NOT_SUPPORTED, @as(c_int, -5) },
+        .{ Error.BACKEND_UNAVAILABLE, @as(c_int, -6) },
+        .{ Error.UNKNOWN, @as(c_int, -99) },
+    };
+    inline for (cases) |c| {
+        try testing.expectEqual(c[1], @intFromEnum(c[0]));
+    }
+}
+
+test "Error is c_int sized (matches C enum)" {
+    try testing.expectEqual(@as(usize, @sizeOf(c_int)), @sizeOf(Error));
+}
