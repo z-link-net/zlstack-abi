@@ -12,6 +12,7 @@
 // 链接 zlstack-abi 静态库（在 build.zig 中通过 linkLibrary 配置）
 extern void zl_abi_version(uint32_t* out_major, uint32_t* out_minor, uint32_t* out_patch);
 extern uint64_t zl_capabilities(void);
+extern void zl_capabilities_set_override(uint64_t override_bits);
 
 // ===== 编译期断言：版本宏值 =====
 static_assert(ZLSTACK_ABI_VERSION_MAJOR == 0, "ABI MAJOR mismatch");
@@ -46,15 +47,24 @@ int main(void) {
     zl_abi_version(&major, NULL, NULL);
     assert(major == ZLSTACK_ABI_VERSION_MAJOR);
 
-    // ===== 运行时：zl_capabilities v1 stub 行为 =====
+    // ===== 运行时：zl_capabilities v1 行为（默认 FROZEN = ZERO_COPY） =====
     uint64_t caps = zl_capabilities();
-    assert(caps == 0);
+    assert(caps == ZL_ABI_CAP_ZERO_COPY);
+
+    // override 测试
+    zl_capabilities_set_override(ZL_ABI_CAP_AF_XDP);
+    caps = zl_capabilities();
+    assert((caps & ZL_ABI_CAP_ZERO_COPY) != 0);  // FROZEN 永远在
+    assert((caps & ZL_ABI_CAP_AF_XDP)    != 0);  // override 加入
+    zl_capabilities_set_override(0);
+    caps = zl_capabilities();
+    assert(caps == ZL_ABI_CAP_ZERO_COPY);  // override 清空
 
     printf("P3 C ABI Metadata test passed\n");
     printf("  ABI version: %u.%u.%u\n",
         ZLSTACK_ABI_VERSION_MAJOR,
         ZLSTACK_ABI_VERSION_MINOR,
         ZLSTACK_ABI_VERSION_PATCH);
-    printf("  capabilities: 0x%016llx (v1 stub)\n", (unsigned long long)caps);
+    printf("  frozen capabilities: 0x%016llx (ZERO_COPY)\n", (unsigned long long)ZL_ABI_CAP_ZERO_COPY);
     return 0;
 }

@@ -74,8 +74,13 @@ extern "C" {
 /* 输出 ABI 版本号到 out_* 指针（任一可为 NULL） */
 void zl_abi_version(uint32_t* out_major, uint32_t* out_minor, uint32_t* out_patch);
 
-/* 返回能力位掩码（v1 stub 全部返回 0） */
+/* 返回能力位掩码（v1：返回 ZL_ABI_CAP_ZERO_COPY | zl_capabilities_set_override() 设置的位） */
 uint64_t zl_capabilities(void);
+
+/* 运行时能力位覆盖（zlstack 在 init 后调用，0 表示清空）
+ * v1 协议：单写者（init 阶段），多读无锁。
+ * 调用后 zl_capabilities() 返回 (override | ZL_ABI_CAP_ZERO_COPY) */
+void zl_capabilities_set_override(uint64_t override_bits);
 
 /* ============================================================================
  * Error Codes

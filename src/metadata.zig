@@ -31,17 +31,39 @@ pub const Capability = enum(c_ulonglong) {
     _,
 
     // === 后端能力（bit 0-7） ===
-    pub const ZERO_COPY:      @This() = @enumFromInt(@as(c_ulonglong, 1) << 0);
-    pub const AF_XDP:         @This() = @enumFromInt(@as(c_ulonglong, 1) << 1);
-    pub const DPDK:           @This() = @enumFromInt(@as(c_ulonglong, 1) << 2);
-    pub const TLS:            @This() = @enumFromInt(@as(c_ulonglong, 1) << 3);
-    pub const HTTP3_QUIC:     @This() = @enumFromInt(@as(c_ulonglong, 1) << 4);
+    pub const ZERO_COPY: @This() = @enumFromInt(@as(c_ulonglong, 1) << 0);
+    pub const AF_XDP: @This() = @enumFromInt(@as(c_ulonglong, 1) << 1);
+    pub const DPDK: @This() = @enumFromInt(@as(c_ulonglong, 1) << 2);
+    pub const TLS: @This() = @enumFromInt(@as(c_ulonglong, 1) << 3);
+    pub const HTTP3_QUIC: @This() = @enumFromInt(@as(c_ulonglong, 1) << 4);
 
     // === 协议能力（bit 8-15） ===
-    pub const TCP_FAST_OPEN:  @This() = @enumFromInt(@as(c_ulonglong, 1) << 8);
-    pub const TCP_SACK:       @This() = @enumFromInt(@as(c_ulonglong, 1) << 9);
-    pub const BATCH_SEND:     @This() = @enumFromInt(@as(c_ulonglong, 1) << 10);
+    pub const TCP_FAST_OPEN: @This() = @enumFromInt(@as(c_ulonglong, 1) << 8);
+    pub const TCP_SACK: @This() = @enumFromInt(@as(c_ulonglong, 1) << 9);
+    pub const BATCH_SEND: @This() = @enumFromInt(@as(c_ulonglong, 1) << 10);
 };
+
+/// v1 frozen 能力位掩码（在所有 zlstack 编译时永远存在）
+/// 这些是 ABI 契约保证的能力，运行时不可变。
+///
+/// 当前 frozen 能力：
+///   - ZERO_COPY (bit 0): zl_zc_buffer_t 类型在 ABI 中 frozen
+///
+/// 其他 bit 是 "build-time hint"，由 zlstack 运行时通过 zl_capabilities_set_override() 覆盖。
+pub const FROZEN_CAPABILITIES: u64 = @intFromEnum(Capability.ZERO_COPY);
+
+/// 运行时能力位覆盖（zlstack 启动时通过此函数设置）
+/// v1 协议：调用方在 init 之后调用 zl_capabilities_set_override()，
+/// zl_capabilities() 会返回 override | FROZEN_CAPABILITIES。
+/// 这允许 ABI 层不依赖 zlstack 内部状态。
+var g_cap_override: u64 = 0;
+
+/// 设置运行时能力位覆盖
+/// v1 contract: 在 zlstack 初始化完成后调用一次，再次调用将覆盖
+/// 线程安全：单写者场景（init 期），多读无锁
+pub export fn zl_capabilities_set_override(override_bits: u64) callconv(.c) void {
+    g_cap_override = override_bits;
+}
 
 // ============================================================================
 // P3 测试：zl_abi_version 输出参数行为
@@ -67,11 +89,20 @@ test "P3 zl_abi_version: tolerates null out args" {
 }
 
 // ============================================================================
-// P3 测试：zl_capabilities v1 stub 行为
+// P3 测试：zl_capabilities v1 行为
 // ============================================================================
 
-test "P3 zl_capabilities: v1 stub returns 0" {
-    try testing.expectEqual(@as(u64, 0), zl_capabilities());
+test "P3 zl_capabilities: default returns FROZEN_CAPABILITIES" {
+    try testing.expectEqual(FROZEN_CAPABILITIES, zl_capabilities());
+}
+
+test "P3 zl_capabilities: override merges with frozen" {
+    zl_capabilities_set_override(@intFromEnum(Capability.AF_XDP));
+    const result = zl_capabilities();
+    try testing.expect(result & @intFromEnum(Capability.ZERO_COPY) != 0);
+    try testing.expect(result & @intFromEnum(Capability.AF_XDP) != 0);
+    // 清理：还原 override
+    zl_capabilities_set_override(0);
 }
 
 // ============================================================================
@@ -94,10 +125,16 @@ pub export fn zl_abi_version(
 }
 
 /// 返回能力位掩码
-/// v1: stub — 永远返回 0
-/// v1.1: runtime 启动后填实（需要 runtime 介入，超出 ABI 层职责）
+/// v1 协议：返回 g_cap_override | FROZEN_CAPABILITIES
+///   - FROZEN_CAPABILITIES 是 ABI 契约保证的部分（任何实现都必须有）
+///   - override 由 zlstack 运行时在 init 阶段设置
+///   - 默认为 FROZEN_CAPABILITIES（保证 ABI 头声明的能力一定存在）
+///
+/// 线程安全：读 g_cap_override 是非原子的（u64 写），但 v1 协议要求"init 期单写、运行期多读"
+/// 在主流平台（x86_64/aarch64）上 u64 写是原子的，多线程读到中间态仅导致偶尔
+/// 看到新旧混合，但不会出现 tear。
 pub export fn zl_capabilities() callconv(.c) u64 {
-    return 0;
+    return g_cap_override | FROZEN_CAPABILITIES;
 }
 
 // ============================================================================
