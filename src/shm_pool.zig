@@ -1,0 +1,376 @@
+// shm_pool.zig
+// 基于共享大页内存的高性能零拷贝跨进程数据面内存池与队列系统
+
+const std = @import("std");
+const ipc = @import("ipc.zig");
+const ShmDescriptor = ipc.ShmDescriptor;
+
+/// 队列中的插槽结构，使用 sequence 序列号防止 ABA/覆盖冲突 (Disruptor 模式)
+pub const ShmSlot = extern struct {
+    sequence: std.atomic.Value(u64) align(64),
+    desc: ShmDescriptor,
+};
+
+/// 共享内存池的头部元数据 (映射在 HugePage 起始处)
+pub const ShmPoolHeader = extern struct {
+    magic: u32 = 0x5A4C5350, // "ZLSP"
+    version: u32 = 1,
+    pool_size: u64,          // 内存池总大小 (字节)
+    buffer_count: u32,       // 总 Buffer 数量
+    buffer_size: u32,        // 单个 Buffer 字节大小 (如 2048)
+
+    // SPMC RX 环形队列控制指针 (Daemon -> App)
+    rx_write_index: std.atomic.Value(u64) align(64),
+    rx_read_index: std.atomic.Value(u64) align(64),
+
+    // MPSC TX 环形队列控制指针 (App -> Daemon)
+    tx_write_index: std.atomic.Value(u64) align(64),
+    tx_read_index: std.atomic.Value(u64) align(64),
+
+    ring_capacity: u32 align(64),
+    ring_mask: u32,
+    
+    // 分配锁
+    alloc_lock: std.atomic.Value(bool) align(64),
+    free_stack_top: u32,
+};
+
+/// 共享内存池管理器实例
+pub const ShmPool = struct {
+    fd: i32,
+    hugepage_path: []const u8,
+    mapped_size: usize,
+    header: *ShmPoolHeader,
+    
+    // 内存区域指针
+    rx_ring: []ShmSlot,
+    tx_ring: []ShmSlot,
+    ref_counts: []std.atomic.Value(u32),
+    free_stack: []u32,
+    buffers: []u8,
+    
+    const Self = @This();
+    
+    /// 自旋锁实现，用于保护极其高效的 Buffer 分配器
+    const SpinLock = struct {
+        state: *std.atomic.Value(bool),
+        
+        pub fn lock(self: SpinLock) void {
+            while (self.state.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+                std.atomic.spinLoopHint();
+            }
+        }
+        
+        pub fn unlock(self: SpinLock) void {
+            self.state.store(false, .release);
+        }
+    };
+
+    /// 计算大页池所需总大小
+    pub fn calculateRequiredSize(buffer_count: u32, buffer_size: u32, ring_capacity: u32) usize {
+        const header_size = @sizeOf(ShmPoolHeader);
+        const rx_ring_size = @sizeOf(ShmSlot) * @as(usize, ring_capacity);
+        const tx_ring_size = @sizeOf(ShmSlot) * @as(usize, ring_capacity);
+        const ref_counts_size = @sizeOf(std.atomic.Value(u32)) * @as(usize, buffer_count);
+        const free_stack_size = @sizeOf(u32) * @as(usize, buffer_count);
+        const buffers_size = @as(usize, buffer_count) * @as(usize, buffer_size);
+
+        // 页面对齐要求
+        const raw_size = header_size + rx_ring_size + tx_ring_size + ref_counts_size + free_stack_size + buffers_size;
+        return std.mem.alignForward(usize, raw_size, 2 * 1024 * 1024); // 2MB 大页对齐
+    }
+
+    /// 创建或打开共享大页池
+    pub fn createOrOpen(path: []const u8, buffer_count: u32, buffer_size: u32, ring_capacity: u32, is_creator: bool) !Self {
+        // 环容量必须为 2 的幂
+        if (ring_capacity == 0 or (ring_capacity & (ring_capacity - 1)) != 0) {
+            return error.InvalidRingCapacity;
+        }
+
+        const mapped_size = calculateRequiredSize(buffer_count, buffer_size, ring_capacity);
+        
+        var path_buf: [256:0]u8 = undefined;
+        const path_z = try std.fmt.bufPrintZ(&path_buf, "{s}", .{path});
+
+        const O_RDWR: u32 = 2;
+        const O_CREAT: u32 = 64;
+        var flags: u32 = O_RDWR;
+        if (is_creator) {
+            flags |= O_CREAT;
+        }
+
+        const mode: u16 = 0o666;
+        const fd_raw = std.os.linux.open(path_z.ptr, @bitCast(flags), mode);
+        const errno = std.os.linux.errno(fd_raw);
+        if (errno != .SUCCESS) {
+            std.log.err("HugePage pool open failed for {s}, errno: {any}", .{ path, errno });
+            return error.OpenFailed;
+        }
+        const fd: i32 = @intCast(fd_raw);
+
+        if (is_creator) {
+            // 设置大页文件大小
+            const rc = std.os.linux.syscall2(std.os.linux.SYS.ftruncate, @intCast(fd), mapped_size);
+            if (std.os.linux.errno(rc) != .SUCCESS) {
+                _ = std.os.linux.close(fd);
+                return error.TruncateFailed;
+            }
+        }
+
+        // 内存映射
+        const mmap_ptr = std.posix.mmap(
+            null,
+            mapped_size,
+            .{ .READ = true, .WRITE = true },
+            .{ .TYPE = .SHARED },
+            fd,
+            0,
+        ) catch |err| {
+            _ = std.os.linux.close(fd);
+            return err;
+        };
+
+        const header: *ShmPoolHeader = @ptrCast(@alignCast(mmap_ptr.ptr));
+        const base_addr = @intFromPtr(mmap_ptr.ptr);
+
+        // 计算偏移量
+        var current_offset: usize = @sizeOf(ShmPoolHeader);
+        
+        const rx_ring_ptr = base_addr + current_offset;
+        current_offset += @sizeOf(ShmSlot) * ring_capacity;
+        
+        const tx_ring_ptr = base_addr + current_offset;
+        current_offset += @sizeOf(ShmSlot) * ring_capacity;
+        
+        const ref_counts_ptr = base_addr + current_offset;
+        current_offset += @sizeOf(std.atomic.Value(u32)) * buffer_count;
+        
+        const free_stack_ptr = base_addr + current_offset;
+        current_offset += @sizeOf(u32) * buffer_count;
+        
+        const buffers_ptr = base_addr + current_offset;
+
+        const self = Self{
+            .fd = fd,
+            .hugepage_path = try std.heap.c_allocator.dupe(u8, path),
+            .mapped_size = mapped_size,
+            .header = header,
+            .rx_ring = @as([*]ShmSlot, @ptrFromInt(rx_ring_ptr))[0..ring_capacity],
+            .tx_ring = @as([*]ShmSlot, @ptrFromInt(tx_ring_ptr))[0..ring_capacity],
+            .ref_counts = @as([*]std.atomic.Value(u32), @ptrFromInt(ref_counts_ptr))[0..buffer_count],
+            .free_stack = @as([*]u32, @ptrFromInt(free_stack_ptr))[0..buffer_count],
+            .buffers = @as([*]u8, @ptrFromInt(buffers_ptr))[0..@as(usize, buffer_count) * buffer_size],
+        };
+
+        if (is_creator) {
+            header.magic = 0x5A4C5350;
+            header.version = 1;
+            header.pool_size = mapped_size;
+            header.buffer_count = buffer_count;
+            header.buffer_size = buffer_size;
+            header.rx_write_index = std.atomic.Value(u64).init(0);
+            header.rx_read_index = std.atomic.Value(u64).init(0);
+            header.tx_write_index = std.atomic.Value(u64).init(0);
+            header.tx_read_index = std.atomic.Value(u64).init(0);
+            header.ring_capacity = ring_capacity;
+            header.ring_mask = ring_capacity - 1;
+            header.alloc_lock = std.atomic.Value(bool).init(false);
+            header.free_stack_top = buffer_count;
+
+            // 初始化 free stack & refcounts
+            for (self.free_stack, 0..) |*item, idx| {
+                item.* = @intCast(idx);
+            }
+            for (self.ref_counts) |*rc_val| {
+                rc_val.* = std.atomic.Value(u32).init(0);
+            }
+
+            // 初始化队列槽 sequence 序列号
+            for (self.rx_ring, 0..) |*slot, idx| {
+                slot.sequence = std.atomic.Value(u64).init(idx);
+            }
+            for (self.tx_ring, 0..) |*slot, idx| {
+                slot.sequence = std.atomic.Value(u64).init(idx);
+            }
+        }
+
+        return self;
+    }
+
+    /// 断开共享大页映射
+    pub fn close(self: *Self) void {
+        const mmap_slice = @as([*]align(std.heap.page_size_min) u8, @ptrCast(@alignCast(self.header)))[0..self.mapped_size];
+        std.posix.munmap(mmap_slice);
+        _ = std.os.linux.close(self.fd);
+        std.heap.c_allocator.free(self.hugepage_path);
+    }
+
+    /// 清理大页文件
+    pub fn unlink(self: *Self) void {
+        var path_buf: [256:0]u8 = undefined;
+        const path_z = std.fmt.bufPrintZ(&path_buf, "{s}", .{self.hugepage_path}) catch return;
+        _ = std.os.linux.unlink(path_z.ptr);
+    }
+
+    // =========================================================================
+    // 零拷贝 Buffer 分配器 (跨进程互斥自旋锁保护)
+    // =========================================================================
+
+    fn getLock(self: *Self) SpinLock {
+        return SpinLock{ .state = &self.header.alloc_lock };
+    }
+
+    /// 申请空闲 Buffer
+    pub fn allocBuffer(self: *Self) ?u32 {
+        const lock = self.getLock();
+        lock.lock();
+        defer lock.unlock();
+
+        if (self.header.free_stack_top == 0) return null;
+        self.header.free_stack_top -= 1;
+        const buf_idx = self.free_stack[self.header.free_stack_top];
+        
+        // 初始引用计数设为 1
+        self.ref_counts[buf_idx].store(1, .release);
+        return buf_idx;
+    }
+
+    /// 增加 Buffer 引用计数
+    pub fn retainBuffer(self: *Self, buf_idx: u32) void {
+        if (buf_idx >= self.header.buffer_count) return;
+        _ = self.ref_counts[buf_idx].fetchAdd(1, .acq_rel);
+    }
+
+    /// 减少 Buffer 引用计数，归零时回收到 free stack
+    pub fn releaseBuffer(self: *Self, buf_idx: u32) void {
+        if (buf_idx >= self.header.buffer_count) return;
+        const prev = self.ref_counts[buf_idx].fetchSub(1, .acq_rel);
+        if (prev == 1) {
+            // 引用计数归零，回收 Buffer
+            const lock = self.getLock();
+            lock.lock();
+            defer lock.unlock();
+
+            if (self.header.free_stack_top < self.header.buffer_count) {
+                self.free_stack[self.header.free_stack_top] = buf_idx;
+                self.header.free_stack_top += 1;
+            }
+        }
+    }
+
+    /// 获取对应索引 Buffer 的切片
+    pub fn getBufferSlice(self: *const Self, buf_idx: u32) []u8 {
+        const start = @as(usize, buf_idx) * self.header.buffer_size;
+        const end = start + self.header.buffer_size;
+        return self.buffers[start..end];
+    }
+
+    // =========================================================================
+    // SPMC RX 环操作 (单生产者 Daemon -> 多消费者 App Workers)
+    // =========================================================================
+
+    /// RX 环写入（仅由 Daemon 调用，单线程）
+    pub fn rxPush(self: *Self, desc: ShmDescriptor) bool {
+        const w = self.header.rx_write_index.load(.monotonic);
+        const mask = self.header.ring_mask;
+        
+        const slot = &self.rx_ring[w & mask];
+        const seq = slot.sequence.load(.acquire);
+
+        // 如果 slot 的 seq 刚好等于 w，说明此槽已被消费完毕且可写入
+        if (seq == w) {
+            slot.desc = desc;
+            // 更新序列号为 w + 1 表示已就绪可读取
+            slot.sequence.store(w + 1, .release);
+            self.header.rx_write_index.store(w + 1, .release);
+            return true;
+        }
+        return false; // 队列满
+    }
+
+    /// RX 环读取（多线程 App Workers 争抢）
+    pub fn rxPop(self: *Self, out_desc: *ShmDescriptor) bool {
+        const mask = self.header.ring_mask;
+        while (true) {
+            const r = self.header.rx_read_index.load(.monotonic);
+            const slot = &self.rx_ring[r & mask];
+            const seq = slot.sequence.load(.acquire);
+            
+            // 只有当 seq 等于 r + 1 时，说明该槽已被写入就绪
+            if (seq == r + 1) {
+                // 尝试 CAS 推进 read 指针抢占该槽
+                if (self.header.rx_read_index.cmpxchgWeak(r, r + 1, .acq_rel, .acquire) == null) {
+                    out_desc.* = slot.desc;
+                    // 回收该槽，重置 seq 为下一个回绕周期的写位置 (r + capacity)
+                    slot.sequence.store(r + self.header.ring_capacity, .release);
+                    return true;
+                }
+                // 失败说明被其他 worker 抢占，重试
+                continue;
+            }
+            
+            const w = self.header.rx_write_index.load(.monotonic);
+            if (r == w) return false; // 队列空
+            
+            // 否则处于暂时的读写交错，进行自旋重试或直接退出
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    // =========================================================================
+    // MPSC TX 环操作 (多生产者 App Workers -> 单消费者 Daemon)
+    // =========================================================================
+
+    /// TX 环写入（多线程 App Workers 并发写入）
+    pub fn txPush(self: *Self, desc: ShmDescriptor) bool {
+        const mask = self.header.ring_mask;
+        while (true) {
+            const w = self.header.tx_write_index.load(.monotonic);
+            const slot = &self.tx_ring[w & mask];
+            const seq = slot.sequence.load(.acquire);
+
+            // 当 seq 等于 w 时，说明此槽已被消费完毕且可写入
+            if (seq == w) {
+                // 尝试 CAS 抢占该写位置
+                if (self.header.tx_write_index.cmpxchgWeak(w, w + 1, .acq_rel, .acquire) == null) {
+                    slot.desc = desc;
+                    // 写入完成，seq 设置为 w + 1 表示就绪
+                    slot.sequence.store(w + 1, .release);
+                    return true;
+                }
+                continue; // 抢占失败，重试
+            }
+
+            const r = self.header.tx_read_index.load(.monotonic);
+            if (w -% r >= self.header.ring_capacity) return false; // 队列满
+
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    /// TX 环读取（支持多线程并发读取，MPMC 兼容）
+    pub fn txPop(self: *Self, out_desc: *ShmDescriptor) bool {
+        const mask = self.header.ring_mask;
+        while (true) {
+            const r = self.header.tx_read_index.load(.monotonic);
+            const slot = &self.tx_ring[r & mask];
+            const seq = slot.sequence.load(.acquire);
+
+            // 如果 seq 等于 r + 1，说明该槽已被写入就绪
+            if (seq == r + 1) {
+                if (self.header.tx_read_index.cmpxchgWeak(r, r + 1, .acq_rel, .acquire) == null) {
+                    out_desc.* = slot.desc;
+                    // 更新 seq 为下一个回绕周期的写位置 (r + capacity)
+                    slot.sequence.store(r + self.header.ring_capacity, .release);
+                    return true;
+                }
+                continue;
+            }
+            
+            const w = self.header.tx_write_index.load(.monotonic);
+            if (r == w) return false; // 队列空
+
+            std.atomic.spinLoopHint();
+        }
+    }
+};

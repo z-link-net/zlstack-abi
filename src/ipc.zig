@@ -1,0 +1,102 @@
+// zlstack-abi/src/ipc.zig
+// zlstackd 进程间通信 (IPC) 协议定义与控制面消息结构
+
+const std = @import("std");
+
+/// IPC 消息类型
+pub const IpcMsgType = enum(u8) {
+    register_app = 1,
+    bind_port = 2,
+    connect_req = 3,
+    accept_conn = 4,
+    close_conn = 5,
+    async_event = 6,
+};
+
+/// IPC 消息头部 (extern struct, C ABI 兼容)
+pub const IpcHeader = extern struct {
+    magic: u32 = 0x5A4C5354, // "ZLST"
+    msg_type: IpcMsgType,
+    reserved: u8 = 0,
+    len: u16,                // 后续载荷的长度
+};
+
+/// 环上投递的零拷贝数据包描述符
+pub const ShmDescriptor = extern struct {
+    conn_id: u64,       // 连接 ID
+    buf_index: u32,     // 共享内存 Buffer 的数组索引
+    offset: u32,        // 载荷数据在 Buffer 内的偏移量
+    len: u32,           // 载荷数据长度
+    flags: u32,         // 连接事件/状态标志 (如 FIN=1, RST=2, ERR=4)
+
+    pub const FLAG_FIN: u32 = 1;
+    pub const FLAG_RST: u32 = 2;
+    pub const FLAG_ERR: u32 = 4;
+};
+
+/// 异步事件通知 (Daemon -> App)
+pub const AsyncEventType = enum(u8) {
+    accept_ready = 1,
+    connected = 2,
+    closed = 3,
+    err = 4,
+};
+
+pub const AsyncEvent = extern struct {
+    event_type: AsyncEventType,
+    reserved: [7]u8 = [_]u8{0} ** 7,
+    handle: u64, // listener_id 或 conn_id
+};
+
+// ============================================================================
+// 请求与响应 Payload 定义
+// ============================================================================
+
+pub const RegisterAppReq = extern struct {
+    pid: i32,
+    worker_count: u32,
+};
+
+pub const RegisterAppResp = extern struct {
+    status: i32,
+    hugepage_path: [128]u8,  // 共享大页文件的绝对路径
+    pool_size: u64,          // 共享内存池总字节大小
+    rx_ring_offset: u64,     // RX Ring 在 HugePage 映射区内的偏移量
+    tx_ring_offset: u64,     // TX Ring 在 HugePage 映射区内的偏移量
+};
+
+pub const BindPortReq = extern struct {
+    port: u16,
+};
+
+pub const BindPortResp = extern struct {
+    status: i32,
+    listener_id: u64,
+};
+
+pub const ConnectReq = extern struct {
+    remote_ip: u32,
+    remote_port: u16,
+};
+
+pub const ConnectResp = extern struct {
+    status: i32,
+    conn_id: u64,
+};
+
+pub const AcceptConnReq = extern struct {
+    listener_id: u64,
+};
+
+pub const AcceptConnResp = extern struct {
+    status: i32,
+    conn_id: u64,
+};
+
+pub const CloseConnReq = extern struct {
+    conn_id: u64,
+};
+
+pub const CloseConnResp = extern struct {
+    status: i32,
+};

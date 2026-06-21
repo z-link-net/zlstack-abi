@@ -31,6 +31,8 @@ pub const error_mod = @import("error.zig");
 pub const event = @import("event.zig");
 pub const config = @import("config.zig");
 pub const metadata = @import("metadata.zig");
+pub const ipc = @import("ipc.zig");
+pub const shm_pool = @import("shm_pool.zig");
 
 // 重新导出常用类型
 pub const Handle = handle.Handle;
