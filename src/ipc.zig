@@ -11,6 +11,7 @@ pub const IpcMsgType = enum(u8) {
     accept_conn = 4,
     close_conn = 5,
     async_event = 6,
+    register_async = 7, // 客户端在 register_app 之后再次 connect，用于纯 async_event 通道
 };
 
 /// IPC 消息头部 (extern struct, C ABI 兼容)
@@ -18,16 +19,16 @@ pub const IpcHeader = extern struct {
     magic: u32 = 0x5A4C5354, // "ZLST"
     msg_type: IpcMsgType,
     reserved: u8 = 0,
-    len: u16,                // 后续载荷的长度
+    len: u16, // 后续载荷的长度
 };
 
 /// 环上投递的零拷贝数据包描述符
 pub const ShmDescriptor = extern struct {
-    conn_id: u64,       // 连接 ID
-    buf_index: u32,     // 共享内存 Buffer 的数组索引
-    offset: u32,        // 载荷数据在 Buffer 内的偏移量
-    len: u32,           // 载荷数据长度
-    flags: u32,         // 连接事件/状态标志 (如 FIN=1, RST=2, ERR=4)
+    conn_id: u64, // 连接 ID
+    buf_index: u32, // 共享内存 Buffer 的数组索引
+    offset: u32, // 载荷数据在 Buffer 内的偏移量
+    len: u32, // 载荷数据长度
+    flags: u32, // 连接事件/状态标志 (如 FIN=1, RST=2, ERR=4)
 
     pub const FLAG_FIN: u32 = 1;
     pub const FLAG_RST: u32 = 2;
@@ -40,6 +41,9 @@ pub const AsyncEventType = enum(u8) {
     connected = 2,
     closed = 3,
     err = 4,
+    /// 发送窗口可用，可以继续发送数据
+    /// 由 zlstackd 在 engine 生成 send_ready 事件时转发给 app
+    send_ready = 5,
 };
 
 pub const AsyncEvent = extern struct {
@@ -59,10 +63,10 @@ pub const RegisterAppReq = extern struct {
 
 pub const RegisterAppResp = extern struct {
     status: i32,
-    hugepage_path: [128]u8,  // 共享大页文件的绝对路径
-    pool_size: u64,          // 共享内存池总字节大小
-    rx_ring_offset: u64,     // RX Ring 在 HugePage 映射区内的偏移量
-    tx_ring_offset: u64,     // TX Ring 在 HugePage 映射区内的偏移量
+    hugepage_path: [128]u8, // 共享大页文件的绝对路径
+    pool_size: u64, // 共享内存池总字节大小
+    rx_ring_offset: u64, // RX Ring 在 HugePage 映射区内的偏移量
+    tx_ring_offset: u64, // TX Ring 在 HugePage 映射区内的偏移量
 };
 
 pub const BindPortReq = extern struct {
