@@ -42,6 +42,9 @@ pub const Event = event.Event;
 pub const EventType = event.EventType;
 pub const Config = config.Config;
 pub const Capability = metadata.Capability;
+pub const zl_abi_version = metadata.zl_abi_version;
+pub const zl_capabilities = metadata.zl_capabilities;
+pub const zl_capabilities_set_override = metadata.zl_capabilities_set_override;
 
 test "lib re-exports all v1 types" {
     _ = Handle;
