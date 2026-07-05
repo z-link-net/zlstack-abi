@@ -12,6 +12,7 @@ pub const IpcMsgType = enum(u8) {
     close_conn = 5,
     async_event = 6,
     register_async = 7, // 客户端在 register_app 之后再次 connect，用于纯 async_event 通道
+    bind_port_all = 8, // 广播到所有 processing shards 的监听端口绑定
 };
 
 /// IPC 消息头部 (extern struct, C ABI 兼容)
