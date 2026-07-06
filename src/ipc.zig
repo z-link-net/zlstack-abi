@@ -13,6 +13,7 @@ pub const IpcMsgType = enum(u8) {
     async_event = 6,
     register_async = 7, // 客户端在 register_app 之后再次 connect，用于纯 async_event 通道
     bind_port_all = 8, // 广播到所有 processing shards 的监听端口绑定
+    register_worker = 9, // 注册 worker 并分配 AF_XDP 队列
 };
 
 /// IPC 消息头部 (extern struct, C ABI 兼容)
@@ -104,4 +105,15 @@ pub const CloseConnReq = extern struct {
 
 pub const CloseConnResp = extern struct {
     status: i32,
+};
+
+pub const RegisterWorkerReq = extern struct {
+    worker_id: u16,
+    numa_node: u32,
+    cpu_id: u32,
+};
+
+pub const RegisterWorkerResp = extern struct {
+    status: i32,
+    queue_id: u32,
 };
