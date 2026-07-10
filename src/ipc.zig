@@ -35,6 +35,10 @@ pub const ShmDescriptor = extern struct {
     pub const FLAG_FIN: u32 = 1;
     pub const FLAG_RST: u32 = 2;
     pub const FLAG_ERR: u32 = 4;
+    /// 连接已建立（TCP 握手完成）控制通知，通过 SHM RX ring 投递
+    pub const FLAG_CONNECTED: u32 = 8;
+    /// 发送窗口可用控制通知，通过 SHM RX ring 投递
+    pub const FLAG_SEND_READY: u32 = 16;
 };
 
 /// 异步事件通知 (Daemon -> App)
