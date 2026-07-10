@@ -269,23 +269,52 @@ pub const ShmPool = struct {
     // SPMC RX 环操作 (单生产者 Daemon -> 多消费者 App Workers)
     // =========================================================================
 
+    /// Daemon-only reservation for the single-producer RX ring.
+    ///
+    /// A reservation is invisible to consumers until commit publishes its slot.
+    /// Because only the daemon produces RX descriptors, reserving does not need
+    /// to advance the write index or claim the slot with a compare-and-swap.
+    pub const RxReservation = struct {
+        pool: *Self,
+        write_index: u64,
+        committed: bool = false,
+
+        /// Publish the reserved descriptor to RX consumers.
+        pub fn commit(self: *RxReservation, desc: ShmDescriptor) void {
+            std.debug.assert(!self.committed);
+
+            const slot = &self.pool.rx_ring[self.write_index & self.pool.header.ring_mask];
+            slot.desc = desc;
+            slot.sequence.store(self.write_index + 1, .release);
+            self.pool.header.rx_write_index.store(self.write_index + 1, .release);
+            self.committed = true;
+        }
+
+        /// Abandon an unpublished reservation, leaving its slot available.
+        pub fn cancel(self: *RxReservation) void {
+            std.debug.assert(!self.committed);
+        }
+    };
+
+    /// Reserve one RX ring slot without making it visible to consumers.
+    /// Only the single daemon producer may call this method.
+    pub fn rxReserve(self: *Self) ?RxReservation {
+        const write_index = self.header.rx_write_index.load(.monotonic);
+        const slot = &self.rx_ring[write_index & self.header.ring_mask];
+
+        if (slot.sequence.load(.acquire) != write_index) return null;
+
+        return .{
+            .pool = self,
+            .write_index = write_index,
+        };
+    }
+
     /// RX 环写入（仅由 Daemon 调用，单线程）
     pub fn rxPush(self: *Self, desc: ShmDescriptor) bool {
-        const w = self.header.rx_write_index.load(.monotonic);
-        const mask = self.header.ring_mask;
-        
-        const slot = &self.rx_ring[w & mask];
-        const seq = slot.sequence.load(.acquire);
-
-        // 如果 slot 的 seq 刚好等于 w，说明此槽已被消费完毕且可写入
-        if (seq == w) {
-            slot.desc = desc;
-            // 更新序列号为 w + 1 表示已就绪可读取
-            slot.sequence.store(w + 1, .release);
-            self.header.rx_write_index.store(w + 1, .release);
-            return true;
-        }
-        return false; // 队列满
+        var reservation = self.rxReserve() orelse return false;
+        reservation.commit(desc);
+        return true;
     }
 
     /// RX 环读取（多线程 App Workers 争抢）
@@ -374,3 +403,65 @@ pub const ShmPool = struct {
         }
     }
 };
+
+fn testPool(ring_capacity: u32) !ShmPool {
+    const path = "/dev/shm/zlstack_abi_shm_pool_test";
+    _ = std.os.linux.unlink(path);
+    return ShmPool.createOrOpen(path, ring_capacity, 64, ring_capacity, true);
+}
+
+fn deinitTestPool(pool: *ShmPool) void {
+    pool.unlink();
+    pool.close();
+}
+
+fn testDescriptor(conn_id: u64) ShmDescriptor {
+    return .{
+        .conn_id = conn_id,
+        .buf_index = 0,
+        .offset = 0,
+        .len = 0,
+        .flags = ShmDescriptor.FLAG_CONNECTED,
+    };
+}
+
+test "rx reservation does not publish before commit" {
+    var pool = try testPool(4);
+    defer deinitTestPool(&pool);
+
+    var reservation = pool.rxReserve() orelse return error.TestUnexpectedResult;
+    var out: ShmDescriptor = undefined;
+
+    try std.testing.expect(!pool.rxPop(&out));
+
+    reservation.commit(testDescriptor(7));
+    try std.testing.expect(pool.rxPop(&out));
+    try std.testing.expectEqual(@as(u64, 7), out.conn_id);
+}
+
+test "rx reservation cancel leaves slot available" {
+    var pool = try testPool(4);
+    defer deinitTestPool(&pool);
+
+    var cancelled = pool.rxReserve() orelse return error.TestUnexpectedResult;
+    cancelled.cancel();
+
+    var reservation = pool.rxReserve() orelse return error.TestUnexpectedResult;
+    reservation.commit(testDescriptor(11));
+
+    var out: ShmDescriptor = undefined;
+    try std.testing.expect(pool.rxPop(&out));
+    try std.testing.expectEqual(@as(u64, 11), out.conn_id);
+}
+
+test "rx reservation returns null when ring is full" {
+    var pool = try testPool(4);
+    defer deinitTestPool(&pool);
+
+    for (0..4) |index| {
+        var reservation = pool.rxReserve() orelse return error.TestUnexpectedResult;
+        reservation.commit(testDescriptor(@intCast(index)));
+    }
+
+    try std.testing.expect(pool.rxReserve() == null);
+}

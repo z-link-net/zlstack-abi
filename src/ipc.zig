@@ -24,6 +24,9 @@ pub const IpcHeader = extern struct {
     len: u16, // 后续载荷的长度
 };
 
+/// Maximum total size of one IPC control record, including IpcHeader.
+pub const MAX_IPC_RECORD_BYTES: usize = 256;
+
 /// 环上投递的零拷贝数据包描述符
 pub const ShmDescriptor = extern struct {
     conn_id: u64, // 连接 ID
@@ -121,3 +124,16 @@ pub const RegisterWorkerResp = extern struct {
     status: i32,
     queue_id: u32,
 };
+
+/// Returns the exact request payload size for a supported v1 command.
+pub fn expectedRequestLen(msg_type: IpcMsgType) ?usize {
+    return switch (msg_type) {
+        .register_app => @sizeOf(RegisterAppReq),
+        .bind_port, .bind_port_all => @sizeOf(BindPortReq),
+        .connect_req => @sizeOf(ConnectReq),
+        .accept_conn => @sizeOf(AcceptConnReq),
+        .close_conn => @sizeOf(CloseConnReq),
+        .register_worker => @sizeOf(RegisterWorkerReq),
+        .async_event, .register_async => null,
+    };
+}

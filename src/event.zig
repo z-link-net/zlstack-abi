@@ -15,13 +15,14 @@ const std = @import("std");
 const testing = std.testing;
 
 pub const EventType = enum(c_int) {
-    accept_ready = 1,    // C 端: ZLSTACK_EVENT_ACCEPT_READY
-    recv_ready = 2,      // C 端: ZLSTACK_EVENT_RECV_READY
-    send_ready = 3,      // C 端: ZLSTACK_EVENT_SEND_READY
-    closed = 4,          // C 端: ZLSTACK_EVENT_CLOSED
-    err = 5,             // C 端: ZLSTACK_EVENT_ERROR
-    connected = 6,       // C 端: ZLSTACK_EVENT_CONNECTED
-    udp_recv_ready = 7,  // C 端: ZLSTACK_EVENT_UDP_RECV_READY
+    accept_ready = 1, // C 端: ZLSTACK_EVENT_ACCEPT_READY
+    recv_ready = 2, // C 端: ZLSTACK_EVENT_RECV_READY
+    send_ready = 3, // C 端: ZLSTACK_EVENT_SEND_READY
+    closed = 4, // C 端: ZLSTACK_EVENT_CLOSED
+    err = 5, // C 端: ZLSTACK_EVENT_ERROR
+    connected = 6, // C 端: ZLSTACK_EVENT_CONNECTED
+    udp_recv_ready = 7, // C 端: ZLSTACK_EVENT_UDP_RECV_READY
+    reset = 8, // C 端: ZLSTACK_EVENT_RESET
 };
 
 /// C ABI 兼容事件结构
@@ -86,6 +87,7 @@ test "EventType enum values match C ABI" {
     try testing.expectEqual(@as(c_int, 5), @intFromEnum(EventType.err));
     try testing.expectEqual(@as(c_int, 6), @intFromEnum(EventType.connected));
     try testing.expectEqual(@as(c_int, 7), @intFromEnum(EventType.udp_recv_ready));
+    try testing.expectEqual(@as(c_int, 8), @intFromEnum(EventType.reset));
 }
 
 test "Event zero-init produces ACCEPT_READY(0) but we set explicit type" {

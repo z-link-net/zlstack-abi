@@ -3,7 +3,17 @@
 // 与 tests/drift_check.c 的输出做对比
 
 const std = @import("std");
-const zabi = @import("../src/lib.zig");
+const zabi = @import("zlstack_abi");
+
+test "v1.1 reset and IPC record constants are stable" {
+    try std.testing.expectEqual(@as(c_int, 8), @intFromEnum(zabi.EventType.reset));
+    try std.testing.expectEqual(@as(usize, 256), zabi.ipc.MAX_IPC_RECORD_BYTES);
+    try std.testing.expectEqual(@as(u32, 1), zabi.ipc.ShmDescriptor.FLAG_FIN);
+    try std.testing.expectEqual(@as(u32, 2), zabi.ipc.ShmDescriptor.FLAG_RST);
+    try std.testing.expectEqual(@as(u32, 4), zabi.ipc.ShmDescriptor.FLAG_ERR);
+    try std.testing.expectEqual(@as(u32, 8), zabi.ipc.ShmDescriptor.FLAG_CONNECTED);
+    try std.testing.expectEqual(@as(u32, 16), zabi.ipc.ShmDescriptor.FLAG_SEND_READY);
+}
 
 pub fn main() !void {
     const stdout = std.io.getStdOut().writer();

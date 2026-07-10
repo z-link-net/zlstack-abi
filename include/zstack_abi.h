@@ -141,6 +141,7 @@ typedef enum {
     ZLSTACK_EVENT_ERROR         = 5,
     ZLSTACK_EVENT_CONNECTED     = 6,
     ZLSTACK_EVENT_UDP_RECV_READY = 7,
+    ZLSTACK_EVENT_RESET         = 8,
 } zlstack_event_type_t;
 
 typedef struct {
@@ -154,6 +155,24 @@ typedef struct {
 
 /* 编译期布局断言：sizeof(zlstack_event_t) 必须 == 64 */
 typedef char zlstack_event_size_check[sizeof(zlstack_event_t) == 64 ? 1 : -1];
+
+/* ============================================================================
+ * IPC Control Records
+ *
+ * A record is exactly sizeof(zstack_ipc_header_t) + len bytes and must fit
+ * ZSTACK_MAX_IPC_RECORD_BYTES. reserved must be zero.
+ * ============================================================================ */
+
+#define ZSTACK_MAX_IPC_RECORD_BYTES 256
+
+typedef struct {
+    uint32_t magic;      /* "ZLST" */
+    uint8_t msg_type;
+    uint8_t reserved;    /* Must be zero. */
+    uint16_t len;        /* Payload length following this header. */
+} zstack_ipc_header_t;
+
+typedef char zstack_ipc_header_size_check[sizeof(zstack_ipc_header_t) == 8 ? 1 : -1];
 
 /* ============================================================================
  * Runtime Config
