@@ -192,6 +192,38 @@ pub const ShmPool = struct {
             for (self.tx_ring, 0..) |*slot, idx| {
                 slot.sequence = std.atomic.Value(u64).init(idx);
             }
+        } else {
+            // 非创建者：验证 header 完整性，防止恶意/损坏的共享内存
+            if (header.magic != 0x5A4C5350) {
+                std.posix.munmap(@as([*]align(std.heap.page_size_min) u8, @ptrCast(@alignCast(mmap_ptr.ptr)))[0..mapped_size]);
+                _ = std.os.linux.close(fd);
+                std.log.err("ShmPool: magic mismatch 0x{x} (expected 0x5A4C5350)", .{header.magic});
+                return error.InvalidMagic;
+            }
+            if (header.version != 1) {
+                std.posix.munmap(@as([*]align(std.heap.page_size_min) u8, @ptrCast(@alignCast(mmap_ptr.ptr)))[0..mapped_size]);
+                _ = std.os.linux.close(fd);
+                std.log.err("ShmPool: version mismatch {} (expected 1)", .{header.version});
+                return error.InvalidVersion;
+            }
+            if (header.pool_size != mapped_size) {
+                std.posix.munmap(@as([*]align(std.heap.page_size_min) u8, @ptrCast(@alignCast(mmap_ptr.ptr)))[0..mapped_size]);
+                _ = std.os.linux.close(fd);
+                std.log.err("ShmPool: pool_size mismatch {} (expected {})", .{ header.pool_size, mapped_size });
+                return error.SizeMismatch;
+            }
+            if (header.buffer_count != buffer_count or header.buffer_size != buffer_size) {
+                std.posix.munmap(@as([*]align(std.heap.page_size_min) u8, @ptrCast(@alignCast(mmap_ptr.ptr)))[0..mapped_size]);
+                _ = std.os.linux.close(fd);
+                std.log.err("ShmPool: buffer params mismatch count={}/{} size={}/{}", .{ header.buffer_count, buffer_count, header.buffer_size, buffer_size });
+                return error.ParamMismatch;
+            }
+            if (header.ring_capacity != ring_capacity or header.ring_mask != ring_capacity - 1) {
+                std.posix.munmap(@as([*]align(std.heap.page_size_min) u8, @ptrCast(@alignCast(mmap_ptr.ptr)))[0..mapped_size]);
+                _ = std.os.linux.close(fd);
+                std.log.err("ShmPool: ring params mismatch cap={}/{} mask={}/{}", .{ header.ring_capacity, ring_capacity, header.ring_mask, ring_capacity - 1 });
+                return error.RingParamMismatch;
+            }
         }
 
         return self;
@@ -259,9 +291,19 @@ pub const ShmPool = struct {
     }
 
     /// 获取对应索引 Buffer 的切片
-    pub fn getBufferSlice(self: *const Self, buf_idx: u32) []u8 {
+    pub fn getBufferSlice(self: *const Self, buf_idx: u32) ?[]u8 {
+        // 越界保护：检查 buf_idx 是否在有效范围内
+        if (buf_idx >= self.header.buffer_count) {
+            std.log.err("ShmPool: getBufferSlice out-of-bounds idx={} count={}", .{ buf_idx, self.header.buffer_count });
+            return null;
+        }
         const start = @as(usize, buf_idx) * self.header.buffer_size;
         const end = start + self.header.buffer_size;
+        // 二次检查：确保不超出 buffers 区域
+        if (end > self.buffers.len) {
+            std.log.err("ShmPool: getBufferSlice buffer overflow idx={} start={} end={} buf_len={}", .{ buf_idx, start, end, self.buffers.len });
+            return null;
+        }
         return self.buffers[start..end];
     }
 
