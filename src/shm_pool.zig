@@ -15,9 +15,9 @@ pub const ShmSlot = extern struct {
 pub const ShmPoolHeader = extern struct {
     magic: u32 = 0x5A4C5350, // "ZLSP"
     version: u32 = 1,
-    pool_size: u64,          // 内存池总大小 (字节)
-    buffer_count: u32,       // 总 Buffer 数量
-    buffer_size: u32,        // 单个 Buffer 字节大小 (如 2048)
+    pool_size: u64, // 内存池总大小 (字节)
+    buffer_count: u32, // 总 Buffer 数量
+    buffer_size: u32, // 单个 Buffer 字节大小 (如 2048)
 
     // SPMC RX 环形队列控制指针 (Daemon -> App)
     rx_write_index: std.atomic.Value(u64) align(64),
@@ -29,7 +29,7 @@ pub const ShmPoolHeader = extern struct {
 
     ring_capacity: u32 align(64),
     ring_mask: u32,
-    
+
     // 分配锁
     alloc_lock: std.atomic.Value(bool) align(64),
     free_stack_top: u32,
@@ -41,26 +41,26 @@ pub const ShmPool = struct {
     hugepage_path: []const u8,
     mapped_size: usize,
     header: *ShmPoolHeader,
-    
+
     // 内存区域指针
     rx_ring: []ShmSlot,
     tx_ring: []ShmSlot,
     ref_counts: []std.atomic.Value(u32),
     free_stack: []u32,
     buffers: []u8,
-    
+
     const Self = @This();
-    
+
     /// 自旋锁实现，用于保护极其高效的 Buffer 分配器
     const SpinLock = struct {
         state: *std.atomic.Value(bool),
-        
+
         pub fn lock(self: SpinLock) void {
             while (self.state.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
                 std.atomic.spinLoopHint();
             }
         }
-        
+
         pub fn unlock(self: SpinLock) void {
             self.state.store(false, .release);
         }
@@ -88,7 +88,7 @@ pub const ShmPool = struct {
         }
 
         const mapped_size = calculateRequiredSize(buffer_count, buffer_size, ring_capacity);
-        
+
         var path_buf: [256:0]u8 = undefined;
         const path_z = try std.fmt.bufPrintZ(&path_buf, "{s}", .{path});
 
@@ -135,19 +135,19 @@ pub const ShmPool = struct {
 
         // 计算偏移量
         var current_offset: usize = @sizeOf(ShmPoolHeader);
-        
+
         const rx_ring_ptr = base_addr + current_offset;
         current_offset += @sizeOf(ShmSlot) * ring_capacity;
-        
+
         const tx_ring_ptr = base_addr + current_offset;
         current_offset += @sizeOf(ShmSlot) * ring_capacity;
-        
+
         const ref_counts_ptr = base_addr + current_offset;
         current_offset += @sizeOf(std.atomic.Value(u32)) * buffer_count;
-        
+
         const free_stack_ptr = base_addr + current_offset;
         current_offset += @sizeOf(u32) * buffer_count;
-        
+
         const buffers_ptr = base_addr + current_offset;
 
         const self = Self{
@@ -159,7 +159,7 @@ pub const ShmPool = struct {
             .tx_ring = @as([*]ShmSlot, @ptrFromInt(tx_ring_ptr))[0..ring_capacity],
             .ref_counts = @as([*]std.atomic.Value(u32), @ptrFromInt(ref_counts_ptr))[0..buffer_count],
             .free_stack = @as([*]u32, @ptrFromInt(free_stack_ptr))[0..buffer_count],
-            .buffers = @as([*]u8, @ptrFromInt(buffers_ptr))[0..@as(usize, buffer_count) * buffer_size],
+            .buffers = @as([*]u8, @ptrFromInt(buffers_ptr))[0 .. @as(usize, buffer_count) * buffer_size],
         };
 
         if (is_creator) {
@@ -175,10 +175,12 @@ pub const ShmPool = struct {
             header.ring_capacity = ring_capacity;
             header.ring_mask = ring_capacity - 1;
             header.alloc_lock = std.atomic.Value(bool).init(false);
-            header.free_stack_top = buffer_count;
+            // Descriptor index zero is reserved for control frames, so it must
+            // never be allocated as a data buffer.
+            header.free_stack_top = buffer_count - 1;
 
             // 初始化 free stack & refcounts
-            for (self.free_stack, 0..) |*item, idx| {
+            for (self.free_stack[0 .. buffer_count - 1], 1..) |*item, idx| {
                 item.* = @intCast(idx);
             }
             for (self.ref_counts) |*rc_val| {
@@ -261,7 +263,8 @@ pub const ShmPool = struct {
         if (self.header.free_stack_top == 0) return null;
         self.header.free_stack_top -= 1;
         const buf_idx = self.free_stack[self.header.free_stack_top];
-        
+        if (buf_idx == 0) return null;
+
         // 初始引用计数设为 1
         self.ref_counts[buf_idx].store(1, .release);
         return buf_idx;
@@ -269,13 +272,13 @@ pub const ShmPool = struct {
 
     /// 增加 Buffer 引用计数
     pub fn retainBuffer(self: *Self, buf_idx: u32) void {
-        if (buf_idx >= self.header.buffer_count) return;
+        if (buf_idx == 0 or buf_idx >= self.header.buffer_count) return;
         _ = self.ref_counts[buf_idx].fetchAdd(1, .acq_rel);
     }
 
     /// 减少 Buffer 引用计数，归零时回收到 free stack
     pub fn releaseBuffer(self: *Self, buf_idx: u32) void {
-        if (buf_idx >= self.header.buffer_count) return;
+        if (buf_idx == 0 or buf_idx >= self.header.buffer_count) return;
         const prev = self.ref_counts[buf_idx].fetchSub(1, .acq_rel);
         if (prev == 1) {
             // 引用计数归零，回收 Buffer
@@ -283,7 +286,7 @@ pub const ShmPool = struct {
             lock.lock();
             defer lock.unlock();
 
-            if (self.header.free_stack_top < self.header.buffer_count) {
+            if (self.header.free_stack_top < self.header.buffer_count - 1) {
                 self.free_stack[self.header.free_stack_top] = buf_idx;
                 self.header.free_stack_top += 1;
             }
@@ -366,7 +369,7 @@ pub const ShmPool = struct {
             const r = self.header.rx_read_index.load(.monotonic);
             const slot = &self.rx_ring[r & mask];
             const seq = slot.sequence.load(.acquire);
-            
+
             // 只有当 seq 等于 r + 1 时，说明该槽已被写入就绪
             if (seq == r + 1) {
                 // 尝试 CAS 推进 read 指针抢占该槽
@@ -379,10 +382,10 @@ pub const ShmPool = struct {
                 // 失败说明被其他 worker 抢占，重试
                 continue;
             }
-            
+
             const w = self.header.rx_write_index.load(.monotonic);
             if (r == w) return false; // 队列空
-            
+
             // 否则处于暂时的读写交错，进行自旋重试或直接退出
             std.atomic.spinLoopHint();
         }
@@ -437,7 +440,7 @@ pub const ShmPool = struct {
                 }
                 continue;
             }
-            
+
             const w = self.header.tx_write_index.load(.monotonic);
             if (r == w) return false; // 队列空
 
