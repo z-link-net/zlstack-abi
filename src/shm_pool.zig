@@ -391,6 +391,29 @@ pub const ShmPool = struct {
         }
     }
 
+    /// RX 环占用（write - read），供 daemon 诊断 app 消费停滞。
+    pub fn rxRingOccupancy(self: *const Self) u64 {
+        const w = self.header.rx_write_index.load(.monotonic);
+        const r = self.header.rx_read_index.load(.monotonic);
+        return w -% r;
+    }
+
+    /// 强制回收最旧未消费的 RX 槽位（防死锁）。
+    /// 当 app 消费停滞导致 ring 满、delivery 无法投递时，由 daemon 推进
+    /// read_index 腾出槽位，返回被覆盖条目的 desc（调用方必须释放其数据缓冲）。
+    /// 返回 null 表示 ring 空或 CAS 失败。
+    pub fn forceReclaimRxSlot(self: *Self) ?ShmDescriptor {
+        const mask = self.header.ring_mask;
+        const r = self.header.rx_read_index.load(.monotonic);
+        const w = self.header.rx_write_index.load(.monotonic);
+        if (r == w) return null; // ring 空，无需回收
+        const slot = &self.rx_ring[r & mask];
+        const desc = slot.desc;
+        if (self.header.rx_read_index.cmpxchgWeak(r, r + 1, .acq_rel, .acquire) != null) return null;
+        slot.sequence.store(r + self.header.ring_capacity, .release);
+        return desc;
+    }
+
     // =========================================================================
     // MPSC TX 环操作 (多生产者 App Workers -> 单消费者 Daemon)
     // =========================================================================
