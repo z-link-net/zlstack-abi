@@ -14,6 +14,7 @@ pub const IpcMsgType = enum(u8) {
     register_async = 7, // 客户端在 register_app 之后再次 connect，用于纯 async_event 通道
     bind_port_all = 8, // 广播到所有 processing shards 的监听端口绑定
     register_worker = 9, // 注册 worker 并分配 AF_XDP 队列
+    bind_udp_port = 10,
 };
 
 /// IPC 消息头部 (extern struct, C ABI 兼容)
@@ -129,7 +130,7 @@ pub const RegisterWorkerResp = extern struct {
 pub fn expectedRequestLen(msg_type: IpcMsgType) ?usize {
     return switch (msg_type) {
         .register_app => @sizeOf(RegisterAppReq),
-        .bind_port, .bind_port_all => @sizeOf(BindPortReq),
+        .bind_port, .bind_port_all, .bind_udp_port => @sizeOf(BindPortReq),
         .connect_req => @sizeOf(ConnectReq),
         .accept_conn => @sizeOf(AcceptConnReq),
         .close_conn => @sizeOf(CloseConnReq),
