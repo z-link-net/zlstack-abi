@@ -35,6 +35,47 @@ pub const ShmPoolHeader = extern struct {
     free_stack_top: u32,
 };
 
+pub const SlabClass = enum(u8) {
+    slab_512b = 0,
+    slab_2kb = 1,
+    slab_8kb = 2,
+    slab_64kb = 3,
+
+    pub fn bufferSize(self: SlabClass) u32 {
+        return switch (self) {
+            .slab_512b => 512,
+            .slab_2kb => 2048,
+            .slab_8kb => 8192,
+            .slab_64kb => 65536,
+        };
+    }
+
+    pub fn fromSize(size: usize) SlabClass {
+        if (size <= 512) return .slab_512b;
+        if (size <= 2048) return .slab_2kb;
+        if (size <= 8192) return .slab_8kb;
+        return .slab_64kb;
+    }
+};
+
+pub const WatermarkLevel = enum(u8) {
+    normal = 0,
+    warning = 1,
+    critical = 2,
+
+    pub fn isBackpressure(self: WatermarkLevel) bool {
+        return self != .normal;
+    }
+};
+
+pub const ShmPoolStats = struct {
+    total_buffers: u32,
+    free_buffers: u32,
+    used_buffers: u32,
+    usage_ratio: f32,
+    watermark: WatermarkLevel,
+};
+
 /// 共享内存池管理器实例
 pub const ShmPool = struct {
     fd: i32,
@@ -245,47 +286,6 @@ pub const ShmPool = struct {
         const path_z = std.fmt.bufPrintZ(&path_buf, "{s}", .{self.hugepage_path}) catch return;
         _ = std.os.linux.unlink(path_z.ptr);
     }
-
-pub const SlabClass = enum(u8) {
-    slab_512b = 0,
-    slab_2kb = 1,
-    slab_8kb = 2,
-    slab_64kb = 3,
-
-    pub fn bufferSize(self: SlabClass) u32 {
-        return switch (self) {
-            .slab_512b => 512,
-            .slab_2kb => 2048,
-            .slab_8kb => 8192,
-            .slab_64kb => 65536,
-        };
-    }
-
-    pub fn fromSize(size: usize) SlabClass {
-        if (size <= 512) return .slab_512b;
-        if (size <= 2048) return .slab_2kb;
-        if (size <= 8192) return .slab_8kb;
-        return .slab_64kb;
-    }
-};
-
-pub const WatermarkLevel = enum(u8) {
-    normal = 0,
-    warning = 1,
-    critical = 2,
-
-    pub fn isBackpressure(self: WatermarkLevel) bool {
-        return self != .normal;
-    }
-};
-
-pub const ShmPoolStats = struct {
-    total_buffers: u32,
-    free_buffers: u32,
-    used_buffers: u32,
-    usage_ratio: f32,
-    watermark: WatermarkLevel,
-};
 
     // =========================================================================
     // 零拷贝 Buffer 分配器 (跨进程互斥自旋锁保护)
@@ -639,4 +639,27 @@ test "rx reservation returns null when ring is full" {
     }
 
     try std.testing.expect(pool.rxReserve() == null);
+}
+
+test "SlabClass sizing and alloc / slice / release lifecycle" {
+    var pool = try testPool(8);
+    defer deinitTestPool(&pool);
+
+    try std.testing.expectEqual(@as(u32, 512), SlabClass.slab_512b.bufferSize());
+    try std.testing.expectEqual(@as(u32, 2048), SlabClass.slab_2kb.bufferSize());
+    try std.testing.expectEqual(@as(u32, 8192), SlabClass.slab_8kb.bufferSize());
+    try std.testing.expectEqual(@as(u32, 65536), SlabClass.slab_64kb.bufferSize());
+
+    try std.testing.expectEqual(SlabClass.slab_512b, SlabClass.fromSize(256));
+    try std.testing.expectEqual(SlabClass.slab_2kb, SlabClass.fromSize(1024));
+    try std.testing.expectEqual(SlabClass.slab_8kb, SlabClass.fromSize(4096));
+    try std.testing.expectEqual(SlabClass.slab_64kb, SlabClass.fromSize(32768));
+
+    const buf_idx = pool.allocSlabWithWatermark(.slab_512b, false) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(buf_idx > 0);
+
+    const slice = pool.getSlabSlice(.slab_512b, buf_idx) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 64), slice.len); // pool buffer_size is 64
+
+    pool.releaseSlab(.slab_512b, buf_idx);
 }
