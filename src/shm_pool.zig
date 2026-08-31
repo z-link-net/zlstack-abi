@@ -246,6 +246,24 @@ pub const ShmPool = struct {
         _ = std.os.linux.unlink(path_z.ptr);
     }
 
+pub const WatermarkLevel = enum(u8) {
+    normal = 0,
+    warning = 1,
+    critical = 2,
+
+    pub fn isBackpressure(self: WatermarkLevel) bool {
+        return self != .normal;
+    }
+};
+
+pub const ShmPoolStats = struct {
+    total_buffers: u32,
+    free_buffers: u32,
+    used_buffers: u32,
+    usage_ratio: f32,
+    watermark: WatermarkLevel,
+};
+
     // =========================================================================
     // 零拷贝 Buffer 分配器 (跨进程互斥自旋锁保护)
     // =========================================================================
@@ -254,13 +272,55 @@ pub const ShmPool = struct {
         return SpinLock{ .state = &self.header.alloc_lock };
     }
 
-    /// 申请空闲 Buffer
-    pub fn allocBuffer(self: *Self) ?u32 {
+    /// 获取内存池实时用量与水位线统计
+    pub fn getStats(self: *const Self) ShmPoolStats {
+        const total = self.header.buffer_count -| 1;
+        const free = self.header.free_stack_top;
+        const used = total -| free;
+        const ratio = if (total > 0) @as(f32, @floatFromInt(used)) / @as(f32, @floatFromInt(total)) else 0.0;
+        const wm: WatermarkLevel = if (ratio >= 0.85)
+            .critical
+        else if (ratio >= 0.70)
+            .warning
+        else
+            .normal;
+        return .{
+            .total_buffers = total,
+            .free_buffers = free,
+            .used_buffers = used,
+            .usage_ratio = ratio,
+            .watermark = wm,
+        };
+    }
+
+    /// 获取当前水位线级别 (Normal / Warning / Critical)
+    pub fn getWatermark(self: *const Self) WatermarkLevel {
+        const total = self.header.buffer_count -| 1;
+        const free = self.header.free_stack_top;
+        const used = total -| free;
+        const ratio = if (total > 0) @as(f32, @floatFromInt(used)) / @as(f32, @floatFromInt(total)) else 0.0;
+        if (ratio >= 0.85) return .critical;
+        if (ratio >= 0.70) return .warning;
+        return .normal;
+    }
+
+    /// 支持三级水位线反压管制的 Buffer 分配
+    pub fn allocBufferWithWatermark(self: *Self, allow_critical: bool) ?u32 {
         const lock = self.getLock();
         lock.lock();
         defer lock.unlock();
 
         if (self.header.free_stack_top == 0) return null;
+
+        // 非紧急分配（如普通数据包）在 Critical 水位线（>85%）时预留 15% buffer 供控制帧使用，防止死锁
+        if (!allow_critical) {
+            const total = self.header.buffer_count -| 1;
+            const critical_reserve = total * 15 / 100;
+            if (self.header.free_stack_top <= critical_reserve) {
+                return null;
+            }
+        }
+
         self.header.free_stack_top -= 1;
         const buf_idx = self.free_stack[self.header.free_stack_top];
         if (buf_idx == 0) return null;
@@ -268,6 +328,11 @@ pub const ShmPool = struct {
         // 初始引用计数设为 1
         self.ref_counts[buf_idx].store(1, .release);
         return buf_idx;
+    }
+
+    /// 申请空闲 Buffer（默认允许使用全部缓冲区）
+    pub fn allocBuffer(self: *Self) ?u32 {
+        return self.allocBufferWithWatermark(true);
     }
 
     /// 增加 Buffer 引用计数
