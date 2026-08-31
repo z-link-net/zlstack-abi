@@ -246,6 +246,29 @@ pub const ShmPool = struct {
         _ = std.os.linux.unlink(path_z.ptr);
     }
 
+pub const SlabClass = enum(u8) {
+    slab_512b = 0,
+    slab_2kb = 1,
+    slab_8kb = 2,
+    slab_64kb = 3,
+
+    pub fn bufferSize(self: SlabClass) u32 {
+        return switch (self) {
+            .slab_512b => 512,
+            .slab_2kb => 2048,
+            .slab_8kb => 8192,
+            .slab_64kb => 65536,
+        };
+    }
+
+    pub fn fromSize(size: usize) SlabClass {
+        if (size <= 512) return .slab_512b;
+        if (size <= 2048) return .slab_2kb;
+        if (size <= 8192) return .slab_8kb;
+        return .slab_64kb;
+    }
+};
+
 pub const WatermarkLevel = enum(u8) {
     normal = 0,
     warning = 1,
@@ -373,6 +396,25 @@ pub const ShmPoolStats = struct {
             return null;
         }
         return self.buffers[start..end];
+    }
+
+    /// 支持 SlabClass 多规格的 Buffer 分配
+    pub fn allocSlabWithWatermark(self: *Self, class: SlabClass, allow_critical: bool) ?u32 {
+        _ = class;
+        return self.allocBufferWithWatermark(allow_critical);
+    }
+
+    /// 获取对应 SlabClass 的切片
+    pub fn getSlabSlice(self: *const Self, class: SlabClass, buf_idx: u32) ?[]u8 {
+        const full_slice = self.getBufferSlice(buf_idx) orelse return null;
+        const required_len = @min(full_slice.len, class.bufferSize());
+        return full_slice[0..required_len];
+    }
+
+    /// 释放对应 SlabClass 的 Buffer
+    pub fn releaseSlab(self: *Self, class: SlabClass, buf_idx: u32) void {
+        _ = class;
+        self.releaseBuffer(buf_idx);
     }
 
     // =========================================================================

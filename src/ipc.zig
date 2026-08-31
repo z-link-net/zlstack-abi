@@ -15,6 +15,7 @@ pub const IpcMsgType = enum(u8) {
     bind_port_all = 8, // 广播到所有 processing shards 的监听端口绑定
     register_worker = 9, // 注册 worker 并分配 AF_XDP 队列
     bind_udp_port = 10,
+    handoff_takeover = 11, // 零停机连接迁移与热接管
 };
 
 /// IPC 消息头部 (extern struct, C ABI 兼容)
@@ -126,6 +127,18 @@ pub const RegisterWorkerResp = extern struct {
     queue_id: u32,
 };
 
+pub const HandoffTakeoverReq = extern struct {
+    old_pid: i32,
+    new_pid: i32,
+    port: u16,
+    reserved: u16 = 0,
+};
+
+pub const HandoffTakeoverResp = extern struct {
+    status: i32,
+    active_conn_count: u32,
+};
+
 /// Returns the exact request payload size for a supported v1 command.
 pub fn expectedRequestLen(msg_type: IpcMsgType) ?usize {
     return switch (msg_type) {
@@ -135,6 +148,7 @@ pub fn expectedRequestLen(msg_type: IpcMsgType) ?usize {
         .accept_conn => @sizeOf(AcceptConnReq),
         .close_conn => @sizeOf(CloseConnReq),
         .register_worker => @sizeOf(RegisterWorkerReq),
+        .handoff_takeover => @sizeOf(HandoffTakeoverReq),
         .async_event, .register_async => null,
     };
 }
