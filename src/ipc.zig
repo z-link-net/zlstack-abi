@@ -16,6 +16,7 @@ pub const IpcMsgType = enum(u8) {
     register_worker = 9, // 注册 worker 并分配 AF_XDP 队列
     bind_udp_port = 10,
     handoff_takeover = 11, // 零停机连接迁移与热接管
+    accept_conn_batch = 12, // 批量 accept：一次 IPC 往返接受多个连接
 };
 
 /// IPC 消息头部 (extern struct, C ABI 兼容)
@@ -108,6 +109,22 @@ pub const AcceptConnResp = extern struct {
     conn_id: u64,
 };
 
+/// 单次批量 accept 的最大连接数。响应载荷为固定大小数组，
+/// 每个连接附带一对 rx/tx eventfd（经 SCM_RIGHTS 传递，共 2*N 个 fd）。
+pub const ACCEPT_BATCH_MAX: usize = 16;
+
+pub const AcceptBatchReq = extern struct {
+    listener_id: u64,
+    max_count: u32,
+    reserved: u32 = 0,
+};
+
+pub const AcceptBatchResp = extern struct {
+    status: i32,
+    count: u32,
+    conn_ids: [ACCEPT_BATCH_MAX]u64 = [_]u64{0} ** ACCEPT_BATCH_MAX,
+};
+
 pub const CloseConnReq = extern struct {
     conn_id: u64,
 };
@@ -146,6 +163,7 @@ pub fn expectedRequestLen(msg_type: IpcMsgType) ?usize {
         .bind_port, .bind_port_all, .bind_udp_port => @sizeOf(BindPortReq),
         .connect_req => @sizeOf(ConnectReq),
         .accept_conn => @sizeOf(AcceptConnReq),
+        .accept_conn_batch => @sizeOf(AcceptBatchReq),
         .close_conn => @sizeOf(CloseConnReq),
         .register_worker => @sizeOf(RegisterWorkerReq),
         .handoff_takeover => @sizeOf(HandoffTakeoverReq),

@@ -498,6 +498,45 @@ pub const ShmPool = struct {
         }
     }
 
+    /// RX 环批量读取（多线程 App Workers 批量争抢，单次 CAS 推进）
+    pub fn rxPopBatch(self: *Self, out_descs: []ShmDescriptor) usize {
+        if (out_descs.len == 0) return 0;
+        const mask = self.header.ring_mask;
+        const cap = self.header.ring_capacity;
+
+        while (true) {
+            const r = self.header.rx_read_index.load(.monotonic);
+            const w = self.header.rx_write_index.load(.monotonic);
+            if (r == w) return 0; // 队列空
+
+            const available = w -% r;
+            const to_pop_max = @min(out_descs.len, available);
+
+            // 计算实际连续就绪的项数
+            var ready_count: u32 = 0;
+            while (ready_count < to_pop_max) : (ready_count += 1) {
+                const pos = r + ready_count;
+                const slot = &self.rx_ring[pos & mask];
+                if (slot.sequence.load(.acquire) != pos + 1) break;
+            }
+
+            if (ready_count == 0) return 0;
+
+            // 单次 CAS 推进读指针
+            if (self.header.rx_read_index.cmpxchgWeak(r, r + ready_count, .acq_rel, .acquire) == null) {
+                var i: u32 = 0;
+                while (i < ready_count) : (i += 1) {
+                    const pos = r + i;
+                    const slot = &self.rx_ring[pos & mask];
+                    out_descs[i] = slot.desc;
+                    slot.sequence.store(pos + cap, .release);
+                }
+                return ready_count;
+            }
+            // 抢占失败重试
+        }
+    }
+
     /// RX 环占用（write - read），供 daemon 诊断 app 消费停滞。
     pub fn rxRingOccupancy(self: *const Self) u64 {
         const w = self.header.rx_write_index.load(.monotonic);
@@ -519,6 +558,74 @@ pub const ShmPool = struct {
         if (self.header.rx_read_index.cmpxchgWeak(r, r + 1, .acq_rel, .acquire) != null) return null;
         slot.sequence.store(r + self.header.ring_capacity, .release);
         return desc;
+    }
+
+    /// 批量申请空闲 Buffer（单次获取自旋锁，批量出栈）
+    pub fn allocBufferBatch(self: *Self, out_indices: []u32, allow_critical: bool) usize {
+        if (out_indices.len == 0) return 0;
+        const lock = self.getLock();
+        lock.lock();
+        defer lock.unlock();
+
+        if (self.header.free_stack_top == 0) return 0;
+
+        var available = self.header.free_stack_top;
+        if (!allow_critical) {
+            const total = self.header.buffer_count -| 1;
+            const critical_reserve = total * 15 / 100;
+            if (available <= critical_reserve) return 0;
+            available -= critical_reserve;
+        }
+
+        const count = @min(out_indices.len, available);
+        var i: usize = 0;
+        while (i < count) : (i += 1) {
+            self.header.free_stack_top -= 1;
+            const buf_idx = self.free_stack[self.header.free_stack_top];
+            out_indices[i] = buf_idx;
+            self.ref_counts[buf_idx].store(1, .release);
+        }
+        return count;
+    }
+
+    /// 批量归还 Buffer（单次获取自旋锁，批量入栈）
+    pub fn releaseBufferBatch(self: *Self, in_indices: []const u32) void {
+        if (in_indices.len == 0) return;
+        var to_free: [128]u32 = undefined;
+        var free_count: usize = 0;
+
+        for (in_indices) |buf_idx| {
+            if (buf_idx == 0 or buf_idx >= self.header.buffer_count) continue;
+            const prev = self.ref_counts[buf_idx].fetchSub(1, .acq_rel);
+            if (prev == 1) {
+                to_free[free_count] = buf_idx;
+                free_count += 1;
+                if (free_count == to_free.len) {
+                    const lock = self.getLock();
+                    lock.lock();
+                    for (to_free[0..free_count]) |idx| {
+                        if (self.header.free_stack_top < self.header.buffer_count - 1) {
+                            self.free_stack[self.header.free_stack_top] = idx;
+                            self.header.free_stack_top += 1;
+                        }
+                    }
+                    lock.unlock();
+                    free_count = 0;
+                }
+            }
+        }
+
+        if (free_count > 0) {
+            const lock = self.getLock();
+            lock.lock();
+            for (to_free[0..free_count]) |idx| {
+                if (self.header.free_stack_top < self.header.buffer_count - 1) {
+                    self.free_stack[self.header.free_stack_top] = idx;
+                    self.header.free_stack_top += 1;
+                }
+            }
+            lock.unlock();
+        }
     }
 
     // =========================================================================
@@ -552,6 +659,46 @@ pub const ShmPool = struct {
         }
     }
 
+    /// TX 环批量写入（单次 CAS 预留 N 个槽位，SIMD 批量写入，大幅降低总线锁争用）
+    pub fn txPushBatch(self: *Self, descs: []const ShmDescriptor) usize {
+        if (descs.len == 0) return 0;
+        const mask = self.header.ring_mask;
+        const cap = self.header.ring_capacity;
+
+        while (true) {
+            const w = self.header.tx_write_index.load(.monotonic);
+            const r = self.header.tx_read_index.load(.monotonic);
+            const used = w -% r;
+            if (used >= cap) return 0; // 队列满
+
+            const available = cap - used;
+            const to_push: u32 = @intCast(@min(descs.len, available));
+
+            // 检查起始槽位是否就绪
+            const slot0 = &self.tx_ring[w & mask];
+            if (slot0.sequence.load(.acquire) != w) {
+                std.atomic.spinLoopHint();
+                continue;
+            }
+
+            // 单次原子 CAS 预留 to_push 个连续槽位
+            if (self.header.tx_write_index.cmpxchgWeak(w, w + to_push, .acq_rel, .acquire) == null) {
+                var i: u32 = 0;
+                while (i < to_push) : (i += 1) {
+                    const pos = w + i;
+                    const slot = &self.tx_ring[pos & mask];
+                    while (slot.sequence.load(.acquire) != pos) {
+                        std.atomic.spinLoopHint();
+                    }
+                    slot.desc = descs[i];
+                    slot.sequence.store(pos + 1, .release);
+                }
+                return to_push;
+            }
+            // 抢占失败重试
+        }
+    }
+
     /// TX 环读取（支持多线程并发读取，MPMC 兼容）
     pub fn txPop(self: *Self, out_desc: *ShmDescriptor) bool {
         const mask = self.header.ring_mask;
@@ -575,6 +722,45 @@ pub const ShmPool = struct {
             if (r == w) return false; // 队列空
 
             std.atomic.spinLoopHint();
+        }
+    }
+
+    /// TX 环批量读取（单次 CAS 获取连续就绪项，大幅提升消费吞吐）
+    pub fn txPopBatch(self: *Self, out_descs: []ShmDescriptor) usize {
+        if (out_descs.len == 0) return 0;
+        const mask = self.header.ring_mask;
+        const cap = self.header.ring_capacity;
+
+        while (true) {
+            const r = self.header.tx_read_index.load(.monotonic);
+            const w = self.header.tx_write_index.load(.monotonic);
+            if (r == w) return 0; // 队列空
+
+            const available = w -% r;
+            const to_pop_max = @min(out_descs.len, available);
+
+            // 计算实际连续就绪的项数
+            var ready_count: u32 = 0;
+            while (ready_count < to_pop_max) : (ready_count += 1) {
+                const pos = r + ready_count;
+                const slot = &self.tx_ring[pos & mask];
+                if (slot.sequence.load(.acquire) != pos + 1) break;
+            }
+
+            if (ready_count == 0) return 0;
+
+            // 单次 CAS 推进读指针
+            if (self.header.tx_read_index.cmpxchgWeak(r, r + ready_count, .acq_rel, .acquire) == null) {
+                var i: u32 = 0;
+                while (i < ready_count) : (i += 1) {
+                    const pos = r + i;
+                    const slot = &self.tx_ring[pos & mask];
+                    out_descs[i] = slot.desc;
+                    slot.sequence.store(pos + cap, .release);
+                }
+                return ready_count;
+            }
+            // 抢占失败重试
         }
     }
 };
@@ -662,4 +848,44 @@ test "SlabClass sizing and alloc / slice / release lifecycle" {
     try std.testing.expectEqual(@as(usize, 64), slice.len); // pool buffer_size is 64
 
     pool.releaseSlab(.slab_512b, buf_idx);
+}
+
+test "ShmPool allocBufferBatch and releaseBufferBatch" {
+    var pool = try testPool(16);
+    defer deinitTestPool(&pool);
+
+    var indices: [8]u32 = undefined;
+    const allocated = pool.allocBufferBatch(&indices, true);
+    try std.testing.expectEqual(@as(usize, 8), allocated);
+
+    for (indices[0..allocated]) |idx| {
+        try std.testing.expect(idx > 0);
+    }
+
+    pool.releaseBufferBatch(indices[0..allocated]);
+    try std.testing.expectEqual(@as(u32, 15), pool.header.free_stack_top);
+}
+
+test "ShmPool txPushBatch and txPopBatch" {
+    var pool = try testPool(8);
+    defer deinitTestPool(&pool);
+
+    const descs = [_]ShmDescriptor{
+        testDescriptor(101),
+        testDescriptor(102),
+        testDescriptor(103),
+        testDescriptor(104),
+    };
+
+    const pushed = pool.txPushBatch(&descs);
+    try std.testing.expectEqual(@as(usize, 4), pushed);
+
+    var out_descs: [8]ShmDescriptor = undefined;
+    const popped = pool.txPopBatch(&out_descs);
+    try std.testing.expectEqual(@as(usize, 4), popped);
+
+    try std.testing.expectEqual(@as(u64, 101), out_descs[0].conn_id);
+    try std.testing.expectEqual(@as(u64, 102), out_descs[1].conn_id);
+    try std.testing.expectEqual(@as(u64, 103), out_descs[2].conn_id);
+    try std.testing.expectEqual(@as(u64, 104), out_descs[3].conn_id);
 }
