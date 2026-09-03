@@ -7,7 +7,7 @@ const zabi = @import("zlstack_abi");
 
 test "v1.1 reset and IPC record constants are stable" {
     try std.testing.expectEqual(@as(c_int, 8), @intFromEnum(zabi.EventType.reset));
-    try std.testing.expectEqual(@as(usize, 256), zabi.ipc.MAX_IPC_RECORD_BYTES);
+    try std.testing.expectEqual(@as(usize, 1024), zabi.ipc.MAX_IPC_RECORD_BYTES);
     try std.testing.expectEqual(@as(u32, 1), zabi.ipc.ShmDescriptor.FLAG_FIN);
     try std.testing.expectEqual(@as(u32, 2), zabi.ipc.ShmDescriptor.FLAG_RST);
     try std.testing.expectEqual(@as(u32, 4), zabi.ipc.ShmDescriptor.FLAG_ERR);

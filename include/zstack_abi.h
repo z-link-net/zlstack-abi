@@ -163,7 +163,7 @@ typedef char zlstack_event_size_check[sizeof(zlstack_event_t) == 64 ? 1 : -1];
  * ZSTACK_MAX_IPC_RECORD_BYTES. reserved must be zero.
  * ============================================================================ */
 
-#define ZSTACK_MAX_IPC_RECORD_BYTES 256
+#define ZSTACK_MAX_IPC_RECORD_BYTES 1024
 
 typedef struct {
     uint32_t magic;      /* "ZLST" */

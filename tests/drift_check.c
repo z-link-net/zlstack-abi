@@ -10,7 +10,7 @@ typedef char zabi_check_event_size[sizeof(zlstack_event_t) == 64 ? 1 : -1];
 typedef char zabi_check_config_size[sizeof(zlstack_config_t) == 56 ? 1 : -1];
 
 _Static_assert(ZLSTACK_EVENT_RESET == 8, "reset event value drift");
-_Static_assert(ZSTACK_MAX_IPC_RECORD_BYTES == 256, "IPC max record drift");
+_Static_assert(ZSTACK_MAX_IPC_RECORD_BYTES == 1024, "IPC max record drift");
 _Static_assert(sizeof(zstack_ipc_header_t) == 8, "IPC header layout drift");
 
 // 编译期偏移断言

@@ -28,7 +28,8 @@ pub const IpcHeader = extern struct {
 };
 
 /// Maximum total size of one IPC control record, including IpcHeader.
-pub const MAX_IPC_RECORD_BYTES: usize = 256;
+/// 放大以支持批量 accept 响应承载更多 conn_ids（ACCEPT_BATCH_MAX 64 × u64 = 512B）。
+pub const MAX_IPC_RECORD_BYTES: usize = 1024;
 
 /// 环上投递的零拷贝数据包描述符
 pub const ShmDescriptor = extern struct {
@@ -111,7 +112,10 @@ pub const AcceptConnResp = extern struct {
 
 /// 单次批量 accept 的最大连接数。响应载荷为固定大小数组，
 /// 每个连接附带一对 rx/tx eventfd（经 SCM_RIGHTS 传递，共 2*N 个 fd）。
-pub const ACCEPT_BATCH_MAX: usize = 16;
+/// 64 连接 = 128 fd < SCM_RIGHTS 单条 cmsg 上限(~253)，安全。
+/// P0-3 2026-09-02: 16→64，单批 IPC 往返取更多连接，减少 accept_ready
+/// re-notify ping-pong 次数（高并发建连吞吐受每往返连接数限制）。
+pub const ACCEPT_BATCH_MAX: usize = 64;
 
 pub const AcceptBatchReq = extern struct {
     listener_id: u64,
