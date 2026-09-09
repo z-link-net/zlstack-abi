@@ -33,7 +33,29 @@ pub const ShmPoolHeader = extern struct {
     // 分配锁
     alloc_lock: std.atomic.Value(bool) align(64),
     free_stack_top: u32,
+
+    /// P1-PERF 2026-09-08: need_wakeup 双端状态字。
+    /// 共享内存头中跨进程可见的原子标志，消除高吞吐下每次投递数据都
+    /// write(eventfd) 的内核调用：
+    ///   - SHM_FLAG_APP_SLEEPING：应用侧 worker 进入 epoll_wait 睡眠前置位
+    ///     （release），醒来后清除；daemon 投递前检查，未置位则跳过 eventfd 写。
+    ///   - SHM_FLAG_DAEMON_SLEEPING：daemon 侧队列空闲退避标志（预留，
+    ///     app 侧 push 前可据此跳过 tx eventfd 写）。
+    /// 该字段必须附加在头部末尾（append-only ABI），zlcore 本地副本
+    /// 与 zlstack-abi 保持布局完全一致。
+    flags: std.atomic.Value(u32) align(64),
+    /// P1-PERF 2026-09-08 (Task4): 睡眠 worker 计数。
+    /// 多 worker 共享同一个 app SHM pool 时，单个睡眠位会被唤醒的 worker
+    /// 清除，导致仍在睡眠的 worker 遗漏 eventfd 唤醒。用计数替代位标志：
+    /// 每个 worker 进入阻塞 epoll_wait 前 fetchAdd(1)、醒来后 fetchSub(1)。
+    /// daemon 判定 appIsAwake() = (app_sleeping_count==0)：只有全部 worker
+    /// 都在忙于轮询时才跳过 write(eventfd)，任何 worker 睡眠都严格写唤醒。
+    app_sleeping_count: std.atomic.Value(u32) align(64),
 };
+
+/// P1-PERF 2026-09-08: 双端 need_wakeup 标志位。
+pub const SHM_FLAG_APP_SLEEPING: u32 = 1 << 0;
+pub const SHM_FLAG_DAEMON_SLEEPING: u32 = 1 << 1;
 
 pub const SlabClass = enum(u8) {
     slab_512b = 0,
@@ -216,6 +238,8 @@ pub const ShmPool = struct {
             header.ring_capacity = ring_capacity;
             header.ring_mask = ring_capacity - 1;
             header.alloc_lock = std.atomic.Value(bool).init(false);
+            header.flags = std.atomic.Value(u32).init(0);
+            header.app_sleeping_count = std.atomic.Value(u32).init(0);
             // Descriptor index zero is reserved for control frames, so it must
             // never be allocated as a data buffer.
             header.free_stack_top = buffer_count - 1;

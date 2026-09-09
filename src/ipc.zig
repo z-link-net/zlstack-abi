@@ -17,6 +17,7 @@ pub const IpcMsgType = enum(u8) {
     bind_udp_port = 10,
     handoff_takeover = 11, // 零停机连接迁移与热接管
     accept_conn_batch = 12, // 批量 accept：一次 IPC 往返接受多个连接
+    close_conn_batch = 13, // 批量 close：单条 IPC 携带至多 CLOSE_BATCH_MAX 个连接，根除 FIN 洪峰下的 UDS 拥塞
 };
 
 /// IPC 消息头部 (extern struct, C ABI 兼容)
@@ -137,6 +138,25 @@ pub const CloseConnResp = extern struct {
     status: i32,
 };
 
+/// 单次批量 close 的最大连接数。raw 载荷大小：
+/// 4(count) + 4(padding) + 32*8(conn_ids) = 264B，远小于
+/// MAX_IPC_RECORD_BYTES(1024) - IpcHeader。单条 IPC 携带 32 个连接
+/// 替代 32 次逐连接 close_conn（每次一个 sendmsg 内核往返），
+/// 在 FIN 洪峰（批量断连）下根除 UDS 发送队列拥塞。
+/// 旧版/非批处理客户端继续使用 close_conn = 5（向后兼容 fallback）。
+pub const CLOSE_BATCH_MAX: usize = 32;
+
+pub const CloseBatchReq = extern struct {
+    count: u32,
+    reserved: u32 = 0,
+    conn_ids: [CLOSE_BATCH_MAX]u64 = [_]u64{0} ** CLOSE_BATCH_MAX,
+};
+
+pub const CloseBatchResp = extern struct {
+    status: i32,
+    closed_count: u32,
+};
+
 pub const RegisterWorkerReq = extern struct {
     worker_id: u16,
     numa_node: u32,
@@ -169,6 +189,7 @@ pub fn expectedRequestLen(msg_type: IpcMsgType) ?usize {
         .accept_conn => @sizeOf(AcceptConnReq),
         .accept_conn_batch => @sizeOf(AcceptBatchReq),
         .close_conn => @sizeOf(CloseConnReq),
+        .close_conn_batch => @sizeOf(CloseBatchReq),
         .register_worker => @sizeOf(RegisterWorkerReq),
         .handoff_takeover => @sizeOf(HandoffTakeoverReq),
         .async_event, .register_async => null,

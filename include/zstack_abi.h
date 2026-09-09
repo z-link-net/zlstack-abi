@@ -174,6 +174,40 @@ typedef struct {
 
 typedef char zstack_ipc_header_size_check[sizeof(zstack_ipc_header_t) == 8 ? 1 : -1];
 
+/* ----------------------------------------------------------------------------
+ * IPC Message Types
+ *
+ * 枚举值永不复用。close_conn_batch (13) 是批量断连接口；旧版/非批处理客户端
+ * 继续使用 close_conn = 5（向后兼容 fallback）。
+ * -------------------------------------------------------------------------- */
+#define ZSTACK_IPC_MSG_REGISTER_APP      1
+#define ZSTACK_IPC_MSG_BIND_PORT         2
+#define ZSTACK_IPC_MSG_CONNECT_REQ       3
+#define ZSTACK_IPC_MSG_ACCEPT_CONN       4
+#define ZSTACK_IPC_MSG_CLOSE_CONN        5
+#define ZSTACK_IPC_MSG_ASYNC_EVENT       6
+#define ZSTACK_IPC_MSG_REGISTER_ASYNC    7
+#define ZSTACK_IPC_MSG_BIND_PORT_ALL     8
+#define ZSTACK_IPC_MSG_REGISTER_WORKER   9
+#define ZSTACK_IPC_MSG_BIND_UDP_PORT     10
+#define ZSTACK_IPC_MSG_HANDOFF_TAKEOVER  11
+#define ZSTACK_IPC_MSG_ACCEPT_CONN_BATCH 12
+#define ZSTACK_IPC_MSG_CLOSE_CONN_BATCH  13
+
+/* 单次批量 close 的最大连接数（与 zlstack_abi ipc.zig CLOSE_BATCH_MAX 同步） */
+#define ZSTACK_IPC_CLOSE_BATCH_MAX 32
+
+typedef struct {
+    uint32_t count;                  /* 批内有效 conn_id 数 (<= CLOSE_BATCH_MAX) */
+    uint32_t reserved;
+    uint64_t conn_ids[ZSTACK_IPC_CLOSE_BATCH_MAX];
+} zstack_ipc_close_batch_req_t;
+
+typedef struct {
+    int32_t status;                  /* 聚合处理状态 */
+    uint32_t closed_count;           /* 成功关闭的连接数 */
+} zstack_ipc_close_batch_resp_t;
+
 /* ============================================================================
  * Runtime Config
  *
