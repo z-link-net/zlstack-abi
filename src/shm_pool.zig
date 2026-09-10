@@ -5,6 +5,9 @@ const std = @import("std");
 const ipc = @import("ipc.zig");
 const ShmDescriptor = ipc.ShmDescriptor;
 
+/// 借出空闲栈空的哨兵值（模块级导出，供 daemon/app 跨进程引用）。
+pub const INVALID_LENT_CHUNK: u64 = std.math.maxInt(u64);
+
 /// 队列中的插槽结构，使用 sequence 序列号防止 ABA/覆盖冲突 (Disruptor 模式)
 pub const ShmSlot = extern struct {
     sequence: std.atomic.Value(u64) align(64),
@@ -51,6 +54,23 @@ pub const ShmPoolHeader = extern struct {
     /// daemon 判定 appIsAwake() = (app_sleeping_count==0)：只有全部 worker
     /// 都在忙于轮询时才跳过 write(eventfd)，任何 worker 睡眠都严格写唤醒。
     app_sleeping_count: std.atomic.Value(u32) align(64),
+
+    // P0-TASK15 2026-09-09: 直接 UMEM 借出（Direct UMEM Chunk Lending）。
+    // daemon 把一小批 UMEM chunk 借给 app：app 直接写入共享 UMEM 映射，
+    // 通过 FLAG_LENT TX 描述符返回，daemon 零拷贝提交到 NIC。
+    // 借出块用 LIFO 栈管理（append-only ABI，追加在头部末尾）：
+    //   lend_free_head: 空闲借出 chunk 栈顶（栈内存于 umem 映射的 chunk 数据区，
+    //                    首个 u64 为 next 指针；INVALID_CHUNK_IDX 表示栈空）
+    //   lend_chunk_base / lend_chunk_count: 借出区在 UMEM 中的 chunk 范围
+    //   lend_refs: 借出区起始处 u64 引用计数数组（每个 chunk 一个，
+    //              0=空闲, >0=在途/已借出；completion 后 fetchSub 到 0 归还栈）
+    lend_free_head: std.atomic.Value(u64) align(64),
+    lend_chunk_base: u64 align(64),
+    lend_chunk_count: u32,
+    /// UMEM chunk 大小（4KB），app 侧据此计算写入地址
+    umem_chunk_size: u32,
+    /// UMEM 映射的字节大小（app 校验不越界）
+    umem_size: u64 align(64),
 };
 
 /// P1-PERF 2026-09-08: 双端 need_wakeup 标志位。
@@ -111,6 +131,9 @@ pub const ShmPool = struct {
     ref_counts: []std.atomic.Value(u32),
     free_stack: []u32,
     buffers: []u8,
+    /// P0-TASK15: 借出 chunk 空闲栈链（lend_free_head 栈顶，INVALID 表空）。
+    /// 容量 = lend_chunk_count，位于 SHM 头部之后、rx_ring 之前。
+    lend_stack: []u64,
 
     const Self = @This();
 
@@ -136,10 +159,11 @@ pub const ShmPool = struct {
         const tx_ring_size = @sizeOf(ShmSlot) * @as(usize, ring_capacity);
         const ref_counts_size = @sizeOf(std.atomic.Value(u32)) * @as(usize, buffer_count);
         const free_stack_size = @sizeOf(u32) * @as(usize, buffer_count);
+        const lend_stack_size = @sizeOf(u64) * @as(usize, buffer_count);
         const buffers_size = @as(usize, buffer_count) * @as(usize, buffer_size);
 
         // 页面对齐要求
-        const raw_size = header_size + rx_ring_size + tx_ring_size + ref_counts_size + free_stack_size + buffers_size;
+        const raw_size = header_size + rx_ring_size + tx_ring_size + ref_counts_size + free_stack_size + lend_stack_size + buffers_size;
         return std.mem.alignForward(usize, raw_size, 2 * 1024 * 1024); // 2MB 大页对齐
     }
 
@@ -211,6 +235,9 @@ pub const ShmPool = struct {
         const free_stack_ptr = base_addr + current_offset;
         current_offset += @sizeOf(u32) * buffer_count;
 
+        const lend_stack_ptr = base_addr + current_offset;
+        current_offset += @sizeOf(u64) * buffer_count;
+
         const buffers_ptr = base_addr + current_offset;
 
         const self = Self{
@@ -222,6 +249,7 @@ pub const ShmPool = struct {
             .tx_ring = @as([*]ShmSlot, @ptrFromInt(tx_ring_ptr))[0..ring_capacity],
             .ref_counts = @as([*]std.atomic.Value(u32), @ptrFromInt(ref_counts_ptr))[0..buffer_count],
             .free_stack = @as([*]u32, @ptrFromInt(free_stack_ptr))[0..buffer_count],
+            .lend_stack = @as([*]u64, @ptrFromInt(lend_stack_ptr))[0..buffer_count],
             .buffers = @as([*]u8, @ptrFromInt(buffers_ptr))[0 .. @as(usize, buffer_count) * buffer_size],
         };
 
@@ -420,6 +448,69 @@ pub const ShmPool = struct {
             return null;
         }
         return self.buffers[start..end];
+    }
+
+    // ==========================================================================
+    // P0-TASK15 2026-09-09: 直接 UMEM Chunk Lending
+    //
+    // daemon 把一批 UMEM chunk 借给 app。借出区在 UMEM 中的范围是
+    // [lend_chunk_base, lend_chunk_base + lend_chunk_count)，app 通过
+    // lendAcquireChunk 弹出空闲 chunk，直接写入（app 已 mmap 同一 UMEM），
+    // 以 FLAG_LENT TX 描述符（buf_index = chunk 序号）返回给 daemon。
+    // daemon 提交完成后调用 lendReturnChunk 归还到空闲栈。
+    //
+    // 空闲栈实现：栈链存于 SHM 头部后的 lend_stack 数组（进程间共享），
+    // 无需 UMEM 映射指针。lend_free_head 是栈顶（INVALID_LENT_CHUNK 表示空）。
+    // 该 API 同时供 daemon（发布/归还）与 app（获取）调用。
+    // ==========================================================================
+
+    /// app 侧：借出一个空闲 UMEM chunk。返回 chunk 序号，失败返回 null。
+    pub fn lendAcquireChunk(self: *Self) ?u64 {
+        const base = self.header.lend_chunk_base;
+        const count = self.header.lend_chunk_count;
+        if (count == 0) return null;
+        while (true) {
+            const head = self.header.lend_free_head.load(.acquire);
+            if (head == INVALID_LENT_CHUNK) return null;
+            if (head < base or head >= base + count) return null;
+            const slot = @as(usize, @intCast(head - base));
+            if (slot >= self.lend_stack.len) return null;
+            const next = self.lend_stack[slot];
+            if (self.header.lend_free_head.cmpxchgWeak(head, next, .acq_rel, .monotonic)) |_| {
+                continue; // 竞争：重试
+            }
+            return head;
+        }
+    }
+
+    /// daemon 侧（或 app 归还）：把借出 chunk 归还到空闲栈。
+    pub fn lendReturnChunk(self: *Self, chunk_idx: u64) void {
+        if (chunk_idx >= self.header.lend_chunk_base + self.header.lend_chunk_count) return;
+        if (chunk_idx < self.header.lend_chunk_base) return;
+        while (true) {
+            const head = self.header.lend_free_head.load(.acquire);
+            const slot = @as(usize, @intCast(chunk_idx - self.header.lend_chunk_base));
+            if (slot < self.lend_stack.len) self.lend_stack[slot] = head;
+            // cmpxchgWeak 成功返回 null → 完成；失败返回实际值 → 重试。
+            if (self.header.lend_free_head.cmpxchgWeak(head, chunk_idx, .acq_rel, .monotonic) == null) {
+                return;
+            }
+        }
+    }
+
+    /// daemon 侧：初始化借出区空闲栈（启动时一次性调用，把所有 chunk 入栈）。
+    pub fn lendInitStack(self: *Self) void {
+        const count = self.header.lend_chunk_count;
+        if (count == 0) {
+            self.header.lend_free_head.store(INVALID_LENT_CHUNK, .release);
+            return;
+        }
+        self.header.lend_free_head.store(INVALID_LENT_CHUNK, .release);
+        var i: u32 = count;
+        while (i > 0) {
+            i -= 1;
+            self.lendReturnChunk(self.header.lend_chunk_base + i);
+        }
     }
 
     /// 支持 SlabClass 多规格的 Buffer 分配
@@ -798,6 +889,40 @@ fn testPool(ring_capacity: u32) !ShmPool {
 fn deinitTestPool(pool: *ShmPool) void {
     pool.unlink();
     pool.close();
+}
+
+test "P0-TASK15 lent chunk ring acquire and return lifecycle" {
+    var pool = try testPool(8);
+    defer deinitTestPool(&pool);
+
+    // 配置借出区几何（base=0, count=4）并初始化空闲栈
+    pool.header.lend_chunk_base = 0;
+    pool.header.lend_chunk_count = 4;
+    pool.lendInitStack();
+
+    // app 借出全部 4 个 chunk（LIFO：先借出高序号）
+    var acquired: [4]u64 = undefined;
+    for (0..4) |i| {
+        acquired[i] = pool.lendAcquireChunk() orelse {
+            return error.ShouldAcquire;
+        };
+        try std.testing.expect(acquired[i] < 4);
+    }
+    // 池空
+    try std.testing.expect(pool.lendAcquireChunk() == null);
+
+    // app 归还 2 个，daemon 可再借出
+    pool.lendReturnChunk(acquired[0]);
+    pool.lendReturnChunk(acquired[1]);
+    const again = pool.lendAcquireChunk() orelse return error.ShouldAcquire;
+    try std.testing.expect(again < 4);
+    // 归还剩余的，确保栈回到可用状态
+    pool.lendReturnChunk(again);
+    pool.lendReturnChunk(acquired[2]);
+    pool.lendReturnChunk(acquired[3]);
+    var reclaimed: usize = 0;
+    while (pool.lendAcquireChunk()) |_| reclaimed += 1;
+    try std.testing.expectEqual(@as(usize, 4), reclaimed);
 }
 
 fn testDescriptor(conn_id: u64) ShmDescriptor {

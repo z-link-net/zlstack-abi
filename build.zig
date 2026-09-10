@@ -17,6 +17,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/lib.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
     });
     const lib = b.addLibrary(.{
         .name = "zlstack_abi",

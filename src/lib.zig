@@ -55,6 +55,8 @@ test "lib re-exports all v1 types" {
     _ = Config;
     _ = metadata;
     _ = Capability;
+    _ = @import("shm_pool.zig");
+    _ = @import("ipc.zig");
 }
 
 // ============================================================================

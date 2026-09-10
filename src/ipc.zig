@@ -18,6 +18,7 @@ pub const IpcMsgType = enum(u8) {
     handoff_takeover = 11, // 零停机连接迁移与热接管
     accept_conn_batch = 12, // 批量 accept：一次 IPC 往返接受多个连接
     close_conn_batch = 13, // 批量 close：单条 IPC 携带至多 CLOSE_BATCH_MAX 个连接，根除 FIN 洪峰下的 UDS 拥塞
+    share_umem = 14, // P0-TASK15：daemon 共享 UMEM memfd 给 app（直接 UMEM 借出零拷贝 TX）
 };
 
 /// IPC 消息头部 (extern struct, C ABI 兼容)
@@ -47,7 +48,18 @@ pub const ShmDescriptor = extern struct {
     pub const FLAG_CONNECTED: u32 = 8;
     /// 发送窗口可用控制通知，通过 SHM RX ring 投递
     pub const FLAG_SEND_READY: u32 = 16;
+    /// P0-TASK15 2026-09-09: 直接 UMEM 借出（Direct UMEM Chunk Lending）。
+    /// 置位时本描述符不携带 SHM buffer 数据，而是指向 app 直写的 UMEM 借出块：
+    ///   buf_index = 借出 chunk 在 UMEM 内的 chunk 序号（addr = chunk<<12 + headroom）
+    ///   offset    = 载荷在 chunk 内的偏移（通常 0）
+    ///   len       = 载荷长度
+    /// 数据已由 app 直接写入 daemon 共享的 UMEM 映射，daemon 侧零拷贝直接提交。
+    pub const FLAG_LENT: u32 = 32;
 };
+
+/// UMEM chunk 载荷起始偏移（4KB chunk 内保留的头部空间）。
+/// 与 daemon af_xdp_umem_headroom 默认值一致，供 app 侧计算直写地址。
+pub const UMEM_HEADROOM: u32 = 256;
 
 /// 异步事件通知 (Daemon -> App)
 pub const AsyncEventType = enum(u8) {
@@ -81,6 +93,21 @@ pub const RegisterAppResp = extern struct {
     pool_size: u64, // 共享内存池总字节大小
     rx_ring_offset: u64, // RX Ring 在 HugePage 映射区内的偏移量
     tx_ring_offset: u64, // TX Ring 在 HugePage 映射区内的偏移量
+};
+
+/// P0-TASK15: 共享 UMEM 借出请求（空载荷，由 App 在数据面就绪后发起）。
+pub const ShareUmemReq = extern struct {
+    reserved: u32 = 0,
+};
+
+/// P0-TASK15: 共享 UMEM 借出响应。daemon 通过 SCM_RIGHTS 附带 queue-0
+/// UMEM 的 memfd；App mmap 后得到与 daemon 一致的 UMEM 映射，配合 SHM
+/// 头部中的 lend_chunk_base/count/umem_chunk_size 直写借出 chunk。
+pub const ShareUmemResp = extern struct {
+    status: i32,
+    umem_size: u64, // UMEM 字节数
+    umem_chunk_size: u32, // 单 chunk 字节数（4KB）
+    reserved: u32 = 0,
 };
 
 pub const BindPortReq = extern struct {
@@ -192,6 +219,7 @@ pub fn expectedRequestLen(msg_type: IpcMsgType) ?usize {
         .close_conn_batch => @sizeOf(CloseBatchReq),
         .register_worker => @sizeOf(RegisterWorkerReq),
         .handoff_takeover => @sizeOf(HandoffTakeoverReq),
+        .share_umem => @sizeOf(ShareUmemReq),
         .async_event, .register_async => null,
     };
 }
