@@ -95,19 +95,20 @@ pub const RegisterAppResp = extern struct {
     tx_ring_offset: u64, // TX Ring 在 HugePage 映射区内的偏移量
 };
 
-/// P0-TASK15: 共享 UMEM 借出请求（空载荷，由 App 在数据面就绪后发起）。
+/// P0-TASK15: 共享 UMEM 借出请求（指定 queue_id，默认 0）。
 pub const ShareUmemReq = extern struct {
+    queue_id: u32 = 0,
     reserved: u32 = 0,
 };
 
-/// P0-TASK15: 共享 UMEM 借出响应。daemon 通过 SCM_RIGHTS 附带 queue-0
+/// P0-TASK15: 共享 UMEM 借出响应。daemon 通过 SCM_RIGHTS 附带指定队列
 /// UMEM 的 memfd；App mmap 后得到与 daemon 一致的 UMEM 映射，配合 SHM
-/// 头部中的 lend_chunk_base/count/umem_chunk_size 直写借出 chunk。
+/// 头部中的 lend_queues 直写借出 chunk。
 pub const ShareUmemResp = extern struct {
     status: i32,
     umem_size: u64, // UMEM 字节数
     umem_chunk_size: u32, // 单 chunk 字节数（4KB）
-    reserved: u32 = 0,
+    queue_id: u32 = 0,
 };
 
 pub const BindPortReq = extern struct {
@@ -155,6 +156,7 @@ pub const AcceptBatchResp = extern struct {
     status: i32,
     count: u32,
     conn_ids: [ACCEPT_BATCH_MAX]u64 = [_]u64{0} ** ACCEPT_BATCH_MAX,
+    queue_ids: [ACCEPT_BATCH_MAX]u8 = [_]u8{0} ** ACCEPT_BATCH_MAX,
 };
 
 pub const CloseConnReq = extern struct {

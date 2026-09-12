@@ -71,6 +71,44 @@ pub const ShmPoolHeader = extern struct {
     umem_chunk_size: u32,
     /// UMEM 映射的字节大小（app 校验不越界）
     umem_size: u64 align(64),
+
+    /// P0-TASK16: 多硬件队列独立借出池几何 (Per-Queue UMEM Lend Geometries)
+    lend_queues: [MAX_AF_XDP_QUEUES]LendQueueGeometry align(64),
+    lend_queue_count: u32,
+
+    /// P0-TASK17: 连接生命周期无锁环 (Accept & Close Rings)
+    accept_write_index: std.atomic.Value(u64) align(64),
+    accept_read_index: std.atomic.Value(u64) align(64),
+    close_write_index: std.atomic.Value(u64) align(64),
+    close_read_index: std.atomic.Value(u64) align(64),
+    lifecycle_ring_capacity: u32 align(64),
+    lifecycle_ring_mask: u32,
+};
+
+pub const LIFECYCLE_RING_CAPACITY: u32 = 65536;
+
+pub const ShmAcceptSlot = extern struct {
+    sequence: std.atomic.Value(u64) align(64),
+    conn_id: u64,
+    listener_id: u64,
+    queue_id: u8,
+    _pad: [47]u8 = [_]u8{0} ** 47,
+};
+
+pub const ShmCloseSlot = extern struct {
+    sequence: std.atomic.Value(u64) align(64),
+    conn_id: u64,
+    _pad: [56]u8 = [_]u8{0} ** 56,
+};
+
+pub const MAX_AF_XDP_QUEUES: usize = 4;
+pub const MAX_LEND_STACK_PER_QUEUE: usize = 16384;
+
+pub const LendQueueGeometry = extern struct {
+    chunk_base: u64,
+    chunk_count: u32,
+    _pad: u32 = 0,
+    free_head: std.atomic.Value(u64),
 };
 
 /// P1-PERF 2026-09-08: 双端 need_wakeup 标志位。
@@ -134,6 +172,9 @@ pub const ShmPool = struct {
     /// P0-TASK15: 借出 chunk 空闲栈链（lend_free_head 栈顶，INVALID 表空）。
     /// 容量 = lend_chunk_count，位于 SHM 头部之后、rx_ring 之前。
     lend_stack: []u64,
+    /// P0-TASK17: 连接生命周期无锁环 (Accept & Close Rings)
+    accept_ring: []ShmAcceptSlot,
+    close_ring: []ShmCloseSlot,
 
     const Self = @This();
 
@@ -154,16 +195,19 @@ pub const ShmPool = struct {
 
     /// 计算大页池所需总大小
     pub fn calculateRequiredSize(buffer_count: u32, buffer_size: u32, ring_capacity: u32) usize {
-        const header_size = @sizeOf(ShmPoolHeader);
-        const rx_ring_size = @sizeOf(ShmSlot) * @as(usize, ring_capacity);
-        const tx_ring_size = @sizeOf(ShmSlot) * @as(usize, ring_capacity);
-        const ref_counts_size = @sizeOf(std.atomic.Value(u32)) * @as(usize, buffer_count);
-        const free_stack_size = @sizeOf(u32) * @as(usize, buffer_count);
-        const lend_stack_size = @sizeOf(u64) * @as(usize, buffer_count);
+        const header_size = std.mem.alignForward(usize, @sizeOf(ShmPoolHeader), 64);
+        const rx_ring_size = std.mem.alignForward(usize, @sizeOf(ShmSlot) * @as(usize, ring_capacity), 64);
+        const tx_ring_size = std.mem.alignForward(usize, @sizeOf(ShmSlot) * @as(usize, ring_capacity), 64);
+        const ref_counts_size = std.mem.alignForward(usize, @sizeOf(std.atomic.Value(u32)) * @as(usize, buffer_count), 64);
+        const free_stack_size = std.mem.alignForward(usize, @sizeOf(u32) * @as(usize, buffer_count), 64);
+        const max_lend_entries = @max(buffer_count, @as(u32, @intCast(MAX_AF_XDP_QUEUES * MAX_LEND_STACK_PER_QUEUE)));
+        const lend_stack_size = std.mem.alignForward(usize, @sizeOf(u64) * @as(usize, max_lend_entries), 64);
+        const accept_ring_size = std.mem.alignForward(usize, @sizeOf(ShmAcceptSlot) * @as(usize, LIFECYCLE_RING_CAPACITY), 64);
+        const close_ring_size = std.mem.alignForward(usize, @sizeOf(ShmCloseSlot) * @as(usize, LIFECYCLE_RING_CAPACITY), 64);
         const buffers_size = @as(usize, buffer_count) * @as(usize, buffer_size);
 
         // 页面对齐要求
-        const raw_size = header_size + rx_ring_size + tx_ring_size + ref_counts_size + free_stack_size + lend_stack_size + buffers_size;
+        const raw_size = header_size + rx_ring_size + tx_ring_size + ref_counts_size + free_stack_size + lend_stack_size + accept_ring_size + close_ring_size + buffers_size;
         return std.mem.alignForward(usize, raw_size, 2 * 1024 * 1024); // 2MB 大页对齐
     }
 
@@ -175,6 +219,7 @@ pub const ShmPool = struct {
         }
 
         const mapped_size = calculateRequiredSize(buffer_count, buffer_size, ring_capacity);
+        const max_lend_entries = @max(buffer_count, @as(u32, @intCast(MAX_AF_XDP_QUEUES * MAX_LEND_STACK_PER_QUEUE)));
 
         var path_buf: [256:0]u8 = undefined;
         const path_z = try std.fmt.bufPrintZ(&path_buf, "{s}", .{path});
@@ -220,23 +265,36 @@ pub const ShmPool = struct {
         const header: *ShmPoolHeader = @ptrCast(@alignCast(mmap_ptr.ptr));
         const base_addr = @intFromPtr(mmap_ptr.ptr);
 
-        // 计算偏移量
-        var current_offset: usize = @sizeOf(ShmPoolHeader);
+        // 计算偏移量（各区严格 64 字节对齐）
+        var current_offset: usize = std.mem.alignForward(usize, @sizeOf(ShmPoolHeader), 64);
 
         const rx_ring_ptr = base_addr + current_offset;
         current_offset += @sizeOf(ShmSlot) * ring_capacity;
+        current_offset = std.mem.alignForward(usize, current_offset, 64);
 
         const tx_ring_ptr = base_addr + current_offset;
         current_offset += @sizeOf(ShmSlot) * ring_capacity;
+        current_offset = std.mem.alignForward(usize, current_offset, 64);
 
         const ref_counts_ptr = base_addr + current_offset;
         current_offset += @sizeOf(std.atomic.Value(u32)) * buffer_count;
+        current_offset = std.mem.alignForward(usize, current_offset, 64);
 
         const free_stack_ptr = base_addr + current_offset;
         current_offset += @sizeOf(u32) * buffer_count;
+        current_offset = std.mem.alignForward(usize, current_offset, 64);
 
         const lend_stack_ptr = base_addr + current_offset;
-        current_offset += @sizeOf(u64) * buffer_count;
+        current_offset += @sizeOf(u64) * max_lend_entries;
+        current_offset = std.mem.alignForward(usize, current_offset, 64);
+
+        const accept_ring_ptr = base_addr + current_offset;
+        current_offset += @sizeOf(ShmAcceptSlot) * LIFECYCLE_RING_CAPACITY;
+        current_offset = std.mem.alignForward(usize, current_offset, 64);
+
+        const close_ring_ptr = base_addr + current_offset;
+        current_offset += @sizeOf(ShmCloseSlot) * LIFECYCLE_RING_CAPACITY;
+        current_offset = std.mem.alignForward(usize, current_offset, 64);
 
         const buffers_ptr = base_addr + current_offset;
 
@@ -245,11 +303,13 @@ pub const ShmPool = struct {
             .hugepage_path = try std.heap.c_allocator.dupe(u8, path),
             .mapped_size = mapped_size,
             .header = header,
-            .rx_ring = @as([*]ShmSlot, @ptrFromInt(rx_ring_ptr))[0..ring_capacity],
-            .tx_ring = @as([*]ShmSlot, @ptrFromInt(tx_ring_ptr))[0..ring_capacity],
-            .ref_counts = @as([*]std.atomic.Value(u32), @ptrFromInt(ref_counts_ptr))[0..buffer_count],
-            .free_stack = @as([*]u32, @ptrFromInt(free_stack_ptr))[0..buffer_count],
-            .lend_stack = @as([*]u64, @ptrFromInt(lend_stack_ptr))[0..buffer_count],
+            .rx_ring = @as([*]ShmSlot, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(rx_ring_ptr)))))[0..ring_capacity],
+            .tx_ring = @as([*]ShmSlot, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(tx_ring_ptr)))))[0..ring_capacity],
+            .ref_counts = @as([*]std.atomic.Value(u32), @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(ref_counts_ptr)))))[0..buffer_count],
+            .free_stack = @as([*]u32, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(free_stack_ptr)))))[0..buffer_count],
+            .lend_stack = @as([*]u64, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(lend_stack_ptr)))))[0..max_lend_entries],
+            .accept_ring = @as([*]ShmAcceptSlot, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(accept_ring_ptr)))))[0..LIFECYCLE_RING_CAPACITY],
+            .close_ring = @as([*]ShmCloseSlot, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(close_ring_ptr)))))[0..LIFECYCLE_RING_CAPACITY],
             .buffers = @as([*]u8, @ptrFromInt(buffers_ptr))[0 .. @as(usize, buffer_count) * buffer_size],
         };
 
@@ -268,6 +328,27 @@ pub const ShmPool = struct {
             header.alloc_lock = std.atomic.Value(bool).init(false);
             header.flags = std.atomic.Value(u32).init(0);
             header.app_sleeping_count = std.atomic.Value(u32).init(0);
+            header.lend_free_head = std.atomic.Value(u64).init(INVALID_LENT_CHUNK);
+            header.lend_chunk_base = 0;
+            header.lend_chunk_count = 0;
+            header.umem_chunk_size = 0;
+            header.umem_size = 0;
+            header.lend_queue_count = 0;
+            for (&header.lend_queues) |*q| {
+                q.* = .{
+                    .chunk_base = 0,
+                    .chunk_count = 0,
+                    ._pad = 0,
+                    .free_head = std.atomic.Value(u64).init(INVALID_LENT_CHUNK),
+                };
+            }
+            header.accept_write_index = std.atomic.Value(u64).init(0);
+            header.accept_read_index = std.atomic.Value(u64).init(0);
+            header.close_write_index = std.atomic.Value(u64).init(0);
+            header.close_read_index = std.atomic.Value(u64).init(0);
+            header.lifecycle_ring_capacity = LIFECYCLE_RING_CAPACITY;
+            header.lifecycle_ring_mask = LIFECYCLE_RING_CAPACITY - 1;
+
             // Descriptor index zero is reserved for control frames, so it must
             // never be allocated as a data buffer.
             header.free_stack_top = buffer_count - 1;
@@ -285,6 +366,12 @@ pub const ShmPool = struct {
                 slot.sequence = std.atomic.Value(u64).init(idx);
             }
             for (self.tx_ring, 0..) |*slot, idx| {
+                slot.sequence = std.atomic.Value(u64).init(idx);
+            }
+            for (self.accept_ring, 0..) |*slot, idx| {
+                slot.sequence = std.atomic.Value(u64).init(idx);
+            }
+            for (self.close_ring, 0..) |*slot, idx| {
                 slot.sequence = std.atomic.Value(u64).init(idx);
             }
         } else {
@@ -466,24 +553,66 @@ pub const ShmPool = struct {
 
     /// app 侧：借出一个空闲 UMEM chunk。返回 chunk 序号，失败返回 null。
     pub fn lendAcquireChunk(self: *Self) ?u64 {
-        const base = self.header.lend_chunk_base;
-        const count = self.header.lend_chunk_count;
+        return self.lendAcquireChunkForQueue(0);
+    }
+
+    /// app 侧：根据队列编号借出空闲 UMEM chunk。
+    pub fn lendAcquireChunkForQueue(self: *Self, queue_id: u32) ?u64 {
+        if (queue_id >= self.header.lend_queue_count or queue_id >= MAX_AF_XDP_QUEUES) {
+            // 回退到 queue 0 遗留几何
+            const base = self.header.lend_chunk_base;
+            const count = self.header.lend_chunk_count;
+            if (count == 0) return null;
+            while (true) {
+                const head = self.header.lend_free_head.load(.acquire);
+                if (head == INVALID_LENT_CHUNK) return null;
+                if (head < base or head >= base + count) return null;
+                const slot = @as(usize, @intCast(head - base));
+                if (slot >= self.lend_stack.len) return null;
+                const next = self.lend_stack[slot];
+                if (self.header.lend_free_head.cmpxchgWeak(head, next, .acq_rel, .monotonic)) |_| {
+                    continue; // 竞争：重试
+                }
+                return head;
+            }
+        }
+        const q_geom = &self.header.lend_queues[queue_id];
+        const base = q_geom.chunk_base;
+        const count = q_geom.chunk_count;
         if (count == 0) return null;
         while (true) {
-            const head = self.header.lend_free_head.load(.acquire);
+            const head = q_geom.free_head.load(.acquire);
             if (head == INVALID_LENT_CHUNK) return null;
             if (head < base or head >= base + count) return null;
-            const slot = @as(usize, @intCast(head - base));
+            const slot = @as(usize, queue_id) * MAX_LEND_STACK_PER_QUEUE + @as(usize, @intCast(head - base));
             if (slot >= self.lend_stack.len) return null;
             const next = self.lend_stack[slot];
-            if (self.header.lend_free_head.cmpxchgWeak(head, next, .acq_rel, .monotonic)) |_| {
-                continue; // 竞争：重试
+            if (q_geom.free_head.cmpxchgWeak(head, next, .acq_rel, .monotonic)) |_| {
+                continue;
             }
             return head;
         }
     }
 
-    /// daemon 侧（或 app 归还）：把借出 chunk 归还到空闲栈。
+    /// daemon 侧（或 app 归还）：把借出 chunk 归还到指定队列空闲栈。
+    pub fn lendReturnChunkForQueue(self: *Self, queue_id: u32, chunk_idx: u64) void {
+        if (queue_id >= self.header.lend_queue_count or queue_id >= MAX_AF_XDP_QUEUES) {
+            return self.lendReturnChunk(chunk_idx);
+        }
+        const q_geom = &self.header.lend_queues[queue_id];
+        if (chunk_idx >= q_geom.chunk_base + q_geom.chunk_count) return;
+        if (chunk_idx < q_geom.chunk_base) return;
+        while (true) {
+            const head = q_geom.free_head.load(.acquire);
+            const slot = @as(usize, queue_id) * MAX_LEND_STACK_PER_QUEUE + @as(usize, @intCast(chunk_idx - q_geom.chunk_base));
+            if (slot < self.lend_stack.len) self.lend_stack[slot] = head;
+            if (q_geom.free_head.cmpxchgWeak(head, chunk_idx, .acq_rel, .monotonic) == null) {
+                return;
+            }
+        }
+    }
+
+    /// daemon 侧（或 app 归还）：把借出 chunk 归还到空闲栈（兼容遗留单队列）。
     pub fn lendReturnChunk(self: *Self, chunk_idx: u64) void {
         if (chunk_idx >= self.header.lend_chunk_base + self.header.lend_chunk_count) return;
         if (chunk_idx < self.header.lend_chunk_base) return;
@@ -498,18 +627,40 @@ pub const ShmPool = struct {
         }
     }
 
+    /// daemon 侧：初始化指定队列借出栈
+    pub fn lendInitStackForQueue(self: *Self, queue_id: u32) void {
+        if (queue_id >= MAX_AF_XDP_QUEUES or queue_id >= self.header.lend_queue_count) return;
+        const q_geom = &self.header.lend_queues[queue_id];
+        const count = q_geom.chunk_count;
+        if (count == 0) {
+            q_geom.free_head.store(INVALID_LENT_CHUNK, .release);
+            return;
+        }
+        q_geom.free_head.store(INVALID_LENT_CHUNK, .release);
+        var i: u32 = count;
+        while (i > 0) {
+            i -= 1;
+            self.lendReturnChunkForQueue(queue_id, q_geom.chunk_base + i);
+        }
+    }
+
     /// daemon 侧：初始化借出区空闲栈（启动时一次性调用，把所有 chunk 入栈）。
     pub fn lendInitStack(self: *Self) void {
         const count = self.header.lend_chunk_count;
         if (count == 0) {
             self.header.lend_free_head.store(INVALID_LENT_CHUNK, .release);
-            return;
+        } else {
+            self.header.lend_free_head.store(INVALID_LENT_CHUNK, .release);
+            var i: u32 = count;
+            while (i > 0) {
+                i -= 1;
+                self.lendReturnChunk(self.header.lend_chunk_base + i);
+            }
         }
-        self.header.lend_free_head.store(INVALID_LENT_CHUNK, .release);
-        var i: u32 = count;
-        while (i > 0) {
-            i -= 1;
-            self.lendReturnChunk(self.header.lend_chunk_base + i);
+
+        // 初始化多队列独立借出空闲栈
+        for (0..self.header.lend_queue_count) |q| {
+            self.lendInitStackForQueue(@intCast(q));
         }
     }
 
@@ -878,6 +1029,148 @@ pub const ShmPool = struct {
             // 抢占失败重试
         }
     }
+
+    // =========================================================================
+    // P0-TASK17: 连接生命周期无锁环操作 (Accept Ring & Close Ring)
+    // =========================================================================
+
+    /// Accept 环写入（Daemon 写入就绪的新连接）
+    pub fn acceptPush(self: *Self, conn_id: u64, listener_id: u64, queue_id: u8) bool {
+        const mask = self.header.lifecycle_ring_mask;
+        const cap = self.header.lifecycle_ring_capacity;
+        if (cap == 0) return false;
+        while (true) {
+            const w = self.header.accept_write_index.load(.monotonic);
+            const r = self.header.accept_read_index.load(.monotonic);
+            if (w -% r >= cap) return false; // 满
+
+            const slot = &self.accept_ring[w & mask];
+            const seq = slot.sequence.load(.acquire);
+            if (seq == w) {
+                if (self.header.accept_write_index.cmpxchgWeak(w, w + 1, .acq_rel, .acquire) == null) {
+                    slot.conn_id = conn_id;
+                    slot.listener_id = listener_id;
+                    slot.queue_id = queue_id;
+                    slot.sequence.store(w + 1, .release);
+                    return true;
+                }
+                continue;
+            }
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    /// Accept 环批量弹出（App 侧提取就绪的新连接）
+    pub fn acceptPopBatch(self: *Self, out_slots: []ShmAcceptSlot) usize {
+        if (out_slots.len == 0) return 0;
+        const mask = self.header.lifecycle_ring_mask;
+        const cap = self.header.lifecycle_ring_capacity;
+        if (cap == 0) return 0;
+
+        while (true) {
+            const r = self.header.accept_read_index.load(.monotonic);
+            const w = self.header.accept_write_index.load(.monotonic);
+            if (r == w) return 0;
+
+            const available = w -% r;
+            const to_pop_max = @min(out_slots.len, available);
+
+            var ready_count: u32 = 0;
+            while (ready_count < to_pop_max) : (ready_count += 1) {
+                const pos = r + ready_count;
+                const slot = &self.accept_ring[pos & mask];
+                if (slot.sequence.load(.acquire) != pos + 1) break;
+            }
+
+            if (ready_count == 0) return 0;
+
+            if (self.header.accept_read_index.cmpxchgWeak(r, r + ready_count, .acq_rel, .acquire) == null) {
+                var i: u32 = 0;
+                while (i < ready_count) : (i += 1) {
+                    const pos = r + i;
+                    const slot = &self.accept_ring[pos & mask];
+                    out_slots[i] = slot.*;
+                    slot.sequence.store(pos + cap, .release);
+                }
+                return ready_count;
+            }
+        }
+    }
+
+    /// Close 环批量推入（App 侧发起批量关闭）
+    pub fn closePushBatch(self: *Self, conn_ids: []const u64) usize {
+        if (conn_ids.len == 0) return 0;
+        const mask = self.header.lifecycle_ring_mask;
+        const cap = self.header.lifecycle_ring_capacity;
+        if (cap == 0) return 0;
+
+        while (true) {
+            const w = self.header.close_write_index.load(.monotonic);
+            const r = self.header.close_read_index.load(.monotonic);
+            const used = w -% r;
+            if (used >= cap) return 0;
+
+            const available = cap - used;
+            const to_push: u32 = @intCast(@min(conn_ids.len, available));
+
+            const slot0 = &self.close_ring[w & mask];
+            if (slot0.sequence.load(.acquire) != w) {
+                std.atomic.spinLoopHint();
+                continue;
+            }
+
+            if (self.header.close_write_index.cmpxchgWeak(w, w + to_push, .acq_rel, .acquire) == null) {
+                var i: u32 = 0;
+                while (i < to_push) : (i += 1) {
+                    const pos = w + i;
+                    const slot = &self.close_ring[pos & mask];
+                    while (slot.sequence.load(.acquire) != pos) {
+                        std.atomic.spinLoopHint();
+                    }
+                    slot.conn_id = conn_ids[i];
+                    slot.sequence.store(pos + 1, .release);
+                }
+                return to_push;
+            }
+        }
+    }
+
+    /// Close 环批量弹出（Daemon 侧提取待关闭的连接）
+    pub fn closePopBatch(self: *Self, out_conn_ids: []u64) usize {
+        if (out_conn_ids.len == 0) return 0;
+        const mask = self.header.lifecycle_ring_mask;
+        const cap = self.header.lifecycle_ring_capacity;
+        if (cap == 0) return 0;
+
+        while (true) {
+            const r = self.header.close_read_index.load(.monotonic);
+            const w = self.header.close_write_index.load(.monotonic);
+            if (r == w) return 0;
+
+            const available = w -% r;
+            const to_pop_max = @min(out_conn_ids.len, available);
+
+            var ready_count: u32 = 0;
+            while (ready_count < to_pop_max) : (ready_count += 1) {
+                const pos = r + ready_count;
+                const slot = &self.close_ring[pos & mask];
+                if (slot.sequence.load(.acquire) != pos + 1) break;
+            }
+
+            if (ready_count == 0) return 0;
+
+            if (self.header.close_read_index.cmpxchgWeak(r, r + ready_count, .acq_rel, .acquire) == null) {
+                var i: u32 = 0;
+                while (i < ready_count) : (i += 1) {
+                    const pos = r + i;
+                    const slot = &self.close_ring[pos & mask];
+                    out_conn_ids[i] = slot.conn_id;
+                    slot.sequence.store(pos + cap, .release);
+                }
+                return ready_count;
+            }
+        }
+    }
 };
 
 fn testPool(ring_capacity: u32) !ShmPool {
@@ -1037,4 +1330,36 @@ test "ShmPool txPushBatch and txPopBatch" {
     try std.testing.expectEqual(@as(u64, 102), out_descs[1].conn_id);
     try std.testing.expectEqual(@as(u64, 103), out_descs[2].conn_id);
     try std.testing.expectEqual(@as(u64, 104), out_descs[3].conn_id);
+}
+
+test "P0-TASK17 lifecycle accept and close rings" {
+    var pool = try testPool(8);
+    defer deinitTestPool(&pool);
+
+    // 1. Accept ring test: push 3 items, pop batch
+    try std.testing.expect(pool.acceptPush(1001, 80, 0));
+    try std.testing.expect(pool.acceptPush(1002, 80, 1));
+    try std.testing.expect(pool.acceptPush(1003, 80, 2));
+
+    var accepted: [4]ShmAcceptSlot = undefined;
+    const accept_cnt = pool.acceptPopBatch(&accepted);
+    try std.testing.expectEqual(@as(usize, 3), accept_cnt);
+    try std.testing.expectEqual(@as(u64, 1001), accepted[0].conn_id);
+    try std.testing.expectEqual(@as(u8, 0), accepted[0].queue_id);
+    try std.testing.expectEqual(@as(u64, 1002), accepted[1].conn_id);
+    try std.testing.expectEqual(@as(u8, 1), accepted[1].queue_id);
+    try std.testing.expectEqual(@as(u64, 1003), accepted[2].conn_id);
+    try std.testing.expectEqual(@as(u8, 2), accepted[2].queue_id);
+
+    // 2. Close ring test: push batch of 3 items, pop batch
+    const close_ids = [_]u64{ 1001, 1002, 1003 };
+    const pushed_close = pool.closePushBatch(&close_ids);
+    try std.testing.expectEqual(@as(usize, 3), pushed_close);
+
+    var popped_close: [4]u64 = undefined;
+    const close_cnt = pool.closePopBatch(&popped_close);
+    try std.testing.expectEqual(@as(usize, 3), close_cnt);
+    try std.testing.expectEqual(@as(u64, 1001), popped_close[0]);
+    try std.testing.expectEqual(@as(u64, 1002), popped_close[1]);
+    try std.testing.expectEqual(@as(u64, 1003), popped_close[2]);
 }
