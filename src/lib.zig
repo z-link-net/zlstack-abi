@@ -33,6 +33,7 @@ pub const config = @import("config.zig");
 pub const metadata = @import("metadata.zig");
 pub const ipc = @import("ipc.zig");
 pub const shm_pool = @import("shm_pool.zig");
+pub const backend_desc = @import("backend_desc.zig");
 
 // 重新导出常用类型
 pub const Handle = handle.Handle;
@@ -42,6 +43,8 @@ pub const Event = event.Event;
 pub const EventType = event.EventType;
 pub const Config = config.Config;
 pub const Capability = metadata.Capability;
+pub const PacketDesc = backend_desc.PacketDesc;
+pub const PacketFlags = backend_desc.PacketFlags;
 pub const zl_abi_version = metadata.zl_abi_version;
 pub const zl_capabilities = metadata.zl_capabilities;
 pub const zl_capabilities_set_override = metadata.zl_capabilities_set_override;
@@ -55,9 +58,12 @@ test "lib re-exports all v1 types" {
     _ = Config;
     _ = metadata;
     _ = Capability;
+    _ = PacketDesc;
+    _ = PacketFlags;
     _ = @import("shm_pool.zig");
     _ = @import("ipc.zig");
     _ = @import("shm_udp_test.zig");
+    _ = @import("backend_desc_test.zig");
 }
 
 // ============================================================================
