@@ -22,6 +22,35 @@ pub const ShmSubRing = extern struct {
     drain_lock: std.atomic.Value(bool) align(64),
 };
 
+pub const UdpDescFlags = struct {
+    pub const CHECKSUM_OK: u16 = 1 << 0;
+    pub const GSO_SEGMENT: u16 = 1 << 1;
+    pub const GRO_AGGREGATED: u16 = 1 << 2;
+    pub const IPV6: u16 = 1 << 3;
+};
+
+/// 专属 UDP 零拷贝元数据描述符（正好 32 字节，紧凑对齐）
+pub const ShmUdpDesc = extern struct {
+    slot_id: u32, // UMEM 物理块 ID
+    data_offset: u16, // 报文载荷偏移（跳过以太网+IP+UDP首部）
+    data_len: u16, // UDP 载荷有效长度
+    src_ip: u32, // 远端 IPv4 地址（网络字节序）
+    src_port: u16, // 远端 UDP 端口（主机字节序）
+    dst_port: u16, // 本地监听端口（主机字节序）
+    flags: u16, // 标志位 (UdpDescFlags)
+    gso_size: u16, // GSO 分段大小
+    rsvd: u32 = 0, // 保留字段
+    _pad: [8]u8 = [_]u8{0} ** 8, // 填满 32 字节
+};
+
+comptime {
+    if (@sizeOf(ShmUdpDesc) != 32) @compileError("ShmUdpDesc size must be exactly 32 bytes");
+}
+
+pub const ShmUdpSubRing = ShmSubRing;
+pub const DEFAULT_UDP_SUB_RING_CAPACITY: u32 = 16384;
+
+
 /// 共享内存池的头部元数据 (映射在 HugePage 起始处)
 pub const ShmPoolHeader = extern struct {
     magic: u32 = 0x5A4C5350, // "ZLSP"
@@ -96,6 +125,11 @@ pub const ShmPoolHeader = extern struct {
     rx_sub_rings: [MAX_SHM_SHARDS]ShmSubRing align(64),
     sub_ring_capacity: u32 align(64),
     sub_ring_mask: u32,
+
+    /// P1 专属 UDP SPSC Sub-Rings (Daemon Shard i -> App UDP)
+    udp_rx_sub_rings: [MAX_SHM_SHARDS]ShmUdpSubRing align(64),
+    udp_sub_ring_capacity: u32 align(64),
+    udp_sub_ring_mask: u32,
 };
 
 pub const LIFECYCLE_RING_CAPACITY: u32 = 65536;
@@ -188,6 +222,8 @@ pub const ShmPool = struct {
     /// P0-TASK17: 连接生命周期无锁环 (Accept & Close Rings)
     accept_ring: []ShmAcceptSlot,
     close_ring: []ShmCloseSlot,
+    /// P1: 专属 UDP RX 描述符数组（4 Shards * 16384 槽位）
+    udp_rx_ring: []ShmUdpDesc,
 
     const Self = @This();
 
@@ -217,10 +253,11 @@ pub const ShmPool = struct {
         const lend_stack_size = std.mem.alignForward(usize, @sizeOf(u64) * @as(usize, max_lend_entries), 64);
         const accept_ring_size = std.mem.alignForward(usize, @sizeOf(ShmAcceptSlot) * @as(usize, LIFECYCLE_RING_CAPACITY), 64);
         const close_ring_size = std.mem.alignForward(usize, @sizeOf(ShmCloseSlot) * @as(usize, LIFECYCLE_RING_CAPACITY), 64);
+        const udp_rx_ring_size = std.mem.alignForward(usize, @sizeOf(ShmUdpDesc) * @as(usize, DEFAULT_UDP_SUB_RING_CAPACITY * MAX_SHM_SHARDS), 64);
         const buffers_size = @as(usize, buffer_count) * @as(usize, buffer_size);
 
         // 页面对齐要求
-        const raw_size = header_size + rx_ring_size + tx_ring_size + ref_counts_size + free_stack_size + lend_stack_size + accept_ring_size + close_ring_size + buffers_size;
+        const raw_size = header_size + rx_ring_size + tx_ring_size + ref_counts_size + free_stack_size + lend_stack_size + accept_ring_size + close_ring_size + udp_rx_ring_size + buffers_size;
         return std.mem.alignForward(usize, raw_size, 2 * 1024 * 1024); // 2MB 大页对齐
     }
 
@@ -309,6 +346,10 @@ pub const ShmPool = struct {
         current_offset += @sizeOf(ShmCloseSlot) * LIFECYCLE_RING_CAPACITY;
         current_offset = std.mem.alignForward(usize, current_offset, 64);
 
+        const udp_rx_ring_ptr = base_addr + current_offset;
+        current_offset += @sizeOf(ShmUdpDesc) * (DEFAULT_UDP_SUB_RING_CAPACITY * MAX_SHM_SHARDS);
+        current_offset = std.mem.alignForward(usize, current_offset, 64);
+
         const buffers_ptr = base_addr + current_offset;
 
         const self = Self{
@@ -323,6 +364,7 @@ pub const ShmPool = struct {
             .lend_stack = @as([*]u64, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(lend_stack_ptr)))))[0..max_lend_entries],
             .accept_ring = @as([*]ShmAcceptSlot, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(accept_ring_ptr)))))[0..LIFECYCLE_RING_CAPACITY],
             .close_ring = @as([*]ShmCloseSlot, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(close_ring_ptr)))))[0..LIFECYCLE_RING_CAPACITY],
+            .udp_rx_ring = @as([*]ShmUdpDesc, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(udp_rx_ring_ptr)))))[0 .. DEFAULT_UDP_SUB_RING_CAPACITY * MAX_SHM_SHARDS],
             .buffers = @as([*]u8, @ptrFromInt(buffers_ptr))[0 .. @as(usize, buffer_count) * buffer_size],
         };
 
@@ -366,6 +408,14 @@ pub const ShmPool = struct {
             header.sub_ring_capacity = sub_cap;
             header.sub_ring_mask = sub_cap - 1;
             for (&header.rx_sub_rings) |*sr| {
+                sr.write_index = std.atomic.Value(u64).init(0);
+                sr.read_index = std.atomic.Value(u64).init(0);
+                sr.drain_lock = std.atomic.Value(bool).init(false);
+            }
+
+            header.udp_sub_ring_capacity = DEFAULT_UDP_SUB_RING_CAPACITY;
+            header.udp_sub_ring_mask = DEFAULT_UDP_SUB_RING_CAPACITY - 1;
+            for (&header.udp_rx_sub_rings) |*sr| {
                 sr.write_index = std.atomic.Value(u64).init(0);
                 sr.read_index = std.atomic.Value(u64).init(0);
                 sr.drain_lock = std.atomic.Value(bool).init(false);
@@ -839,6 +889,87 @@ pub const ShmPool = struct {
         }
         return null;
     }
+
+    // =========================================================================
+    // P1: 专属 UDP RX SPSC 环操作 (Daemon -> App Workers)
+    // =========================================================================
+
+    /// 按 Shard 写入专属 UDP RX Sub-Ring (纯 SPSC，0 互斥锁，0 CAS，0 序列号自旋)
+    pub fn udpPushShard(self: *Self, shard_idx: usize, desc: ShmUdpDesc) bool {
+        const s = shard_idx % MAX_SHM_SHARDS;
+        const ring = &self.header.udp_rx_sub_rings[s];
+        const w = ring.write_index.load(.monotonic);
+        const r = ring.read_index.load(.acquire);
+        const cap = self.header.udp_sub_ring_capacity;
+        if (w -% r >= cap) return false; // Sub-Ring 满
+
+        const slot_idx = s * cap + (w & self.header.udp_sub_ring_mask);
+        self.udp_rx_ring[slot_idx] = desc;
+        ring.write_index.store(w + 1, .release);
+        return true;
+    }
+
+    /// UDP 专属环批量读取（按 Sub-Ring 分片非阻塞 TryLock 批处理收割，彻底消除队头阻塞）
+    pub fn drainUdpSubRingForWorker(self: *Self, caller_worker_id: ?u16, out_descs: []ShmUdpDesc) usize {
+        if (out_descs.len == 0) return 0;
+        const sub_cap = self.header.udp_sub_ring_capacity;
+        const sub_mask = self.header.udp_sub_ring_mask;
+        const start_shard = if (caller_worker_id) |wid| (wid % MAX_SHM_SHARDS) else 0;
+
+        var total_popped: usize = 0;
+        var step: usize = 0;
+        while (step < MAX_SHM_SHARDS and total_popped < out_descs.len) : (step += 1) {
+            const s = (start_shard + step) % MAX_SHM_SHARDS;
+            const sub_ring = &self.header.udp_rx_sub_rings[s];
+
+            // 非阻塞 tryLock: 保证同一时刻只有一个 worker 收割该 sub-ring
+            if (sub_ring.drain_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+                continue;
+            }
+            defer sub_ring.drain_lock.store(false, .release);
+
+            const r = sub_ring.read_index.load(.monotonic);
+            const w = sub_ring.write_index.load(.acquire);
+            if (r == w) continue;
+
+            const available = @as(usize, @intCast(w -% r));
+            const to_pop = @min(out_descs.len - total_popped, available);
+
+            var i: usize = 0;
+            while (i < to_pop) : (i += 1) {
+                const slot_idx = s * sub_cap + ((r + i) & sub_mask);
+                out_descs[total_popped + i] = self.udp_rx_ring[slot_idx];
+            }
+            sub_ring.read_index.store(r + to_pop, .release);
+            total_popped += to_pop;
+        }
+        return total_popped;
+    }
+
+    pub fn udpPopBatch(self: *Self, out_descs: []ShmUdpDesc) usize {
+        return self.drainUdpSubRingForWorker(null, out_descs);
+    }
+
+    pub fn udpPop(self: *Self, out_desc: *ShmUdpDesc) bool {
+        var buf: [1]ShmUdpDesc = undefined;
+        if (self.drainUdpSubRingForWorker(null, &buf) > 0) {
+            out_desc.* = buf[0];
+            return true;
+        }
+        return false;
+    }
+
+    /// UDP 环占用（所有 sub-ring 占用求和）
+    pub fn udpRingOccupancy(self: *const Self) u64 {
+        var total: u64 = 0;
+        for (&self.header.udp_rx_sub_rings) |*sr| {
+            const w = sr.write_index.load(.monotonic);
+            const r = sr.read_index.load(.monotonic);
+            total += (w -% r);
+        }
+        return total;
+    }
+
 
     /// 批量申请空闲 Buffer（单次获取自旋锁，批量出栈）
     pub fn allocBufferBatch(self: *Self, out_indices: []u32, allow_critical: bool) usize {

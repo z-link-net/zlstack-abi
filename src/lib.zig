@@ -57,6 +57,7 @@ test "lib re-exports all v1 types" {
     _ = Capability;
     _ = @import("shm_pool.zig");
     _ = @import("ipc.zig");
+    _ = @import("shm_udp_test.zig");
 }
 
 // ============================================================================

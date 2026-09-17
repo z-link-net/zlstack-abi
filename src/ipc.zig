@@ -55,6 +55,8 @@ pub const ShmDescriptor = extern struct {
     ///   len       = 载荷长度
     /// 数据已由 app 直接写入 daemon 共享的 UMEM 映射，daemon 侧零拷贝直接提交。
     pub const FLAG_LENT: u32 = 32;
+    /// UDP 数据报标志位：指示 conn_id 携带 encoded 目标 IP 与端口
+    pub const FLAG_UDP: u32 = 64;
 };
 
 /// UMEM chunk 载荷起始偏移（4KB chunk 内保留的头部空间）。
@@ -118,6 +120,12 @@ pub const BindPortReq = extern struct {
 pub const BindPortResp = extern struct {
     status: i32,
     listener_id: u64,
+};
+
+pub const BindUdpPortResp = extern struct {
+    status: i32,
+    listener_id: u64,
+    udp_sub_ring_offset: u64 = 0,
 };
 
 pub const ConnectReq = extern struct {
