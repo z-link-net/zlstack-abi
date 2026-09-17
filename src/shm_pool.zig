@@ -14,6 +14,14 @@ pub const ShmSlot = extern struct {
     desc: ShmDescriptor,
 };
 
+pub const MAX_SHM_SHARDS: usize = 4;
+
+pub const ShmSubRing = extern struct {
+    write_index: std.atomic.Value(u64) align(64),
+    read_index: std.atomic.Value(u64) align(64),
+    drain_lock: std.atomic.Value(bool) align(64),
+};
+
 /// 共享内存池的头部元数据 (映射在 HugePage 起始处)
 pub const ShmPoolHeader = extern struct {
     magic: u32 = 0x5A4C5350, // "ZLSP"
@@ -83,6 +91,11 @@ pub const ShmPoolHeader = extern struct {
     close_read_index: std.atomic.Value(u64) align(64),
     lifecycle_ring_capacity: u32 align(64),
     lifecycle_ring_mask: u32,
+
+    /// P0-TASK18: Per-Shard RX SPSC Sub-Rings (Daemon Shard i -> App)
+    rx_sub_rings: [MAX_SHM_SHARDS]ShmSubRing align(64),
+    sub_ring_capacity: u32 align(64),
+    sub_ring_mask: u32,
 };
 
 pub const LIFECYCLE_RING_CAPACITY: u32 = 65536;
@@ -348,6 +361,15 @@ pub const ShmPool = struct {
             header.close_read_index = std.atomic.Value(u64).init(0);
             header.lifecycle_ring_capacity = LIFECYCLE_RING_CAPACITY;
             header.lifecycle_ring_mask = LIFECYCLE_RING_CAPACITY - 1;
+
+            const sub_cap: u32 = @intCast(@max(1, ring_capacity / @as(u32, @intCast(MAX_SHM_SHARDS))));
+            header.sub_ring_capacity = sub_cap;
+            header.sub_ring_mask = sub_cap - 1;
+            for (&header.rx_sub_rings) |*sr| {
+                sr.write_index = std.atomic.Value(u64).init(0);
+                sr.read_index = std.atomic.Value(u64).init(0);
+                sr.drain_lock = std.atomic.Value(bool).init(false);
+            }
 
             // Descriptor index zero is reserved for control frames, so it must
             // never be allocated as a data buffer.
@@ -694,136 +716,128 @@ pub const ShmPool = struct {
     /// to advance the write index or claim the slot with a compare-and-swap.
     pub const RxReservation = struct {
         pool: *Self,
-        write_index: u64,
+        write_index: u64 = 0,
+        shard_idx: usize = 0,
         committed: bool = false,
 
-        /// Publish the reserved descriptor to RX consumers.
         pub fn commit(self: *RxReservation, desc: ShmDescriptor) void {
             std.debug.assert(!self.committed);
-
-            const slot = &self.pool.rx_ring[self.write_index & self.pool.header.ring_mask];
-            slot.desc = desc;
-            slot.sequence.store(self.write_index + 1, .release);
-            self.pool.header.rx_write_index.store(self.write_index + 1, .release);
+            _ = self.pool.rxPush(desc);
             self.committed = true;
         }
 
-        /// Abandon an unpublished reservation, leaving its slot available.
         pub fn cancel(self: *RxReservation) void {
             std.debug.assert(!self.committed);
         }
     };
 
-    /// Reserve one RX ring slot without making it visible to consumers.
-    /// Only the single daemon producer may call this method.
     pub fn rxReserve(self: *Self) ?RxReservation {
-        const write_index = self.header.rx_write_index.load(.monotonic);
-        const slot = &self.rx_ring[write_index & self.header.ring_mask];
-
-        if (slot.sequence.load(.acquire) != write_index) return null;
-
+        if (self.rxRingOccupancy() >= self.header.ring_capacity) return null;
         return .{
             .pool = self,
-            .write_index = write_index,
+            .write_index = 0,
+            .shard_idx = 0,
         };
     }
 
-    /// RX 环写入（仅由 Daemon 调用，单线程）
-    pub fn rxPush(self: *Self, desc: ShmDescriptor) bool {
-        var reservation = self.rxReserve() orelse return false;
-        reservation.commit(desc);
+    /// 按 Shard 写入专属 RX Sub-Ring (纯 SPSC，0 互斥锁，0 CAS，0 序列号自旋)
+    pub fn rxPushShard(self: *Self, shard_idx: usize, desc: ShmDescriptor) bool {
+        const s = shard_idx % MAX_SHM_SHARDS;
+        const ring = &self.header.rx_sub_rings[s];
+        const w = ring.write_index.load(.monotonic);
+        const r = ring.read_index.load(.acquire);
+        const cap = self.header.sub_ring_capacity;
+        if (w -% r >= cap) return false; // Sub-Ring 满
+
+        const slot_idx = s * cap + (w & self.header.sub_ring_mask);
+        self.rx_ring[slot_idx].desc = desc;
+        ring.write_index.store(w + 1, .release);
         return true;
     }
 
-    /// RX 环读取（多线程 App Workers 争抢）
-    pub fn rxPop(self: *Self, out_desc: *ShmDescriptor) bool {
-        const mask = self.header.ring_mask;
-        while (true) {
-            const r = self.header.rx_read_index.load(.monotonic);
-            const slot = &self.rx_ring[r & mask];
-            const seq = slot.sequence.load(.acquire);
-
-            // 只有当 seq 等于 r + 1 时，说明该槽已被写入就绪
-            if (seq == r + 1) {
-                // 尝试 CAS 推进 read 指针抢占该槽
-                if (self.header.rx_read_index.cmpxchgWeak(r, r + 1, .acq_rel, .acquire) == null) {
-                    out_desc.* = slot.desc;
-                    // 回收该槽，重置 seq 为下一个回绕周期的写位置 (r + capacity)
-                    slot.sequence.store(r + self.header.ring_capacity, .release);
-                    return true;
-                }
-                // 失败说明被其他 worker 抢占，重试
-                continue;
-            }
-
-            const w = self.header.rx_write_index.load(.monotonic);
-            if (r == w) return false; // 队列空
-
-            // 否则处于暂时的读写交错，进行自旋重试或直接退出
-            std.atomic.spinLoopHint();
-        }
+    /// 兼容全局 rxPush：按 conn_id 自动投影到专属 Shard Sub-Ring
+    pub fn rxPush(self: *Self, desc: ShmDescriptor) bool {
+        return self.rxPushShard(@as(usize, @intCast(desc.conn_id % MAX_SHM_SHARDS)), desc);
     }
 
-    /// RX 环批量读取（多线程 App Workers 批量争抢，单次 CAS 推进）
-    pub fn rxPopBatch(self: *Self, out_descs: []ShmDescriptor) usize {
+    /// RX 环批量读取（按 Sub-Ring 分片非阻塞 TryLock 批处理收割，彻底消除队头阻塞）
+    pub fn drainRxRingForWorker(self: *Self, caller_worker_id: ?u16, out_descs: []ShmDescriptor) usize {
         if (out_descs.len == 0) return 0;
-        const mask = self.header.ring_mask;
-        const cap = self.header.ring_capacity;
+        const sub_cap = self.header.sub_ring_capacity;
+        const sub_mask = self.header.sub_ring_mask;
+        const start_shard = if (caller_worker_id) |wid| (wid % MAX_SHM_SHARDS) else 0;
 
-        while (true) {
-            const r = self.header.rx_read_index.load(.monotonic);
-            const w = self.header.rx_write_index.load(.monotonic);
-            if (r == w) return 0; // 队列空
+        var total_popped: usize = 0;
+        var step: usize = 0;
+        while (step < MAX_SHM_SHARDS and total_popped < out_descs.len) : (step += 1) {
+            const s = (start_shard + step) % MAX_SHM_SHARDS;
+            const sub_ring = &self.header.rx_sub_rings[s];
 
-            const available = w -% r;
-            const to_pop_max = @min(out_descs.len, available);
-
-            // 计算实际连续就绪的项数
-            var ready_count: u32 = 0;
-            while (ready_count < to_pop_max) : (ready_count += 1) {
-                const pos = r + ready_count;
-                const slot = &self.rx_ring[pos & mask];
-                if (slot.sequence.load(.acquire) != pos + 1) break;
+            // 非阻塞 tryLock: 保证同一时刻只有一个 worker 收割该 sub-ring
+            if (sub_ring.drain_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+                continue; // 正在被其他 worker 收割，立即切换下一个环
             }
+            defer sub_ring.drain_lock.store(false, .release);
 
-            if (ready_count == 0) return 0;
+            const r = sub_ring.read_index.load(.monotonic);
+            const w = sub_ring.write_index.load(.acquire);
+            if (r == w) continue; // 队列空
 
-            // 单次 CAS 推进读指针
-            if (self.header.rx_read_index.cmpxchgWeak(r, r + ready_count, .acq_rel, .acquire) == null) {
-                var i: u32 = 0;
-                while (i < ready_count) : (i += 1) {
-                    const pos = r + i;
-                    const slot = &self.rx_ring[pos & mask];
-                    out_descs[i] = slot.desc;
-                    slot.sequence.store(pos + cap, .release);
-                }
-                return ready_count;
+            const available = @as(usize, @intCast(w -% r));
+            const to_pop = @min(out_descs.len - total_popped, available);
+
+            var i: usize = 0;
+            while (i < to_pop) : (i += 1) {
+                const slot_idx = s * sub_cap + ((r + i) & sub_mask);
+                out_descs[total_popped + i] = self.rx_ring[slot_idx].desc;
             }
-            // 抢占失败重试
+            sub_ring.read_index.store(r + to_pop, .release);
+            total_popped += to_pop;
         }
+        return total_popped;
     }
 
-    /// RX 环占用（write - read），供 daemon 诊断 app 消费停滞。
+    pub fn rxPopBatch(self: *Self, out_descs: []ShmDescriptor) usize {
+        return self.drainRxRingForWorker(null, out_descs);
+    }
+
+    pub fn drainRxRing(self: *Self, out_descs: []ShmDescriptor) usize {
+        return self.drainRxRingForWorker(null, out_descs);
+    }
+
+    pub fn rxPop(self: *Self, out_desc: *ShmDescriptor) bool {
+        var buf: [1]ShmDescriptor = undefined;
+        if (self.drainRxRingForWorker(null, &buf) > 0) {
+            out_desc.* = buf[0];
+            return true;
+        }
+        return false;
+    }
+
+    /// RX 环占用（所有 sub-ring 占用求和），供 daemon 诊断 app 消费停滞。
     pub fn rxRingOccupancy(self: *const Self) u64 {
-        const w = self.header.rx_write_index.load(.monotonic);
-        const r = self.header.rx_read_index.load(.monotonic);
-        return w -% r;
+        var total: u64 = 0;
+        for (&self.header.rx_sub_rings) |*sr| {
+            const w = sr.write_index.load(.monotonic);
+            const r = sr.read_index.load(.monotonic);
+            total += (w -% r);
+        }
+        return total;
     }
 
     /// 强制回收最旧未消费的 RX 槽位（防死锁）。
-    /// 当 app 消费停滞导致 ring 满、delivery 无法投递时，由 daemon 推进
-    /// read_index 腾出槽位，返回被覆盖条目的 desc（调用方必须释放其数据缓冲）。
-    /// 返回 null 表示 ring 空或 CAS 失败。
     pub fn forceReclaimRxSlot(self: *Self) ?ShmDescriptor {
-        const mask = self.header.ring_mask;
-        const r = self.header.rx_read_index.load(.monotonic);
-        const w = self.header.rx_write_index.load(.monotonic);
-        if (r == w) return null; // ring 空，无需回收
-        const slot = &self.rx_ring[r & mask];
-        const desc = slot.desc;
-        if (self.header.rx_read_index.cmpxchgWeak(r, r + 1, .acq_rel, .acquire) != null) return null;
-        slot.sequence.store(r + self.header.ring_capacity, .release);
-        return desc;
+        for (0..MAX_SHM_SHARDS) |s| {
+            const sr = &self.header.rx_sub_rings[s];
+            const r = sr.read_index.load(.monotonic);
+            const w = sr.write_index.load(.monotonic);
+            if (r == w) continue;
+            const slot_idx = s * self.header.sub_ring_capacity + (r & self.header.sub_ring_mask);
+            const desc = self.rx_ring[slot_idx].desc;
+            sr.read_index.store(r + 1, .release);
+            return desc;
+        }
+        return null;
     }
 
     /// 批量申请空闲 Buffer（单次获取自旋锁，批量出栈）
@@ -1363,3 +1377,32 @@ test "P0-TASK17 lifecycle accept and close rings" {
     try std.testing.expectEqual(@as(u64, 1002), popped_close[1]);
     try std.testing.expectEqual(@as(u64, 1003), popped_close[2]);
 }
+
+test "ShmPool rxPushShard and drainRxRingForWorker SPSC sub-rings" {
+    var pool = try testPool(16); // 16 capacity -> sub_cap = 4 per shard
+    defer deinitTestPool(&pool);
+
+    // Shard 0 pushes 2 items
+    try std.testing.expect(pool.rxPushShard(0, testDescriptor(200)));
+    try std.testing.expect(pool.rxPushShard(0, testDescriptor(201)));
+
+    // Shard 1 pushes 1 item
+    try std.testing.expect(pool.rxPushShard(1, testDescriptor(202)));
+
+    // Shard 3 pushes 1 item
+    try std.testing.expect(pool.rxPushShard(3, testDescriptor(203)));
+
+    try std.testing.expectEqual(@as(u64, 4), pool.rxRingOccupancy());
+
+    // Worker 0 drains (should prioritize Sub-Ring 0)
+    var out_descs: [8]ShmDescriptor = undefined;
+    const popped = pool.drainRxRingForWorker(0, &out_descs);
+    try std.testing.expectEqual(@as(usize, 4), popped);
+    try std.testing.expectEqual(@as(u64, 200), out_descs[0].conn_id);
+    try std.testing.expectEqual(@as(u64, 201), out_descs[1].conn_id);
+    try std.testing.expectEqual(@as(u64, 202), out_descs[2].conn_id);
+    try std.testing.expectEqual(@as(u64, 203), out_descs[3].conn_id);
+
+    try std.testing.expectEqual(@as(u64, 0), pool.rxRingOccupancy());
+}
+
