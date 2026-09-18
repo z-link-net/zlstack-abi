@@ -35,6 +35,7 @@ pub const ipc = @import("ipc.zig");
 pub const shm_pool = @import("shm_pool.zig");
 pub const backend_desc = @import("backend_desc.zig");
 pub const mgmt_proto = @import("mgmt_proto.zig");
+pub const lease = @import("lease.zig");
 
 // 重新导出常用类型
 pub const Handle = handle.Handle;
@@ -50,6 +51,12 @@ pub const zl_abi_version = metadata.zl_abi_version;
 pub const zl_capabilities = metadata.zl_capabilities;
 pub const zl_capabilities_set_override = metadata.zl_capabilities_set_override;
 
+// 阶段二新增：零拷贝租约与缓冲区类型
+pub const LeaseId = lease.LeaseId;
+pub const ZlstackBuf = lease.ZlstackBuf;
+pub const ZlstackEvent = lease.ZlstackEvent;
+pub const LeaseTracker = lease.LeaseTracker;
+
 test "lib re-exports all v1 types" {
     _ = Handle;
     _ = Type;
@@ -61,11 +68,15 @@ test "lib re-exports all v1 types" {
     _ = Capability;
     _ = PacketDesc;
     _ = PacketFlags;
+    _ = ZlstackBuf;
+    _ = ZlstackEvent;
+    _ = LeaseTracker;
     _ = @import("shm_pool.zig");
     _ = @import("ipc.zig");
     _ = @import("shm_udp_test.zig");
     _ = @import("mgmt_proto.zig");
     _ = @import("backend_desc_test.zig");
+    _ = @import("lease.zig");
 }
 
 // ============================================================================

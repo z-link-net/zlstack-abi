@@ -1,0 +1,254 @@
+//! zlstack-abi/src/lease.zig
+//! 跨模块租约 (Lease ID) 规范、零拷贝缓冲区切片与租约生命周期跟踪表
+
+const std = @import("std");
+
+/// 无效租约哨兵值
+pub const INVALID_LEASE_ID: u64 = 0;
+
+/// 租约标志位定义
+pub const BufFlags = struct {
+    pub const FIN: u32 = 1 << 0;
+    pub const RST: u32 = 1 << 1;
+    pub const LENT_UMEM: u32 = 1 << 2; // 直写硬件 UMEM 借出块
+    pub const PUSH_NOW: u32 = 1 << 3; // 立即刷新发包 (NODELAY)
+};
+
+/// 64 位全局租约 ID (Lease ID) 编码与解码
+///   bits 48-63: shard_id   (16 bits)
+///   bits 32-47: worker_id  (16 bits)
+///   bits  0-31: slot_index (32 bits)
+pub const LeaseId = struct {
+    pub const SHARD_SHIFT: u6 = 48;
+    pub const WORKER_SHIFT: u6 = 32;
+    pub const SLOT_MASK: u64 = 0xFFFFFFFF;
+
+    pub inline fn encode(shard_id: u16, worker_id: u16, slot_index: u32) u64 {
+        const s = @as(u64, shard_id) << SHARD_SHIFT;
+        const w = @as(u64, worker_id) << WORKER_SHIFT;
+        const idx = @as(u64, slot_index) & SLOT_MASK;
+        const id = s | w | idx;
+        // 保证非 0（若是 slot 0 且 shard/worker 均为 0，置保留最高位保护）
+        return if (id == 0) (@as(u64, 1) << 63) else id;
+    }
+
+    pub inline fn getShardId(id: u64) u16 {
+        return @intCast((id >> SHARD_SHIFT) & 0x7FFF); // 掩去最高位保护 bit
+    }
+
+    pub inline fn getWorkerId(id: u64) u16 {
+        return @intCast((id >> WORKER_SHIFT) & 0xFFFF);
+    }
+
+    pub inline fn getSlotIndex(id: u64) u32 {
+        return @intCast(id & SLOT_MASK);
+    }
+
+    pub inline fn isValid(id: u64) bool {
+        return id != INVALID_LEASE_ID;
+    }
+};
+
+/// 零拷贝缓冲区切片描述符（严格 32 字节对齐，C-ABI 兼容）
+pub const ZlstackBuf = extern struct {
+    ptr: ?*anyopaque,       // 指向有效载荷物理/虚拟内存首地址
+    len: u32,               // 载荷实际有效字节数
+    capacity: u32,          // 槽位最大物理容量 (通常 2048 或 4096)
+    lease_id: u64,          // 协议栈全局唯一租约 ID
+    flags: u32,             // 控制与事件标志位 (BufFlags)
+    reserved: u32 = 0,      // 64 位对齐填充
+
+    pub fn initEmpty() ZlstackBuf {
+        return .{
+            .ptr = null,
+            .len = 0,
+            .capacity = 0,
+            .lease_id = INVALID_LEASE_ID,
+            .flags = 0,
+            .reserved = 0,
+        };
+    }
+};
+
+comptime {
+    if (@sizeOf(ZlstackBuf) != 32) @compileError("ZlstackBuf must be exactly 32 bytes");
+}
+
+/// 事件类型枚举（与 include/zlstack.h 完全对齐）
+pub const ZlstackEvType = enum(u32) {
+    accept_ready = 1,
+    recv_ready = 2,
+    send_ready = 3,
+    closed = 4,
+    err = 5,
+};
+
+/// 事件通知结构（严格 32 字节对齐，C-ABI 兼容）
+pub const ZlstackEvent = extern struct {
+    event_type: u32,
+    available_bytes: u32,
+    handle: u64,
+    user_data: ?*anyopaque,
+    reserved: u64 = 0,
+};
+
+comptime {
+    if (@sizeOf(ZlstackEvent) != 32) @compileError("ZlstackEvent must be exactly 32 bytes");
+}
+
+/// 租约状态机
+pub const LeaseState = enum(u8) {
+    free = 0,
+    lent_rx = 1,
+    lent_tx = 2,
+};
+
+/// 单条租约生命周期元数据（严格 32 字节对齐）
+pub const LeaseEntry = extern struct {
+    conn_id: u64,
+    borrowed_pid: i32,
+    state: u8,
+    pad0: [3]u8 = [_]u8{0} ** 3,
+    borrowed_timestamp_ns: i64,
+    reserved: u64 = 0,
+};
+
+comptime {
+    if (@sizeOf(LeaseEntry) != 32) @compileError("LeaseEntry must be exactly 32 bytes");
+}
+
+/// 租约跟踪表（用于在协议栈或 SDK 端跟踪活跃租约，支持超时熔断与孤儿回收）
+pub const LeaseTracker = struct {
+    const MAX_LEASES: usize = 65536;
+    entries: [MAX_LEASES]LeaseEntry = [_]LeaseEntry{.{
+        .conn_id = 0,
+        .borrowed_pid = 0,
+        .state = @intFromEnum(LeaseState.free),
+        .pad0 = [_]u8{0} ** 3,
+        .borrowed_timestamp_ns = 0,
+        .reserved = 0,
+    }} ** MAX_LEASES,
+    active_count: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+
+    pub fn init() LeaseTracker {
+        return .{};
+    }
+
+    /// 借出注册
+    pub fn markBorrowed(
+        self: *LeaseTracker,
+        slot_index: u32,
+        conn_id: u64,
+        pid: i32,
+        state: LeaseState,
+        now_ns: i64,
+    ) bool {
+        if (slot_index >= MAX_LEASES) return false;
+        const entry = &self.entries[slot_index];
+        if (entry.state != @intFromEnum(LeaseState.free)) return false;
+
+        entry.conn_id = conn_id;
+        entry.borrowed_pid = pid;
+        entry.borrowed_timestamp_ns = now_ns;
+        entry.state = @intFromEnum(state);
+        _ = self.active_count.fetchAdd(1, .monotonic);
+        return true;
+    }
+
+    /// 归还注销
+    pub fn markReturned(self: *LeaseTracker, slot_index: u32) bool {
+        if (slot_index >= MAX_LEASES) return false;
+        const entry = &self.entries[slot_index];
+        if (entry.state == @intFromEnum(LeaseState.free)) return false;
+
+        entry.state = @intFromEnum(LeaseState.free);
+        entry.conn_id = 0;
+        entry.borrowed_pid = 0;
+        entry.borrowed_timestamp_ns = 0;
+        _ = self.active_count.fetchSub(1, .monotonic);
+        return true;
+    }
+
+    /// 孤儿槽位回收器：根据 PID 回收所有未归还槽位
+    pub fn reclaimOrphansByPid(self: *LeaseTracker, pid: i32, out_reclaimed_slots: []u32) usize {
+        var count: usize = 0;
+        for (self.entries[0..MAX_LEASES], 0..) |*entry, idx| {
+            if (entry.state != @intFromEnum(LeaseState.free) and entry.borrowed_pid == pid) {
+                if (count < out_reclaimed_slots.len) {
+                    out_reclaimed_slots[count] = @intCast(idx);
+                    count += 1;
+                }
+                entry.state = @intFromEnum(LeaseState.free);
+                entry.conn_id = 0;
+                entry.borrowed_pid = 0;
+                entry.borrowed_timestamp_ns = 0;
+                _ = self.active_count.fetchSub(1, .monotonic);
+            }
+        }
+        return count;
+    }
+
+    /// 检查超时租约（超过 timeout_ns 未归还）
+    pub fn findTimedOutLeases(self: *LeaseTracker, now_ns: i64, timeout_ns: i64, out_slots: []u32) usize {
+        var count: usize = 0;
+        for (self.entries[0..MAX_LEASES], 0..) |*entry, idx| {
+            if (entry.state != @intFromEnum(LeaseState.free)) {
+                if (now_ns - entry.borrowed_timestamp_ns > timeout_ns) {
+                    if (count < out_slots.len) {
+                        out_slots[count] = @intCast(idx);
+                        count += 1;
+                    }
+                }
+            }
+        }
+        return count;
+    }
+};
+
+// ============================================================================
+// 单元测试
+// ============================================================================
+
+test "LeaseId encode and decode roundtrip" {
+    const shard: u16 = 3;
+    const worker: u16 = 7;
+    const slot: u32 = 12345;
+
+    const id = LeaseId.encode(shard, worker, slot);
+    try std.testing.expect(LeaseId.isValid(id));
+    try std.testing.expectEqual(shard, LeaseId.getShardId(id));
+    try std.testing.expectEqual(worker, LeaseId.getWorkerId(id));
+    try std.testing.expectEqual(slot, LeaseId.getSlotIndex(id));
+}
+
+test "LeaseId zero protection" {
+    const id = LeaseId.encode(0, 0, 0);
+    try std.testing.expect(LeaseId.isValid(id));
+    try std.testing.expectEqual(@as(u16, 0), LeaseId.getShardId(id));
+    try std.testing.expectEqual(@as(u16, 0), LeaseId.getWorkerId(id));
+    try std.testing.expectEqual(@as(u32, 0), LeaseId.getSlotIndex(id));
+}
+
+test "LeaseTracker borrow, return and reclaim flow" {
+    var tracker = LeaseTracker.init();
+    try std.testing.expectEqual(@as(usize, 0), tracker.active_count.load(.monotonic));
+
+    // Borrow 2 slots for PID 1001
+    try std.testing.expect(tracker.markBorrowed(10, 0x1234, 1001, .lent_rx, 1_000_000));
+    try std.testing.expect(tracker.markBorrowed(20, 0x1234, 1001, .lent_tx, 1_000_000));
+    try std.testing.expectEqual(@as(usize, 2), tracker.active_count.load(.monotonic));
+
+    // Cannot double borrow
+    try std.testing.expect(!tracker.markBorrowed(10, 0x5678, 1002, .lent_rx, 2_000_000));
+
+    // Return slot 10 normally
+    try std.testing.expect(tracker.markReturned(10));
+    try std.testing.expectEqual(@as(usize, 1), tracker.active_count.load(.monotonic));
+
+    // Crash simulation: PID 1001 dies, reclaim remaining slots
+    var reclaimed: [16]u32 = undefined;
+    const count = tracker.reclaimOrphansByPid(1001, &reclaimed);
+    try std.testing.expectEqual(@as(usize, 1), count);
+    try std.testing.expectEqual(@as(u32, 20), reclaimed[0]);
+    try std.testing.expectEqual(@as(usize, 0), tracker.active_count.load(.monotonic));
+}

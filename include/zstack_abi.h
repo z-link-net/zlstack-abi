@@ -348,6 +348,41 @@ uint32_t zlstack_buf_capacity(void);
 /// count=0 时立即返回 SUCCESS
 zlstack_error_t zlstack_buf_release_batch(void** handles, size_t count);
 
+/* ============================================================================
+ * Zero-Copy Buffer Descriptor & Borrow API (Phase 2)
+ * ============================================================================ */
+
+#define ZLSTACK_BUF_FLAG_FIN        (1U << 0)
+#define ZLSTACK_BUF_FLAG_RST        (1U << 1)
+#define ZLSTACK_BUF_FLAG_LENT_UMEM  (1U << 2)
+#define ZLSTACK_BUF_FLAG_PUSH_NOW   (1U << 3)
+
+typedef struct {
+    void*    ptr;          /* 指向有效载荷首地址 (虚拟地址) */
+    uint32_t len;          /* 载荷有效字节数 */
+    uint32_t capacity;     /* 槽位最大物理容量 */
+    uint64_t lease_id;     /* 协议栈分配的全局唯一租约 ID */
+    uint32_t flags;        /* 标志位 (ZLSTACK_BUF_FLAG_*) */
+    uint32_t reserved;     /* 64 位对齐填充 */
+} zlstack_buf_t;
+
+typedef char zlstack_buf_size_check[sizeof(zlstack_buf_t) == 32 ? 1 : -1];
+
+/// 零拷贝接收：应用借用底层 PacketBuf/UMEM 槽位切片
+zlstack_error_t zlstack_recv_zerocopy(zlstack_conn_t conn, zlstack_buf_t* out_buf);
+
+/// 归还零拷贝切片租约
+zlstack_error_t zlstack_buf_release_slice(zlstack_buf_t* buf);
+
+/// 批量归还零拷贝切片租约
+zlstack_error_t zlstack_buf_release_slice_batch(zlstack_buf_t* bufs, size_t count);
+
+/// 预分配网卡硬件 UMEM 借出切片（直写发送）
+zlstack_error_t zlstack_alloc_tx_buf(zlstack_conn_t conn, uint32_t max_len, zlstack_buf_t* out_buf);
+
+/// 提交发送预分配切片（驱动硬件发送）
+zlstack_error_t zlstack_send_commit(zlstack_conn_t conn, const zlstack_buf_t* buf);
+
 /* ---------- 4. Set_* ---------- */
 
 /// 设置日志级别：0=err, 1=warn, 2=info, 3=debug
