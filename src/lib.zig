@@ -36,6 +36,16 @@ pub const shm_pool = @import("shm_pool.zig");
 pub const backend_desc = @import("backend_desc.zig");
 pub const mgmt_proto = @import("mgmt_proto.zig");
 pub const lease = @import("lease.zig");
+pub const tls_offload = @import("tls_offload.zig");
+
+// 阶段三新增：TLS 硬件卸载类型
+pub const SOL_TLS = tls_offload.SOL_TLS;
+pub const TLS_TX = tls_offload.TLS_TX;
+pub const TLS_RX = tls_offload.TLS_RX;
+pub const TLS_INFO = tls_offload.TLS_INFO;
+pub const TlsCipherType = tls_offload.TlsCipherType;
+pub const TlsCryptoInfo = tls_offload.TlsCryptoInfo;
+pub const TlsOffloadState = tls_offload.TlsOffloadState;
 
 // 重新导出常用类型
 pub const Handle = handle.Handle;

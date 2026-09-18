@@ -19,6 +19,7 @@ pub const IpcMsgType = enum(u8) {
     accept_conn_batch = 12, // 批量 accept：一次 IPC 往返接受多个连接
     close_conn_batch = 13, // 批量 close：单条 IPC 携带至多 CLOSE_BATCH_MAX 个连接，根除 FIN 洪峰下的 UDS 拥塞
     share_umem = 14, // P0-TASK15：daemon 共享 UMEM memfd 给 app（直接 UMEM 借出零拷贝 TX）
+    set_tls_crypto = 15, // 阶段三：下发对称密钥开启网卡硬件 Inline TLS 卸载
 };
 
 /// IPC 消息头部 (extern struct, C ABI 兼容)
@@ -217,6 +218,16 @@ pub const HandoffTakeoverResp = extern struct {
     active_conn_count: u32,
 };
 
+pub const tls_offload = @import("tls_offload.zig");
+pub const SetTlsCryptoReq = extern struct {
+    conn_id: u64,
+    crypto_info: tls_offload.TlsCryptoInfo,
+};
+
+pub const SetTlsCryptoResp = extern struct {
+    status: i32,
+};
+
 /// Returns the exact request payload size for a supported v1 command.
 pub fn expectedRequestLen(msg_type: IpcMsgType) ?usize {
     return switch (msg_type) {
@@ -230,6 +241,7 @@ pub fn expectedRequestLen(msg_type: IpcMsgType) ?usize {
         .register_worker => @sizeOf(RegisterWorkerReq),
         .handoff_takeover => @sizeOf(HandoffTakeoverReq),
         .share_umem => @sizeOf(ShareUmemReq),
+        .set_tls_crypto => @sizeOf(SetTlsCryptoReq),
         .async_event, .register_async => null,
     };
 }
