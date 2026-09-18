@@ -34,6 +34,7 @@ pub const metadata = @import("metadata.zig");
 pub const ipc = @import("ipc.zig");
 pub const shm_pool = @import("shm_pool.zig");
 pub const backend_desc = @import("backend_desc.zig");
+pub const mgmt_proto = @import("mgmt_proto.zig");
 
 // 重新导出常用类型
 pub const Handle = handle.Handle;
@@ -63,6 +64,7 @@ test "lib re-exports all v1 types" {
     _ = @import("shm_pool.zig");
     _ = @import("ipc.zig");
     _ = @import("shm_udp_test.zig");
+    _ = @import("mgmt_proto.zig");
     _ = @import("backend_desc_test.zig");
 }
 
