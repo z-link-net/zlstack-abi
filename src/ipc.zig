@@ -96,6 +96,8 @@ pub const RegisterAppResp = extern struct {
     pool_size: u64, // 共享内存池总字节大小
     rx_ring_offset: u64, // RX Ring 在 HugePage 映射区内的偏移量
     tx_ring_offset: u64, // TX Ring 在 HugePage 映射区内的偏移量
+    control_shm_offset: u64 = 0, // 方案 01: AppControlShm 在 HugePage 映射区内的偏移量
+    control_shm_size: u64 = 0, // 方案 01: AppControlShm 的总字节大小
 };
 
 /// P0-TASK15: 共享 UMEM 借出请求（指定 queue_id，默认 0）。

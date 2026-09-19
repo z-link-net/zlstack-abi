@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const ipc = @import("ipc.zig");
+const shm_control = @import("shm_control.zig");
 const ShmDescriptor = ipc.ShmDescriptor;
 
 /// 借出空闲栈空的哨兵值（模块级导出，供 daemon/app 跨进程引用）。
@@ -224,6 +225,9 @@ pub const ShmPool = struct {
     close_ring: []ShmCloseSlot,
     /// P1: 专属 UDP RX 描述符数组（4 Shards * 16384 槽位）
     udp_rx_ring: []ShmUdpDesc,
+    /// 方案 01: 跨进程无锁生命周期控制环 (AppControlShm)
+    control_shm: *shm_control.AppControlShm,
+    control_shm_offset: u64,
 
     const Self = @This();
 
@@ -255,9 +259,10 @@ pub const ShmPool = struct {
         const close_ring_size = std.mem.alignForward(usize, @sizeOf(ShmCloseSlot) * @as(usize, LIFECYCLE_RING_CAPACITY), 64);
         const udp_rx_ring_size = std.mem.alignForward(usize, @sizeOf(ShmUdpDesc) * @as(usize, DEFAULT_UDP_SUB_RING_CAPACITY * MAX_SHM_SHARDS), 64);
         const buffers_size = @as(usize, buffer_count) * @as(usize, buffer_size);
+        const control_shm_size = std.mem.alignForward(usize, @sizeOf(shm_control.AppControlShm), 64);
 
         // 页面对齐要求
-        const raw_size = header_size + rx_ring_size + tx_ring_size + ref_counts_size + free_stack_size + lend_stack_size + accept_ring_size + close_ring_size + udp_rx_ring_size + buffers_size;
+        const raw_size = header_size + rx_ring_size + tx_ring_size + ref_counts_size + free_stack_size + lend_stack_size + accept_ring_size + close_ring_size + udp_rx_ring_size + buffers_size + control_shm_size;
         return std.mem.alignForward(usize, raw_size, 2 * 1024 * 1024); // 2MB 大页对齐
     }
 
@@ -351,6 +356,17 @@ pub const ShmPool = struct {
         current_offset = std.mem.alignForward(usize, current_offset, 64);
 
         const buffers_ptr = base_addr + current_offset;
+        const buffers_size = @as(usize, buffer_count) * buffer_size;
+        current_offset += std.mem.alignForward(usize, buffers_size, 64);
+
+        const control_shm_offset = current_offset;
+        const control_shm_ptr = base_addr + current_offset;
+        current_offset += std.mem.alignForward(usize, @sizeOf(shm_control.AppControlShm), 64);
+
+        const control_shm_inst: *shm_control.AppControlShm = @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(control_shm_ptr))));
+        if (is_creator) {
+            control_shm_inst.init();
+        }
 
         const self = Self{
             .fd = fd,
@@ -365,7 +381,9 @@ pub const ShmPool = struct {
             .accept_ring = @as([*]ShmAcceptSlot, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(accept_ring_ptr)))))[0..LIFECYCLE_RING_CAPACITY],
             .close_ring = @as([*]ShmCloseSlot, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(close_ring_ptr)))))[0..LIFECYCLE_RING_CAPACITY],
             .udp_rx_ring = @as([*]ShmUdpDesc, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(udp_rx_ring_ptr)))))[0 .. DEFAULT_UDP_SUB_RING_CAPACITY * MAX_SHM_SHARDS],
-            .buffers = @as([*]u8, @ptrFromInt(buffers_ptr))[0 .. @as(usize, buffer_count) * buffer_size],
+            .buffers = @as([*]u8, @ptrFromInt(buffers_ptr))[0 .. buffers_size],
+            .control_shm = control_shm_inst,
+            .control_shm_offset = @intCast(control_shm_offset),
         };
 
         if (is_creator) {
@@ -1535,5 +1553,16 @@ test "ShmPool rxPushShard and drainRxRingForWorker SPSC sub-rings" {
     try std.testing.expectEqual(@as(u64, 203), out_descs[3].conn_id);
 
     try std.testing.expectEqual(@as(u64, 0), pool.rxRingOccupancy());
+}
+
+test "ShmPool AppControlShm mapping and initialization" {
+    var pool = try testPool(8);
+    defer deinitTestPool(&pool);
+
+    try std.testing.expect(pool.control_shm_offset > 0);
+    try std.testing.expectEqual(@as(u64, 0), pool.control_shm.accept_write_index.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), pool.control_shm.accept_read_index.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), pool.control_shm.close_write_index.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), pool.control_shm.close_read_index.load(.monotonic));
 }
 
