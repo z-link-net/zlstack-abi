@@ -37,6 +37,12 @@ pub const backend_desc = @import("backend_desc.zig");
 pub const mgmt_proto = @import("mgmt_proto.zig");
 pub const lease = @import("lease.zig");
 pub const tls_offload = @import("tls_offload.zig");
+pub const net_addr = @import("net_addr.zig");
+
+// 阶段三新增：统一 IPv4/IPv6 双栈网络地址抽象
+pub const AddressFamily = net_addr.AddressFamily;
+pub const IpAddr = net_addr.IpAddr;
+pub const SocketAddr = net_addr.SocketAddr;
 
 // 阶段三新增：TLS 硬件卸载类型
 pub const SOL_TLS = tls_offload.SOL_TLS;
@@ -195,4 +201,8 @@ test "P1 Config: 56 字节 C ABI 布局，append-only" {
     try testing.expectEqual(@as(usize, 20), @offsetOf(Config, "close_timeout_ms"));
     // reserved 区域（32 字节 = 4×u64）必须以 8 字节对齐
     try testing.expectEqual(@as(usize, 24), @offsetOf(Config, "reserved"));
+}
+
+test {
+    _ = @import("net_addr_test.zig");
 }
