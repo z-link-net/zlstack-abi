@@ -845,13 +845,23 @@ pub const ShmPool = struct {
             if (sub_ring.drain_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
                 continue; // 正在被其他 worker 收割，立即切换下一个环
             }
-            defer sub_ring.drain_lock.store(false, .release);
 
             const r = sub_ring.read_index.load(.monotonic);
             const w = sub_ring.write_index.load(.acquire);
-            if (r == w) continue; // 队列空
+            if (r == w) {
+                sub_ring.drain_lock.store(false, .release);
+                continue; // 队列空
+            }
 
-            const available = @as(usize, @intCast(w -% r));
+            const diff = w -% r;
+            if (diff > sub_cap) {
+                // 环指针异常（溢出或下溢），重置消除 2^64 假死
+                sub_ring.read_index.store(w, .release);
+                sub_ring.drain_lock.store(false, .release);
+                continue;
+            }
+
+            const available = @as(usize, @intCast(diff));
             const to_pop = @min(out_descs.len - total_popped, available);
 
             var i: usize = 0;
@@ -860,6 +870,7 @@ pub const ShmPool = struct {
                 out_descs[total_popped + i] = self.rx_ring[slot_idx].desc;
             }
             sub_ring.read_index.store(r + to_pop, .release);
+            sub_ring.drain_lock.store(false, .release);
             total_popped += to_pop;
         }
         return total_popped;
