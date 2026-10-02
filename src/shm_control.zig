@@ -157,6 +157,28 @@ pub const AppControlShm = extern struct {
         return @ptrCast(&self.close_entries);
     }
 
+    /// 获取当前 Accept 控制环积压深度 (used)
+    pub inline fn getAcceptDepth(self: *const AppControlShm) u64 {
+        const w = self.accept_write_index.load(.monotonic);
+        const r = self.accept_read_index.load(.acquire);
+        return w -% r;
+    }
+
+    /// 检查 Accept 控制环水位是否达到或超过指定百分比阈值 (如 85 代表 85%)
+    pub inline fn isAcceptWatermarkHigh(self: *const AppControlShm, threshold_pct: u8) bool {
+        const cap = self.getRingCapacity();
+        const used = self.getAcceptDepth();
+        const threshold = (@as(u64, cap) * threshold_pct) / 100;
+        return used >= threshold;
+    }
+
+    /// 获取当前 Close 控制环积压深度 (used)
+    pub inline fn getCloseDepth(self: *const AppControlShm) u64 {
+        const w = self.close_write_index.load(.monotonic);
+        const r = self.close_read_index.load(.acquire);
+        return w -% r;
+    }
+
     /// Accept 环批量推入 (Worker Shard 独占单生产者)
     pub fn pushAcceptBatch(self: *AppControlShm, entries: []const AppAcceptEntry) usize {
         if (entries.len == 0) return 0;

@@ -117,4 +117,14 @@ test "AppControlShm version negotiation and dynamic capacity fallback" {
     ctrl.initWithCapacity(131072, shm_control.SHM_ABI_VERSION_2);
     try testing.expectEqual(@as(u32, 131072), ctrl.getRingCapacity());
     try testing.expectEqual(@as(u32, 131071), ctrl.getRingMask());
+
+    // 5. 水位检测功能验证 (85% 水位线)
+    try testing.expectEqual(@as(u64, 0), ctrl.getAcceptDepth());
+    try testing.expect(!ctrl.isAcceptWatermarkHigh(85));
+    // 模拟积压写入游标推进至 85%
+    const threshold_85 = (131072 * 85) / 100;
+    ctrl.accept_write_index.store(threshold_85 - 1, .release);
+    try testing.expect(!ctrl.isAcceptWatermarkHigh(85));
+    ctrl.accept_write_index.store(threshold_85, .release);
+    try testing.expect(ctrl.isAcceptWatermarkHigh(85));
 }
