@@ -62,3 +62,59 @@ test "AppControlShm wrap-around mask arithmetic" {
     const index_overflow: u64 = @as(u64, cap) * 5 + 42;
     try testing.expectEqual(@as(u64, 42), index_overflow & mask);
 }
+
+test "AppControlShm ABI layout stability and zero drift" {
+    // 验证既有字段偏移严格不变 (零漂移)
+    try testing.expectEqual(@as(usize, 0), @offsetOf(AppControlShm, "accept_write_index"));
+    try testing.expectEqual(@as(usize, 64), @offsetOf(AppControlShm, "accept_read_index"));
+    try testing.expectEqual(@as(usize, 128), @offsetOf(AppControlShm, "accept_drop_count"));
+    try testing.expectEqual(@as(usize, 192), @offsetOf(AppControlShm, "close_write_index"));
+    try testing.expectEqual(@as(usize, 256), @offsetOf(AppControlShm, "close_read_index"));
+    try testing.expectEqual(@as(usize, 320), @offsetOf(AppControlShm, "close_drop_count"));
+    try testing.expectEqual(@as(usize, 384), @offsetOf(AppControlShm, "app_sleeping_count"));
+    try testing.expectEqual(@as(usize, 448), @offsetOf(AppControlShm, "daemon_sleeping_flags"));
+
+    // 验证在原 reserved[56] 空间内安全扩展的元数据字段偏移
+    try testing.expectEqual(@as(usize, 512), @offsetOf(AppControlShm, "magic"));
+    try testing.expectEqual(@as(usize, 516), @offsetOf(AppControlShm, "abi_version"));
+    try testing.expectEqual(@as(usize, 520), @offsetOf(AppControlShm, "capabilities"));
+    try testing.expectEqual(@as(usize, 528), @offsetOf(AppControlShm, "ring_capacity"));
+    try testing.expectEqual(@as(usize, 532), @offsetOf(AppControlShm, "ring_mask"));
+
+    // 验证核心槽位连续数组首地址偏移完全未动
+    try testing.expectEqual(@as(usize, 576), @offsetOf(AppControlShm, "accept_entries"));
+    try testing.expectEqual(@as(usize, 576 + 32768 * 128), @offsetOf(AppControlShm, "close_entries"));
+
+    // 验证 v1 容量推导总大小与 @sizeOf 完全一致
+    try testing.expectEqual(@sizeOf(AppControlShm), AppControlShm.calculateTotalSize(32768));
+}
+
+test "AppControlShm version negotiation and dynamic capacity fallback" {
+    var ctrl: AppControlShm = undefined;
+
+    // 1. 默认 init() 走 v1 传统模式
+    ctrl.init();
+    try testing.expectEqual(shm_control.SHM_MAGIC, ctrl.magic);
+    try testing.expectEqual(shm_control.SHM_ABI_VERSION_1, ctrl.abi_version);
+    try testing.expectEqual(@as(u32, 32768), ctrl.getRingCapacity());
+    try testing.expectEqual(@as(u32, 32767), ctrl.getRingMask());
+
+    // 2. 模拟旧版客户端/未识别魔法数 (全零段)，安全降级为 v1 默认容量
+    ctrl.magic = 0;
+    ctrl.ring_capacity = 0;
+    try testing.expectEqual(@as(u32, 32768), ctrl.getRingCapacity());
+    try testing.expectEqual(@as(u32, 32767), ctrl.getRingMask());
+
+    // 3. v2 模式协商扩展容量 65536
+    ctrl.initWithCapacity(65536, shm_control.SHM_ABI_VERSION_2);
+    try testing.expectEqual(shm_control.SHM_MAGIC, ctrl.magic);
+    try testing.expectEqual(shm_control.SHM_ABI_VERSION_2, ctrl.abi_version);
+    try testing.expectEqual(@as(u32, 65536), ctrl.getRingCapacity());
+    try testing.expectEqual(@as(u32, 65535), ctrl.getRingMask());
+    try testing.expectEqual(shm_control.SHM_CAP_DYNAMIC_RING, ctrl.capabilities);
+
+    // 4. v2 模式协商扩展容量 131072 (100k+ 并发目标档位)
+    ctrl.initWithCapacity(131072, shm_control.SHM_ABI_VERSION_2);
+    try testing.expectEqual(@as(u32, 131072), ctrl.getRingCapacity());
+    try testing.expectEqual(@as(u32, 131071), ctrl.getRingMask());
+}

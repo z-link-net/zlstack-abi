@@ -247,7 +247,13 @@ pub const ShmPool = struct {
     };
 
     /// 计算大页池所需总大小
+    /// 计算大页池所需总大小 (默认 v1 控制环容量 32768)
     pub fn calculateRequiredSize(buffer_count: u32, buffer_size: u32, ring_capacity: u32) usize {
+        return calculateRequiredSizeWithControlCapacity(buffer_count, buffer_size, ring_capacity, shm_control.AppControlShm.RING_CAPACITY);
+    }
+
+    /// 计算大页池所需总大小 (支持指定控制环动态容量，如 65536 或 131072)
+    pub fn calculateRequiredSizeWithControlCapacity(buffer_count: u32, buffer_size: u32, ring_capacity: u32, control_capacity: u32) usize {
         const header_size = std.mem.alignForward(usize, @sizeOf(ShmPoolHeader), 64);
         const rx_ring_size = std.mem.alignForward(usize, @sizeOf(ShmSlot) * @as(usize, ring_capacity), 64);
         const tx_ring_size = std.mem.alignForward(usize, @sizeOf(ShmSlot) * @as(usize, ring_capacity), 64);
@@ -259,21 +265,37 @@ pub const ShmPool = struct {
         const close_ring_size = std.mem.alignForward(usize, @sizeOf(ShmCloseSlot) * @as(usize, LIFECYCLE_RING_CAPACITY), 64);
         const udp_rx_ring_size = std.mem.alignForward(usize, @sizeOf(ShmUdpDesc) * @as(usize, DEFAULT_UDP_SUB_RING_CAPACITY * MAX_SHM_SHARDS), 64);
         const buffers_size = @as(usize, buffer_count) * @as(usize, buffer_size);
-        const control_shm_size = std.mem.alignForward(usize, @sizeOf(shm_control.AppControlShm), 64);
+        const control_shm_size = shm_control.AppControlShm.calculateTotalSize(control_capacity);
 
         // 页面对齐要求
         const raw_size = header_size + rx_ring_size + tx_ring_size + ref_counts_size + free_stack_size + lend_stack_size + accept_ring_size + close_ring_size + udp_rx_ring_size + buffers_size + control_shm_size;
         return std.mem.alignForward(usize, raw_size, 2 * 1024 * 1024); // 2MB 大页对齐
     }
 
-    /// 创建或打开共享大页池
+    /// 创建或打开共享大页池 (默认 v1 传统容量 32768)
     pub fn createOrOpen(path: []const u8, buffer_count: u32, buffer_size: u32, ring_capacity: u32, is_creator: bool) !Self {
+        return createOrOpenWithControlCapacity(path, buffer_count, buffer_size, ring_capacity, shm_control.AppControlShm.RING_CAPACITY, shm_control.SHM_ABI_VERSION_1, is_creator);
+    }
+
+    /// 创建或打开共享大页池 (支持指定控制环动态容量及 ABI 版本)
+    pub fn createOrOpenWithControlCapacity(
+        path: []const u8,
+        buffer_count: u32,
+        buffer_size: u32,
+        ring_capacity: u32,
+        control_capacity: u32,
+        control_version: u32,
+        is_creator: bool,
+    ) !Self {
         // 环容量必须为 2 的幂
         if (ring_capacity == 0 or (ring_capacity & (ring_capacity - 1)) != 0) {
             return error.InvalidRingCapacity;
         }
+        if (control_capacity == 0 or (control_capacity & (control_capacity - 1)) != 0) {
+            return error.InvalidRingCapacity;
+        }
 
-        const mapped_size = calculateRequiredSize(buffer_count, buffer_size, ring_capacity);
+        const mapped_size = calculateRequiredSizeWithControlCapacity(buffer_count, buffer_size, ring_capacity, control_capacity);
         const max_lend_entries = @max(buffer_count, @as(u32, @intCast(MAX_AF_XDP_QUEUES * MAX_LEND_STACK_PER_QUEUE)));
 
         var path_buf: [256:0]u8 = undefined;
@@ -361,11 +383,11 @@ pub const ShmPool = struct {
 
         const control_shm_offset = current_offset;
         const control_shm_ptr = base_addr + current_offset;
-        current_offset += std.mem.alignForward(usize, @sizeOf(shm_control.AppControlShm), 64);
+        current_offset += shm_control.AppControlShm.calculateTotalSize(control_capacity);
 
         const control_shm_inst: *shm_control.AppControlShm = @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(control_shm_ptr))));
         if (is_creator) {
-            control_shm_inst.init();
+            control_shm_inst.initWithCapacity(control_capacity, control_version);
         }
 
         const self = Self{

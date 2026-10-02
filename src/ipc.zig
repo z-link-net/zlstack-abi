@@ -85,9 +85,16 @@ pub const AsyncEvent = extern struct {
 // 请求与响应 Payload 定义
 // ============================================================================
 
+pub const RegisterAppReqV1 = extern struct {
+    pid: i32,
+    worker_count: u32,
+};
+
 pub const RegisterAppReq = extern struct {
     pid: i32,
     worker_count: u32,
+    min_ring_capacity: u32 = 0, // 期望的最小控制环容量 (如 65536 或 131072)
+    requested_abi_version: u32 = 0, // 期望的 ABI 版本号 (如 2)
 };
 
 pub const RegisterAppResp = extern struct {
@@ -98,6 +105,9 @@ pub const RegisterAppResp = extern struct {
     tx_ring_offset: u64, // TX Ring 在 HugePage 映射区内的偏移量
     control_shm_offset: u64 = 0, // 方案 01: AppControlShm 在 HugePage 映射区内的偏移量
     control_shm_size: u64 = 0, // 方案 01: AppControlShm 的总字节大小
+    negotiated_abi_version: u32 = 1, // 协商生效的 ABI 版本
+    negotiated_ring_capacity: u32 = 32768, // 协商生效的控制环容量
+    negotiated_capabilities: u64 = 0, // 协商生效的能力位掩码
 };
 
 /// P0-TASK15: 共享 UMEM 借出请求（指定 queue_id，默认 0）。
