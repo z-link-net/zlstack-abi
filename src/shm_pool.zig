@@ -51,7 +51,6 @@ comptime {
 pub const ShmUdpSubRing = ShmSubRing;
 pub const DEFAULT_UDP_SUB_RING_CAPACITY: u32 = 16384;
 
-
 /// 共享内存池的头部元数据 (映射在 HugePage 起始处)
 pub const ShmPoolHeader = extern struct {
     magic: u32 = 0x5A4C5350, // "ZLSP"
@@ -131,6 +130,12 @@ pub const ShmPoolHeader = extern struct {
     udp_rx_sub_rings: [MAX_SHM_SHARDS]ShmUdpSubRing align(64),
     udp_sub_ring_capacity: u32 align(64),
     udp_sub_ring_mask: u32,
+
+    /// Phase 8 / Task 12.2: TX 零拷贝水位仲裁快照（append-only ABI，追加于头部末尾）。
+    /// 跨进程 u8 原子单写多读：daemon 侧 Lend Arbiter 写（release）、app 侧读（acquire）。
+    /// 值域见 LendTxMode；初始值 copy（保守默认，池耗尽/未启用均安全）。
+    /// 版本守卫：旧版 app 不感知此字段，行为等同 forced_off（恒走拷贝路径）。
+    lend_tx_mode: std.atomic.Value(u8) align(64),
 };
 
 pub const LIFECYCLE_RING_CAPACITY: u32 = 65536;
@@ -155,13 +160,25 @@ pub const MAX_LEND_STACK_PER_QUEUE: usize = 16384;
 pub const LendQueueGeometry = extern struct {
     chunk_base: u64,
     chunk_count: u32,
-    _pad: u32 = 0,
+    /// Phase 8 / Task 12.3: 借出池空闲块计数（原 _pad 复用，extern 布局不变）。
+    /// acquire 成功 fetchSub、return 成功 fetchAdd——app/daemon 双端通过同一
+    /// 共享 header 字段原子操作，天然无漂移。Lend Arbiter 采样此值做水位判定。
+    free_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     free_head: std.atomic.Value(u64),
 };
 
 /// P1-PERF 2026-09-08: 双端 need_wakeup 标志位。
 pub const SHM_FLAG_APP_SLEEPING: u32 = 1 << 0;
 pub const SHM_FLAG_DAEMON_SLEEPING: u32 = 1 << 1;
+
+/// Phase 8 / Task 12.2: Lend Arbiter 发布的 TX 模式（ShmPoolHeader.lend_tx_mode 值域）。
+/// copy = SHM 拷贝通道（保守默认）；zero_copy = UMEM lend 直写通道。
+/// `_` 非穷举：旧版本值不 panic，读侧按语义兼容处理。
+pub const LendTxMode = enum(u8) {
+    copy = 0,
+    zero_copy = 1,
+    _,
+};
 
 pub const SlabClass = enum(u8) {
     slab_512b = 0,
@@ -403,7 +420,7 @@ pub const ShmPool = struct {
             .accept_ring = @as([*]ShmAcceptSlot, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(accept_ring_ptr)))))[0..LIFECYCLE_RING_CAPACITY],
             .close_ring = @as([*]ShmCloseSlot, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(close_ring_ptr)))))[0..LIFECYCLE_RING_CAPACITY],
             .udp_rx_ring = @as([*]ShmUdpDesc, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(udp_rx_ring_ptr)))))[0 .. DEFAULT_UDP_SUB_RING_CAPACITY * MAX_SHM_SHARDS],
-            .buffers = @as([*]u8, @ptrFromInt(buffers_ptr))[0 .. buffers_size],
+            .buffers = @as([*]u8, @ptrFromInt(buffers_ptr))[0..buffers_size],
             .control_shm = control_shm_inst,
             .control_shm_offset = @intCast(control_shm_offset),
         };
@@ -429,11 +446,12 @@ pub const ShmPool = struct {
             header.umem_chunk_size = 0;
             header.umem_size = 0;
             header.lend_queue_count = 0;
+            header.lend_tx_mode = std.atomic.Value(u8).init(@intFromEnum(LendTxMode.copy));
             for (&header.lend_queues) |*q| {
                 q.* = .{
                     .chunk_base = 0,
                     .chunk_count = 0,
-                    ._pad = 0,
+                    .free_count = std.atomic.Value(u32).init(0),
                     .free_head = std.atomic.Value(u64).init(INVALID_LENT_CHUNK),
                 };
             }
@@ -702,6 +720,8 @@ pub const ShmPool = struct {
             if (q_geom.free_head.cmpxchgWeak(head, next, .acq_rel, .monotonic)) |_| {
                 continue;
             }
+            // Phase 8 / Task 12.3: 空闲计数（Lend Arbiter 水位采样源）
+            _ = q_geom.free_count.fetchSub(1, .monotonic);
             return head;
         }
     }
@@ -719,6 +739,8 @@ pub const ShmPool = struct {
             const slot = @as(usize, queue_id) * MAX_LEND_STACK_PER_QUEUE + @as(usize, @intCast(chunk_idx - q_geom.chunk_base));
             if (slot < self.lend_stack.len) self.lend_stack[slot] = head;
             if (q_geom.free_head.cmpxchgWeak(head, chunk_idx, .acq_rel, .monotonic) == null) {
+                // Phase 8 / Task 12.3: 空闲计数回收
+                _ = q_geom.free_count.fetchAdd(1, .monotonic);
                 return;
             }
         }
@@ -774,6 +796,28 @@ pub const ShmPool = struct {
         for (0..self.header.lend_queue_count) |q| {
             self.lendInitStackForQueue(@intCast(q));
         }
+    }
+
+    /// Phase 8 / Task 12.3: daemon 侧强制全量归还（Cascade Reaper 调用）。
+    /// App 崩溃（kill -9/SIGSEGV）后其持有的所有借出 chunk 无法经由正常
+    /// completion 归还：整池重建空闲栈并复位空闲计数，保证
+    /// free_count == chunk_count（全部可再借出）。必须在 App 停止访问后调用。
+    /// 返回恢复可用的 chunk 总数。
+    pub fn resetLendPool(self: *Self) u32 {
+        var total: u32 = 0;
+        if (self.header.lend_queue_count > 0) {
+            for (0..self.header.lend_queue_count) |q| {
+                const q_geom = &self.header.lend_queues[@intCast(q)];
+                self.lendInitStackForQueue(@intCast(q));
+                q_geom.free_count.store(q_geom.chunk_count, .release);
+                total +|= q_geom.chunk_count;
+            }
+        } else {
+            self.lendInitStack();
+            total = self.header.lend_chunk_count;
+        }
+        self.header.lend_tx_mode.store(@intFromEnum(LendTxMode.copy), .release);
+        return total;
     }
 
     /// 支持 SlabClass 多规格的 Buffer 分配
@@ -1020,7 +1064,6 @@ pub const ShmPool = struct {
         }
         return total;
     }
-
 
     /// 批量申请空闲 Buffer（单次获取自旋锁，批量出栈）
     pub fn allocBufferBatch(self: *Self, out_indices: []u32, allow_critical: bool) usize {
@@ -1598,4 +1641,3 @@ test "ShmPool AppControlShm mapping and initialization" {
     try std.testing.expectEqual(@as(u64, 0), pool.control_shm.close_write_index.load(.monotonic));
     try std.testing.expectEqual(@as(u64, 0), pool.control_shm.close_read_index.load(.monotonic));
 }
-
