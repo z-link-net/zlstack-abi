@@ -128,3 +128,34 @@ test "AppControlShm version negotiation and dynamic capacity fallback" {
     ctrl.accept_write_index.store(threshold_85, .release);
     try testing.expect(ctrl.isAcceptWatermarkHigh(85));
 }
+
+test "AppControlShm v2 getCloseEntries dynamic offset addressing" {
+    // Task 5.1: 验证 v2 模式下 getCloseEntries() 的动态偏移寻址正确性。
+    // 当 ring_capacity != RING_CAPACITY (32768) 时，close_entries 的起始偏移
+    // 必须按实际 capacity 动态计算，而非依赖编译期固定偏移。
+    var ctrl: AppControlShm = undefined;
+
+    // 1. v1 模式：getCloseEntries 返回编译期固定偏移的 close_entries 地址
+    ctrl.init();
+    const v1_close = ctrl.getCloseEntries();
+    const v1_expected = @intFromPtr(&ctrl.close_entries);
+    try testing.expectEqual(v1_expected, @intFromPtr(v1_close));
+
+    // 2. v2 模式 capacity=65536：close_entries 偏移 = 576 + 65536*128
+    ctrl.initWithCapacity(65536, shm_control.SHM_ABI_VERSION_2);
+    const v2_close = ctrl.getCloseEntries();
+    const v2_base: [*]u8 = @ptrCast(&ctrl);
+    const v2_expected_offset: usize = 576 + 65536 * @sizeOf(AppAcceptEntry);
+    try testing.expectEqual(@intFromPtr(v2_base) + v2_expected_offset, @intFromPtr(v2_close));
+
+    // 3. v2 模式 capacity=131072：close_entries 偏移 = 576 + 131072*128
+    ctrl.initWithCapacity(131072, shm_control.SHM_ABI_VERSION_2);
+    const v2_131k_close = ctrl.getCloseEntries();
+    const v2_131k_expected_offset: usize = 576 + 131072 * @sizeOf(AppAcceptEntry);
+    try testing.expectEqual(@intFromPtr(v2_base) + v2_131k_expected_offset, @intFromPtr(v2_131k_close));
+
+    // 4. v1 降级保护：magic 不匹配时 getCloseEntries 回退到编译期固定偏移
+    ctrl.magic = 0;
+    const fallback_close = ctrl.getCloseEntries();
+    try testing.expectEqual(v1_expected, @intFromPtr(fallback_close));
+}
