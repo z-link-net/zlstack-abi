@@ -136,6 +136,14 @@ pub const ShmPoolHeader = extern struct {
     /// 值域见 LendTxMode；初始值 copy（保守默认，池耗尽/未启用均安全）。
     /// 版本守卫：旧版 app 不感知此字段，行为等同 forced_off（恒走拷贝路径）。
     lend_tx_mode: std.atomic.Value(u8) align(64),
+
+    /// Phase 2 / Task 2.3: Session 统计 SHM 暴露（append-only ABI，追加于头部末尾）。
+    /// daemon 每秒将 SessionTable 原子计数器快照写入此处，app 侧只读。
+    /// 版本守卫：旧版 app 不感知此字段，忽略即可。
+    session_lookup_hits: std.atomic.Value(u64) align(64),
+    session_lookup_misses: std.atomic.Value(u64) align(64),
+    session_inserts: std.atomic.Value(u64) align(64),
+    session_evictions: std.atomic.Value(u64) align(64),
 };
 
 pub const LIFECYCLE_RING_CAPACITY: u32 = 65536;
