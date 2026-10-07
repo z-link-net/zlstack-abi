@@ -13,7 +13,19 @@ comptime {
 }
 
 /// 借出空闲栈空的哨兵值（模块级导出，供 daemon/app 跨进程引用）。
+pub const INVALID_CHUNK_U32: u32 = std.math.maxInt(u32);
 pub const INVALID_LENT_CHUNK: u64 = std.math.maxInt(u64);
+
+pub inline fn packHead(tag: u32, chunk: u32) u64 {
+    return (@as(u64, tag) << 32) | @as(u64, chunk);
+}
+
+pub inline fn unpackHead(head: u64) struct { tag: u32, chunk: u32 } {
+    return .{
+        .tag = @as(u32, @truncate(head >> 32)),
+        .chunk = @as(u32, @truncate(head)),
+    };
+}
 
 /// 队列中的插槽结构，使用 sequence 序列号防止 ABA/覆盖冲突 (Disruptor 模式)
 pub const ShmSlot = extern struct {
@@ -27,6 +39,7 @@ pub const ShmSubRing = extern struct {
     write_index: std.atomic.Value(u64) align(64),
     read_index: std.atomic.Value(u64) align(64),
     drain_lock: std.atomic.Value(bool) align(64),
+    push_lock: std.atomic.Value(bool) align(64),
 };
 
 pub const UdpDescFlags = struct {
@@ -339,7 +352,7 @@ pub const ShmPool = struct {
             flags |= O_CREAT;
         }
 
-        const mode: u16 = 0o666;
+        const mode: u16 = 0o600;
         const fd_raw = std.os.linux.open(path_z.ptr, @bitCast(flags), mode);
         const errno = std.os.linux.errno(fd_raw);
         if (errno != .SUCCESS) {
@@ -349,6 +362,8 @@ pub const ShmPool = struct {
         const fd: i32 = @intCast(fd_raw);
 
         if (is_creator) {
+            // S.3-1: 大页文件权限收紧为 0600，杜绝同机非特权进程直接映射篡改
+            _ = std.os.linux.fchmod(fd, 0o600);
             // 设置大页文件大小
             const rc = std.os.linux.syscall2(std.os.linux.SYS.ftruncate, @intCast(fd), mapped_size);
             if (std.os.linux.errno(rc) != .SUCCESS) {
@@ -483,6 +498,7 @@ pub const ShmPool = struct {
                 sr.write_index = std.atomic.Value(u64).init(0);
                 sr.read_index = std.atomic.Value(u64).init(0);
                 sr.drain_lock = std.atomic.Value(bool).init(false);
+                sr.push_lock = std.atomic.Value(bool).init(false);
             }
 
             header.udp_sub_ring_capacity = DEFAULT_UDP_SUB_RING_CAPACITY;
@@ -491,6 +507,7 @@ pub const ShmPool = struct {
                 sr.write_index = std.atomic.Value(u64).init(0);
                 sr.read_index = std.atomic.Value(u64).init(0);
                 sr.drain_lock = std.atomic.Value(bool).init(false);
+                sr.push_lock = std.atomic.Value(bool).init(false);
             }
 
             // Descriptor index zero is reserved for control frames, so it must
@@ -746,10 +763,17 @@ pub const ShmPool = struct {
         };
     }
 
-    /// 按 Shard 写入专属 RX Sub-Ring (纯 SPSC，0 互斥锁，0 CAS，0 序列号自旋)
+    /// 按 Shard 写入专属 RX Sub-Ring (MPSC: 多生产者原子锁互斥，单消费者无锁)
     pub fn rxPushShard(self: *Self, shard_idx: usize, desc: ShmDescriptor) bool {
         const s = shard_idx % MAX_SHM_SHARDS;
         const ring = &self.header.rx_sub_rings[s];
+
+        // 修复 B2: 多个写者（IO worker、UDS 冲刷、App 转发）并发写入时加锁，防止丢描述符与覆写
+        while (ring.push_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+            std.atomic.spinLoopHint();
+        }
+        defer ring.push_lock.store(false, .release);
+
         const w = ring.write_index.load(.monotonic);
         const r = ring.read_index.load(.acquire);
         const cap = self.header.sub_ring_capacity;
@@ -861,10 +885,16 @@ pub const ShmPool = struct {
     // P1: 专属 UDP RX SPSC 环操作 (Daemon -> App Workers)
     // =========================================================================
 
-    /// 按 Shard 写入专属 UDP RX Sub-Ring (纯 SPSC，0 互斥锁，0 CAS，0 序列号自旋)
+    /// 按 Shard 写入专属 UDP RX Sub-Ring (MPSC: 多生产者原子锁互斥，单消费者无锁)
     pub fn udpPushShard(self: *Self, shard_idx: usize, desc: ShmUdpDesc) bool {
         const s = shard_idx % MAX_SHM_SHARDS;
         const ring = &self.header.udp_rx_sub_rings[s];
+
+        while (ring.push_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+            std.atomic.spinLoopHint();
+        }
+        defer ring.push_lock.store(false, .release);
+
         const w = ring.write_index.load(.monotonic);
         const r = ring.read_index.load(.acquire);
         const cap = self.header.udp_sub_ring_capacity;

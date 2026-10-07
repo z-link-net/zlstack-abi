@@ -9,6 +9,9 @@ const ShmPoolHeader = parent.ShmPoolHeader;
 const MAX_AF_XDP_QUEUES = parent.MAX_AF_XDP_QUEUES;
 const MAX_LEND_STACK_PER_QUEUE = parent.MAX_LEND_STACK_PER_QUEUE;
 const INVALID_LENT_CHUNK = parent.INVALID_LENT_CHUNK;
+const INVALID_CHUNK_U32 = parent.INVALID_CHUNK_U32;
+const packHead = parent.packHead;
+const unpackHead = parent.unpackHead;
 const LendTxMode = parent.LendTxMode;
 
 pub fn lendAcquireChunk(self: *ShmPool) ?u64 {
@@ -16,6 +19,7 @@ pub fn lendAcquireChunk(self: *ShmPool) ?u64 {
 }
 
 /// app 侧：根据队列编号借出空闲 UMEM chunk。
+/// B10 防护：使用 (version: u32, chunk_id: u32) 打包 Treiber 栈，免疫 ABA。
 pub fn lendAcquireChunkForQueue(self: *ShmPool, queue_id: u32) ?u64 {
     if (queue_id >= self.header.lend_queue_count or queue_id >= MAX_AF_XDP_QUEUES) {
         // 回退到 queue 0 遗留几何
@@ -24,15 +28,17 @@ pub fn lendAcquireChunkForQueue(self: *ShmPool, queue_id: u32) ?u64 {
         if (count == 0) return null;
         while (true) {
             const head = self.header.lend_free_head.load(.acquire);
-            if (head == INVALID_LENT_CHUNK) return null;
-            if (head < base or head >= base + count) return null;
-            const slot = @as(usize, @intCast(head - base));
+            const unpacked = unpackHead(head);
+            if (unpacked.chunk == INVALID_CHUNK_U32) return null;
+            if (unpacked.chunk < base or unpacked.chunk >= base + count) return null;
+            const slot = @as(usize, @intCast(unpacked.chunk - base));
             if (slot >= self.lend_stack.len) return null;
-            const next = self.lend_stack[slot];
-            if (self.header.lend_free_head.cmpxchgWeak(head, next, .acq_rel, .monotonic)) |_| {
+            const next_chunk = @as(u32, @truncate(self.lend_stack[slot]));
+            const new_head = packHead(unpacked.tag +% 1, next_chunk);
+            if (self.header.lend_free_head.cmpxchgWeak(head, new_head, .acq_rel, .monotonic)) |_| {
                 continue; // 竞争：重试
             }
-            return head;
+            return unpacked.chunk;
         }
     }
     const q_geom = &self.header.lend_queues[queue_id];
@@ -41,17 +47,19 @@ pub fn lendAcquireChunkForQueue(self: *ShmPool, queue_id: u32) ?u64 {
     if (count == 0) return null;
     while (true) {
         const head = q_geom.free_head.load(.acquire);
-        if (head == INVALID_LENT_CHUNK) return null;
-        if (head < base or head >= base + count) return null;
-        const slot = @as(usize, queue_id) * MAX_LEND_STACK_PER_QUEUE + @as(usize, @intCast(head - base));
+        const unpacked = unpackHead(head);
+        if (unpacked.chunk == INVALID_CHUNK_U32) return null;
+        if (unpacked.chunk < base or unpacked.chunk >= base + count) return null;
+        const slot = @as(usize, queue_id) * MAX_LEND_STACK_PER_QUEUE + @as(usize, @intCast(unpacked.chunk - base));
         if (slot >= self.lend_stack.len) return null;
-        const next = self.lend_stack[slot];
-        if (q_geom.free_head.cmpxchgWeak(head, next, .acq_rel, .monotonic)) |_| {
+        const next_chunk = @as(u32, @truncate(self.lend_stack[slot]));
+        const new_head = packHead(unpacked.tag +% 1, next_chunk);
+        if (q_geom.free_head.cmpxchgWeak(head, new_head, .acq_rel, .monotonic)) |_| {
             continue;
         }
         // Phase 8 / Task 12.3: 空闲计数（Lend Arbiter 水位采样源）
         _ = q_geom.free_count.fetchSub(1, .monotonic);
-        return head;
+        return unpacked.chunk;
     }
 }
 
@@ -65,9 +73,11 @@ pub fn lendReturnChunkForQueue(self: *ShmPool, queue_id: u32, chunk_idx: u64) vo
     if (chunk_idx < q_geom.chunk_base) return;
     while (true) {
         const head = q_geom.free_head.load(.acquire);
+        const unpacked = unpackHead(head);
         const slot = @as(usize, queue_id) * MAX_LEND_STACK_PER_QUEUE + @as(usize, @intCast(chunk_idx - q_geom.chunk_base));
-        if (slot < self.lend_stack.len) self.lend_stack[slot] = head;
-        if (q_geom.free_head.cmpxchgWeak(head, chunk_idx, .acq_rel, .monotonic) == null) {
+        if (slot < self.lend_stack.len) self.lend_stack[slot] = unpacked.chunk;
+        const new_head = packHead(unpacked.tag +% 1, @as(u32, @intCast(chunk_idx)));
+        if (q_geom.free_head.cmpxchgWeak(head, new_head, .acq_rel, .monotonic) == null) {
             // Phase 8 / Task 12.3: 空闲计数回收
             _ = q_geom.free_count.fetchAdd(1, .monotonic);
             return;
@@ -81,10 +91,12 @@ pub fn lendReturnChunk(self: *ShmPool, chunk_idx: u64) void {
     if (chunk_idx < self.header.lend_chunk_base) return;
     while (true) {
         const head = self.header.lend_free_head.load(.acquire);
+        const unpacked = unpackHead(head);
         const slot = @as(usize, @intCast(chunk_idx - self.header.lend_chunk_base));
-        if (slot < self.lend_stack.len) self.lend_stack[slot] = head;
+        if (slot < self.lend_stack.len) self.lend_stack[slot] = unpacked.chunk;
+        const new_head = packHead(unpacked.tag +% 1, @as(u32, @intCast(chunk_idx)));
         // cmpxchgWeak 成功返回 null → 完成；失败返回实际值 → 重试。
-        if (self.header.lend_free_head.cmpxchgWeak(head, chunk_idx, .acq_rel, .monotonic) == null) {
+        if (self.header.lend_free_head.cmpxchgWeak(head, new_head, .acq_rel, .monotonic) == null) {
             return;
         }
     }
