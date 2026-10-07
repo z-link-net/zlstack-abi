@@ -1,0 +1,150 @@
+// shm_pool_lend.zig — Task 7.2: 从 shm_pool.zig 拆分
+// UMEM chunk 借出/归还/初始化/重置逻辑（P0-TASK15/16, Phase 8 Task 12.3）。
+// 通过 re-export pattern 挂回 ShmPool struct。
+
+const std = @import("std");
+const parent = @import("shm_pool.zig");
+const ShmPool = parent.ShmPool;
+const ShmPoolHeader = parent.ShmPoolHeader;
+const MAX_AF_XDP_QUEUES = parent.MAX_AF_XDP_QUEUES;
+const MAX_LEND_STACK_PER_QUEUE = parent.MAX_LEND_STACK_PER_QUEUE;
+const INVALID_LENT_CHUNK = parent.INVALID_LENT_CHUNK;
+const LendTxMode = parent.LendTxMode;
+
+pub fn lendAcquireChunk(self: *ShmPool) ?u64 {
+    return self.lendAcquireChunkForQueue(0);
+}
+
+/// app 侧：根据队列编号借出空闲 UMEM chunk。
+pub fn lendAcquireChunkForQueue(self: *ShmPool, queue_id: u32) ?u64 {
+    if (queue_id >= self.header.lend_queue_count or queue_id >= MAX_AF_XDP_QUEUES) {
+        // 回退到 queue 0 遗留几何
+        const base = self.header.lend_chunk_base;
+        const count = self.header.lend_chunk_count;
+        if (count == 0) return null;
+        while (true) {
+            const head = self.header.lend_free_head.load(.acquire);
+            if (head == INVALID_LENT_CHUNK) return null;
+            if (head < base or head >= base + count) return null;
+            const slot = @as(usize, @intCast(head - base));
+            if (slot >= self.lend_stack.len) return null;
+            const next = self.lend_stack[slot];
+            if (self.header.lend_free_head.cmpxchgWeak(head, next, .acq_rel, .monotonic)) |_| {
+                continue; // 竞争：重试
+            }
+            return head;
+        }
+    }
+    const q_geom = &self.header.lend_queues[queue_id];
+    const base = q_geom.chunk_base;
+    const count = q_geom.chunk_count;
+    if (count == 0) return null;
+    while (true) {
+        const head = q_geom.free_head.load(.acquire);
+        if (head == INVALID_LENT_CHUNK) return null;
+        if (head < base or head >= base + count) return null;
+        const slot = @as(usize, queue_id) * MAX_LEND_STACK_PER_QUEUE + @as(usize, @intCast(head - base));
+        if (slot >= self.lend_stack.len) return null;
+        const next = self.lend_stack[slot];
+        if (q_geom.free_head.cmpxchgWeak(head, next, .acq_rel, .monotonic)) |_| {
+            continue;
+        }
+        // Phase 8 / Task 12.3: 空闲计数（Lend Arbiter 水位采样源）
+        _ = q_geom.free_count.fetchSub(1, .monotonic);
+        return head;
+    }
+}
+
+/// daemon 侧（或 app 归还）：把借出 chunk 归还到指定队列空闲栈。
+pub fn lendReturnChunkForQueue(self: *ShmPool, queue_id: u32, chunk_idx: u64) void {
+    if (queue_id >= self.header.lend_queue_count or queue_id >= MAX_AF_XDP_QUEUES) {
+        return self.lendReturnChunk(chunk_idx);
+    }
+    const q_geom = &self.header.lend_queues[queue_id];
+    if (chunk_idx >= q_geom.chunk_base + q_geom.chunk_count) return;
+    if (chunk_idx < q_geom.chunk_base) return;
+    while (true) {
+        const head = q_geom.free_head.load(.acquire);
+        const slot = @as(usize, queue_id) * MAX_LEND_STACK_PER_QUEUE + @as(usize, @intCast(chunk_idx - q_geom.chunk_base));
+        if (slot < self.lend_stack.len) self.lend_stack[slot] = head;
+        if (q_geom.free_head.cmpxchgWeak(head, chunk_idx, .acq_rel, .monotonic) == null) {
+            // Phase 8 / Task 12.3: 空闲计数回收
+            _ = q_geom.free_count.fetchAdd(1, .monotonic);
+            return;
+        }
+    }
+}
+
+/// daemon 侧（或 app 归还）：把借出 chunk 归还到空闲栈（兼容遗留单队列）。
+pub fn lendReturnChunk(self: *ShmPool, chunk_idx: u64) void {
+    if (chunk_idx >= self.header.lend_chunk_base + self.header.lend_chunk_count) return;
+    if (chunk_idx < self.header.lend_chunk_base) return;
+    while (true) {
+        const head = self.header.lend_free_head.load(.acquire);
+        const slot = @as(usize, @intCast(chunk_idx - self.header.lend_chunk_base));
+        if (slot < self.lend_stack.len) self.lend_stack[slot] = head;
+        // cmpxchgWeak 成功返回 null → 完成；失败返回实际值 → 重试。
+        if (self.header.lend_free_head.cmpxchgWeak(head, chunk_idx, .acq_rel, .monotonic) == null) {
+            return;
+        }
+    }
+}
+
+/// daemon 侧：初始化指定队列借出栈
+pub fn lendInitStackForQueue(self: *ShmPool, queue_id: u32) void {
+    if (queue_id >= MAX_AF_XDP_QUEUES or queue_id >= self.header.lend_queue_count) return;
+    const q_geom = &self.header.lend_queues[queue_id];
+    const count = q_geom.chunk_count;
+    if (count == 0) {
+        q_geom.free_head.store(INVALID_LENT_CHUNK, .release);
+        return;
+    }
+    q_geom.free_head.store(INVALID_LENT_CHUNK, .release);
+    var i: u32 = count;
+    while (i > 0) {
+        i -= 1;
+        self.lendReturnChunkForQueue(queue_id, q_geom.chunk_base + i);
+    }
+}
+
+/// daemon 侧：初始化借出区空闲栈（启动时一次性调用，把所有 chunk 入栈）。
+pub fn lendInitStack(self: *ShmPool) void {
+    const count = self.header.lend_chunk_count;
+    if (count == 0) {
+        self.header.lend_free_head.store(INVALID_LENT_CHUNK, .release);
+    } else {
+        self.header.lend_free_head.store(INVALID_LENT_CHUNK, .release);
+        var i: u32 = count;
+        while (i > 0) {
+            i -= 1;
+            self.lendReturnChunk(self.header.lend_chunk_base + i);
+        }
+    }
+
+    // 初始化多队列独立借出空闲栈
+    for (0..self.header.lend_queue_count) |q| {
+        self.lendInitStackForQueue(@intCast(q));
+    }
+}
+
+/// Phase 8 / Task 12.3: daemon 侧强制全量归还（Cascade Reaper 调用）。
+/// App 崩溃（kill -9/SIGSEGV）后其持有的所有借出 chunk 无法经由正常
+/// completion 归还：整池重建空闲栈并复位空闲计数，保证
+/// free_count == chunk_count（全部可再借出）。必须在 App 停止访问后调用。
+/// 返回恢复可用的 chunk 总数。
+pub fn resetLendPool(self: *ShmPool) u32 {
+    var total: u32 = 0;
+    if (self.header.lend_queue_count > 0) {
+        for (0..self.header.lend_queue_count) |q| {
+            const q_geom = &self.header.lend_queues[@intCast(q)];
+            self.lendInitStackForQueue(@intCast(q));
+            q_geom.free_count.store(q_geom.chunk_count, .release);
+            total +|= q_geom.chunk_count;
+        }
+    } else {
+        self.lendInitStack();
+        total = self.header.lend_chunk_count;
+    }
+    self.header.lend_tx_mode.store(@intFromEnum(LendTxMode.copy), .release);
+    return total;
+}

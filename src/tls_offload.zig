@@ -16,6 +16,10 @@ pub const TlsCipherType = enum(u16) {
     aes_gcm_128 = 1,
     aes_gcm_256 = 2,
     chacha20_poly1305 = 3,
+    // 国密套件 (GB/T 38636-2020)
+    sm4_gcm = 4,
+    // 后量子混合套件 (记录层仍用 AES-128-GCM)
+    mlkem768_x25519 = 5,
 };
 
 /// 80 字节定长、8 字节对齐的 TLS 密钥材料注入结构体 (C-ABI 兼容)
