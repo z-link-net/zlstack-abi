@@ -280,8 +280,17 @@ pub const ShmPool = struct {
         state: *std.atomic.Value(bool),
 
         pub fn lock(self: SpinLock) void {
+            var spins: usize = 0;
             while (self.state.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
-                std.atomic.spinLoopHint();
+                spins += 1;
+                if (spins < 128) {
+                    std.atomic.spinLoopHint();
+                } else if (spins < 1024) {
+                    std.atomic.spinLoopHint();
+                } else {
+                    std.Thread.yield() catch {};
+                    spins = 0;
+                }
             }
         }
 
