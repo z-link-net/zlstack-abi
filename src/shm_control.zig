@@ -164,6 +164,14 @@ pub const AppControlShm = extern struct {
         return w -% r;
     }
 
+    pub inline fn peekAcceptListenerId(self: *const AppControlShm) ?u64 {
+        const w = self.accept_write_index.load(.monotonic);
+        const r = self.accept_read_index.load(.acquire);
+        if (w -% r == 0) return null;
+        const mask = self.getRingMask();
+        return self.accept_entries[@as(usize, @intCast(r & mask))].listener_id;
+    }
+
     /// 检查 Accept 控制环水位是否达到或超过指定百分比阈值 (如 85 代表 85%)
     pub inline fn isAcceptWatermarkHigh(self: *const AppControlShm, threshold_pct: u8) bool {
         const cap = self.getRingCapacity();
