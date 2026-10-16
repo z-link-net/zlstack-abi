@@ -68,7 +68,7 @@ comptime {
 }
 
 pub const ShmUdpSubRing = ShmSubRing;
-pub const DEFAULT_UDP_SUB_RING_CAPACITY: u32 = 16384;
+pub const DEFAULT_UDP_SUB_RING_CAPACITY: u32 = 65536;
 
 /// 共享内存池的头部元数据 (映射在 HugePage 起始处)
 pub const ShmPoolHeader = extern struct {
@@ -938,7 +938,13 @@ pub const ShmPool = struct {
             const w = sub_ring.write_index.load(.acquire);
             if (r == w) continue;
 
-            const available = @as(usize, @intCast(w -% r));
+            const diff = w -% r;
+            if (diff > sub_cap) {
+                sub_ring.read_index.store(w, .release);
+                continue;
+            }
+
+            const available = @as(usize, @intCast(diff));
             const to_pop = @min(out_descs.len - total_popped, available);
 
             var i: usize = 0;
