@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const parent = @import("shm_pool.zig");
+const shm_control = @import("shm_control.zig");
 const ShmPool = parent.ShmPool;
 const ShmDescriptor = parent.ShmDescriptor;
 const ShmAcceptSlot = parent.ShmAcceptSlot;
@@ -27,6 +28,230 @@ fn testDescriptor(conn_id: u64) ShmDescriptor {
         .len = 0,
         .flags = ShmDescriptor.FLAG_CONNECTED,
     };
+}
+
+const ProcResources = struct { fd_count: usize, mapping_count: usize };
+
+fn countProcFds() usize {
+    const dir = std.c.opendir("/proc/self/fd") orelse return std.math.maxInt(usize);
+    defer _ = std.c.closedir(dir);
+    var count: usize = 0;
+    while (std.c.readdir(dir)) |entry| {
+        const name = std.mem.sliceTo(&entry.name, 0);
+        if (!std.mem.eql(u8, name, ".") and !std.mem.eql(u8, name, "..")) count += 1;
+    }
+    return count;
+}
+
+fn countProcMappingsFor(path: []const u8) usize {
+    const maps_path = "/proc/self/maps\x00";
+    const fd_raw = std.os.linux.open(maps_path, .{ .ACCMODE = .RDONLY }, 0);
+    if (std.os.linux.errno(fd_raw) != .SUCCESS) return std.math.maxInt(usize);
+    const fd: i32 = @intCast(fd_raw);
+    defer _ = std.os.linux.close(fd);
+
+    var contents: [65536]u8 = undefined;
+    var used: usize = 0;
+    while (used < contents.len) {
+        const read_count = std.os.linux.read(fd, contents[used..].ptr, contents.len - used);
+        if (std.os.linux.errno(read_count) != .SUCCESS) return std.math.maxInt(usize);
+        if (read_count == 0) break;
+        used += read_count;
+    }
+    var mappings: usize = 0;
+    var lines = std.mem.splitScalar(u8, contents[0..used], '\n');
+    while (lines.next()) |line| {
+        if (std.mem.indexOf(u8, line, path) != null) mappings += 1;
+    }
+    return mappings;
+}
+
+fn procResources(path: []const u8) ProcResources {
+    return .{ .fd_count = countProcFds(), .mapping_count = countProcMappingsFor(path) };
+}
+
+fn mismatchCleanupChild(path: []const u8) noreturn {
+    const before = procResources(path);
+    const result = ShmPool.createOrOpen(path, 4, 64, 4, false);
+    if (result) |pool| {
+        var opened = pool;
+        opened.close();
+        std.os.linux.exit_group(11);
+    } else |err| {
+        if (err != error.InvalidMagic) std.os.linux.exit_group(12);
+    }
+    const after = procResources(path);
+    std.os.linux.exit_group(if (std.meta.eql(before, after)) 0 else 13);
+}
+
+fn versionMismatchCleanupChild(path: []const u8) noreturn {
+    const before = procResources(path);
+    const result = ShmPool.createOrOpen(path, 4, 64, 4, false);
+    if (result) |pool| {
+        var opened = pool;
+        opened.close();
+        std.os.linux.exit_group(21);
+    } else |err| {
+        if (err != error.InvalidVersion) std.os.linux.exit_group(22);
+    }
+    const after = procResources(path);
+    std.os.linux.exit_group(if (std.meta.eql(before, after)) 0 else 23);
+}
+
+fn runQuietChild(comptime Child: anytype, path: []const u8) !void {
+    const child_pid = std.os.linux.fork();
+    if (std.os.linux.errno(child_pid) != .SUCCESS) return error.TestForkFailed;
+    if (child_pid == 0) {
+        const null_path = "/dev/null\x00";
+        const null_fd = std.os.linux.open(null_path, .{ .ACCMODE = .WRONLY }, 0);
+        if (std.os.linux.errno(null_fd) != .SUCCESS) std.os.linux.exit_group(10);
+        _ = std.os.linux.dup2(@intCast(null_fd), 2);
+        _ = std.os.linux.close(@intCast(null_fd));
+        Child(path);
+    }
+
+    var status: u32 = 0;
+    const wait_result = std.os.linux.waitpid(@intCast(child_pid), &status, 0);
+    if (std.os.linux.errno(wait_result) != .SUCCESS) return error.TestWaitFailed;
+    try std.testing.expect(std.os.linux.W.IFEXITED(status));
+    try std.testing.expectEqual(@as(u8, 0), std.os.linux.W.EXITSTATUS(status));
+}
+
+test "open rejects a short backing file before mmap" {
+    const path = "/dev/shm/zlstack_abi_short_pool_test";
+    const path_z = path ++ "\x00";
+    _ = std.os.linux.unlink(path_z);
+    defer _ = std.os.linux.unlink(path_z);
+
+    const fd_raw = std.os.linux.open(path_z, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }, 0o600);
+    if (std.os.linux.errno(fd_raw) != .SUCCESS) return error.TestOpenFailed;
+    const fd: i32 = @intCast(fd_raw);
+    defer _ = std.os.linux.close(fd);
+    const required = ShmPool.calculateRequiredSize(4, 64, 4);
+    const before = procResources(path);
+    for ([_]usize{ 128, required - 1 }) |short_size| {
+        const truncate_rc = std.os.linux.syscall2(std.os.linux.SYS.ftruncate, @intCast(fd), short_size);
+        if (std.os.linux.errno(truncate_rc) != .SUCCESS) return error.TestTruncateFailed;
+        for (0..8) |_| {
+            try std.testing.expectError(error.ShmTooSmall, ShmPool.createOrOpen(path, 4, 64, 4, false));
+        }
+    }
+    try std.testing.expectEqual(before, procResources(path));
+}
+
+test "header mismatch releases fd and mapping resources" {
+    const path = "/dev/shm/zlstack_abi_cleanup_mismatch_test";
+    const path_z = path ++ "\x00";
+    _ = std.os.linux.unlink(path_z);
+    defer _ = std.os.linux.unlink(path_z);
+
+    var creator = try ShmPool.createOrOpen(path, 4, 64, 4, true);
+    creator.header.magic = 0;
+    creator.close();
+
+    const child_pid = std.os.linux.fork();
+    if (std.os.linux.errno(child_pid) != .SUCCESS) return error.TestForkFailed;
+    if (child_pid == 0) {
+        const null_path = "/dev/null\x00";
+        const null_fd = std.os.linux.open(null_path, .{ .ACCMODE = .WRONLY }, 0);
+        if (std.os.linux.errno(null_fd) != .SUCCESS) std.os.linux.exit_group(10);
+        _ = std.os.linux.dup2(@intCast(null_fd), 2);
+        _ = std.os.linux.close(@intCast(null_fd));
+        mismatchCleanupChild(path);
+    }
+
+    var status: u32 = 0;
+    const wait_result = std.os.linux.waitpid(@intCast(child_pid), &status, 0);
+    if (std.os.linux.errno(wait_result) != .SUCCESS) return error.TestWaitFailed;
+    try std.testing.expect(std.os.linux.W.IFEXITED(status));
+    try std.testing.expectEqual(@as(u8, 0), std.os.linux.W.EXITSTATUS(status));
+}
+
+test "version mismatch releases fd and mapping resources" {
+    const path = "/dev/shm/zlstack_abi_version_mismatch_test";
+    const path_z = path ++ "\x00";
+    _ = std.os.linux.unlink(path_z);
+    defer _ = std.os.linux.unlink(path_z);
+
+    var creator = try ShmPool.createOrOpen(path, 4, 64, 4, true);
+    creator.header.version = 2;
+    creator.close();
+
+    try runQuietChild(versionMismatchCleanupChild, path);
+}
+
+test "path allocation failure after mmap releases fd and mapping" {
+    const path = "/dev/shm/zlstack_abi_alloc_failure_test";
+    const path_z = path ++ "\x00";
+    _ = std.os.linux.unlink(path_z);
+    defer _ = std.os.linux.unlink(path_z);
+
+    var creator = try ShmPool.createOrOpen(path, 4, 64, 4, true);
+    creator.close();
+
+    const before = procResources(path);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(
+        error.OutOfMemory,
+        ShmPool.createOrOpenWithControlCapacityUsingAllocator(
+            path,
+            4,
+            64,
+            4,
+            shm_control.AppControlShm.RING_CAPACITY,
+            shm_control.SHM_ABI_VERSION_1,
+            false,
+            failing.allocator(),
+        ),
+    );
+    try std.testing.expectEqual(before, procResources(path));
+}
+
+test "open accepts oversized backing file but maps declared pool length" {
+    const path = "/dev/shm/zlstack_abi_oversized_pool_test";
+    const path_z = path ++ "\x00";
+    _ = std.os.linux.unlink(path_z);
+    defer _ = std.os.linux.unlink(path_z);
+
+    var creator = try ShmPool.createOrOpen(path, 4, 64, 4, true);
+    const required = creator.mapped_size;
+    creator.close();
+    const fd_raw = std.os.linux.open(path_z, .{ .ACCMODE = .RDWR }, 0);
+    if (std.os.linux.errno(fd_raw) != .SUCCESS) return error.TestOpenFailed;
+    const fd: i32 = @intCast(fd_raw);
+    defer _ = std.os.linux.close(fd);
+    const truncate_rc = std.os.linux.syscall2(std.os.linux.SYS.ftruncate, @intCast(fd), required + 4096);
+    if (std.os.linux.errno(truncate_rc) != .SUCCESS) return error.TestTruncateFailed;
+
+    var opened = try ShmPool.createOrOpen(path, 4, 64, 4, false);
+    defer opened.close();
+    try std.testing.expectEqual(required, opened.mapped_size);
+}
+
+test "aggregate RX ring capacity covers every shard" {
+    for ([_]u32{ 0, 1, 2, 3, 6 }) |capacity| {
+        try std.testing.expectError(error.InvalidRingCapacity, ShmPool.createOrOpen("/dev/null", 4, 64, capacity, false));
+    }
+
+    // Existing per-shard ring coverage exercises push/drain on every shard at
+    // the minimum valid aggregate capacity of four slots.
+    var pool = try testPool(4);
+    defer deinitTestPool(&pool);
+    for (0..parent.MAX_SHM_SHARDS) |shard| {
+        try std.testing.expect(pool.rxPushShard(shard, testDescriptor(300 + shard)));
+    }
+    var out: [4]ShmDescriptor = undefined;
+    try std.testing.expectEqual(@as(usize, 4), pool.drainRxRingForWorker(null, &out));
+    for (0..parent.MAX_SHM_SHARDS) |shard| {
+        try std.testing.expectEqual(@as(u64, 300 + shard), out[shard].conn_id);
+    }
+    for (0..parent.MAX_SHM_SHARDS) |shard| {
+        try std.testing.expect(pool.rxPushShard(shard, testDescriptor(400 + shard)));
+    }
+    try std.testing.expectEqual(@as(usize, 4), pool.drainRxRingForWorker(null, &out));
+    for (0..parent.MAX_SHM_SHARDS) |shard| {
+        try std.testing.expectEqual(@as(u64, 400 + shard), out[shard].conn_id);
+    }
 }
 
 test "P0-TASK15 lent chunk ring acquire and return lifecycle" {
@@ -236,4 +461,14 @@ test "ShmPool AppControlShm mapping and initialization" {
     try std.testing.expectEqual(@as(u64, 0), pool.control_shm.accept_read_index.load(.monotonic));
     try std.testing.expectEqual(@as(u64, 0), pool.control_shm.close_write_index.load(.monotonic));
     try std.testing.expectEqual(@as(u64, 0), pool.control_shm.close_read_index.load(.monotonic));
+}
+
+test "custom path allocator is used consistently on successful close" {
+    const path = "/dev/shm/zlstack_abi_path_allocator_test";
+    var pool = try ShmPool.createOrOpenWithControlCapacityUsingAllocator(path, 4, 64, 4, shm_control.AppControlShm.RING_CAPACITY, shm_control.SHM_ABI_VERSION_1, true, std.testing.allocator);
+    defer {
+        pool.unlink();
+        pool.close();
+    }
+    try std.testing.expectEqualStrings(path, pool.hugepage_path);
 }

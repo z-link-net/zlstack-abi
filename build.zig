@@ -22,7 +22,14 @@ pub fn build(b: *std.Build) void {
     const lib = b.addLibrary(.{
         .name = "zlstack_abi",
         .linkage = .static,
-        .root_module = lib_root,
+        // Metadata is the C provider's root, so its exported functions are
+        // emitted even when no Zig caller references the lib.zig aliases.
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/metadata.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
     });
     b.installArtifact(lib);
 
@@ -37,10 +44,45 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run library tests");
     test_step.dependOn(&run_lib_tests.step);
 
-    // drift check 集成到 test 中（同一个 module，不走 exe 路径）
-    // 这样 zig build test 既跑单元测试也跑 drift check
-
-    // TODO: C 端 ABI Metadata smoke test 需要适配 Zig 0.16 的 library linking API
-    // 当前 Zig 0.16 的 Step.Compile 没有 linkLibrary/addLibraryPath/addSystemLibrary 方法
-    // 后续可通过 b.installArtifact 后，使用系统 linker 单独编译 C 测试
+    // Compile an actual C consumer and link the production ABI provider plus a
+    // test-only oracle built directly from the Zig type definitions.
+    const oracle = b.addLibrary(.{
+        .name = "abi_layout_oracle",
+        .linkage = .static,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/c_layout_oracle.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    const c_probe_step = b.step("test-abi-c", "Compare C and Zig layouts and link ABI provider");
+    for ([_]bool{ false, true }) |bad_layout| {
+        const c_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+        c_module.addIncludePath(b.path("include"));
+        c_module.addCSourceFile(.{
+            .file = b.path("tests/abi_layout_probe.c"),
+            .flags = if (bad_layout) &.{ "-std=c11", "-Werror", "-DEXPECT_BAD_LAYOUT" } else &.{ "-std=c11", "-Werror" },
+        });
+        c_module.linkLibrary(lib);
+        c_module.linkLibrary(oracle);
+        const probe = b.addExecutable(.{
+            .name = if (bad_layout) "abi_layout_negative" else "abi_layout_probe",
+            .root_module = c_module,
+        });
+        const run = b.addRunArtifact(probe);
+        if (bad_layout) run.expectExitCode(1);
+        c_probe_step.dependOn(&run.step);
+    }
+    // This command runs a host compiler/linker fixture; do not pretend it
+    // validates the selected foreign target.
+    if (target.query.isNative()) {
+        const missing = b.addSystemCommand(&.{ "python3", b.pathFromRoot("tests/check_missing_provider.py"), b.graph.zig_exe });
+        missing.addFileArg(b.path("tests/abi_layout_probe.c"));
+        missing.addDirectoryArg(b.path("include"));
+        missing.addArtifactArg(lib);
+        missing.addArtifactArg(oracle);
+        c_probe_step.dependOn(&missing.step);
+    }
+    test_step.dependOn(c_probe_step);
 }

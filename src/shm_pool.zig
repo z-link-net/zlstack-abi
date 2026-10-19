@@ -252,6 +252,7 @@ pub const ShmPoolStats = struct {
 pub const ShmPool = struct {
     fd: i32,
     hugepage_path: []const u8,
+    path_allocator: std.mem.Allocator = std.heap.c_allocator,
     mapped_size: usize,
     header: *ShmPoolHeader,
 
@@ -340,8 +341,31 @@ pub const ShmPool = struct {
         control_version: u32,
         is_creator: bool,
     ) !Self {
-        // 环容量必须为 2 的幂
-        if (ring_capacity == 0 or (ring_capacity & (ring_capacity - 1)) != 0) {
+        return createOrOpenWithControlCapacityUsingAllocator(
+            path,
+            buffer_count,
+            buffer_size,
+            ring_capacity,
+            control_capacity,
+            control_version,
+            is_creator,
+            std.heap.c_allocator,
+        );
+    }
+
+    pub fn createOrOpenWithControlCapacityUsingAllocator(
+        path: []const u8,
+        buffer_count: u32,
+        buffer_size: u32,
+        ring_capacity: u32,
+        control_capacity: u32,
+        control_version: u32,
+        is_creator: bool,
+        allocator: std.mem.Allocator,
+    ) !Self {
+        // ring_capacity is the aggregate across all RX shards; every shard
+        // needs at least one slot, and the aggregate must remain a power of 2.
+        if (ring_capacity < MAX_SHM_SHARDS or (ring_capacity & (ring_capacity - 1)) != 0) {
             return error.InvalidRingCapacity;
         }
         if (control_capacity == 0 or (control_capacity & (control_capacity - 1)) != 0) {
@@ -369,6 +393,10 @@ pub const ShmPool = struct {
             return error.OpenFailed;
         }
         const fd: i32 = @intCast(fd_raw);
+        var fd_open = true;
+        errdefer {
+            if (fd_open) _ = std.os.linux.close(fd);
+        }
 
         if (is_creator) {
             // S.3-1: 大页文件权限收紧为 0600，杜绝同机非特权进程直接映射篡改
@@ -376,9 +404,17 @@ pub const ShmPool = struct {
             // 设置大页文件大小
             const rc = std.os.linux.syscall2(std.os.linux.SYS.ftruncate, @intCast(fd), mapped_size);
             if (std.os.linux.errno(rc) != .SUCCESS) {
-                _ = std.os.linux.close(fd);
                 return error.TruncateFailed;
             }
+        }
+
+        // Check the backing object before mmap/header access. A short file can
+        // otherwise SIGBUS when the mapped header or pool layout is touched.
+        if (!is_creator) {
+            var statx: std.os.linux.Statx = undefined;
+            const statx_rc = std.os.linux.statx(fd, "", std.os.linux.AT.EMPTY_PATH, .{ .SIZE = true }, &statx);
+            if (std.os.linux.errno(statx_rc) != .SUCCESS) return error.StatFailed;
+            if (statx.size < mapped_size) return error.ShmTooSmall;
         }
 
         // 内存映射
@@ -390,9 +426,14 @@ pub const ShmPool = struct {
             fd,
             0,
         ) catch |err| {
-            _ = std.os.linux.close(fd);
             return err;
         };
+        var mapping_open = true;
+        errdefer {
+            if (mapping_open) std.posix.munmap(mmap_ptr);
+        }
+        const hugepage_path = try allocator.dupe(u8, path);
+        errdefer allocator.free(hugepage_path);
 
         const header: *ShmPoolHeader = @ptrCast(@alignCast(mmap_ptr.ptr));
         const base_addr = @intFromPtr(mmap_ptr.ptr);
@@ -447,7 +488,8 @@ pub const ShmPool = struct {
 
         const self = Self{
             .fd = fd,
-            .hugepage_path = try std.heap.c_allocator.dupe(u8, path),
+            .hugepage_path = hugepage_path,
+            .path_allocator = allocator,
             .mapped_size = mapped_size,
             .header = header,
             .rx_ring = @as([*]ShmSlot, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(rx_ring_ptr)))))[0..ring_capacity],
@@ -547,37 +589,29 @@ pub const ShmPool = struct {
         } else {
             // 非创建者：验证 header 完整性，防止恶意/损坏的共享内存
             if (header.magic != 0x5A4C5350) {
-                std.posix.munmap(@as([*]align(std.heap.page_size_min) u8, @ptrCast(@alignCast(mmap_ptr.ptr)))[0..mapped_size]);
-                _ = std.os.linux.close(fd);
                 std.log.err("ShmPool: magic mismatch 0x{x} (expected 0x5A4C5350)", .{header.magic});
                 return error.InvalidMagic;
             }
             if (header.version != 1) {
-                std.posix.munmap(@as([*]align(std.heap.page_size_min) u8, @ptrCast(@alignCast(mmap_ptr.ptr)))[0..mapped_size]);
-                _ = std.os.linux.close(fd);
                 std.log.err("ShmPool: version mismatch {} (expected 1)", .{header.version});
                 return error.InvalidVersion;
             }
             if (header.pool_size != mapped_size) {
-                std.posix.munmap(@as([*]align(std.heap.page_size_min) u8, @ptrCast(@alignCast(mmap_ptr.ptr)))[0..mapped_size]);
-                _ = std.os.linux.close(fd);
                 std.log.err("ShmPool: pool_size mismatch {} (expected {})", .{ header.pool_size, mapped_size });
                 return error.SizeMismatch;
             }
             if (header.buffer_count != buffer_count or header.buffer_size != buffer_size) {
-                std.posix.munmap(@as([*]align(std.heap.page_size_min) u8, @ptrCast(@alignCast(mmap_ptr.ptr)))[0..mapped_size]);
-                _ = std.os.linux.close(fd);
                 std.log.err("ShmPool: buffer params mismatch count={}/{} size={}/{}", .{ header.buffer_count, buffer_count, header.buffer_size, buffer_size });
                 return error.ParamMismatch;
             }
             if (header.ring_capacity != ring_capacity or header.ring_mask != ring_capacity - 1) {
-                std.posix.munmap(@as([*]align(std.heap.page_size_min) u8, @ptrCast(@alignCast(mmap_ptr.ptr)))[0..mapped_size]);
-                _ = std.os.linux.close(fd);
                 std.log.err("ShmPool: ring params mismatch cap={}/{} mask={}/{}", .{ header.ring_capacity, ring_capacity, header.ring_mask, ring_capacity - 1 });
                 return error.RingParamMismatch;
             }
         }
 
+        fd_open = false;
+        mapping_open = false;
         return self;
     }
 
@@ -586,7 +620,7 @@ pub const ShmPool = struct {
         const mmap_slice = @as([*]align(std.heap.page_size_min) u8, @ptrCast(@alignCast(self.header)))[0..self.mapped_size];
         std.posix.munmap(mmap_slice);
         _ = std.os.linux.close(self.fd);
-        std.heap.c_allocator.free(self.hugepage_path);
+        self.path_allocator.free(self.hugepage_path);
     }
 
     /// 清理大页文件
