@@ -180,6 +180,12 @@ test "P1 Error: 全部错误码为 c_int 且值永不复用" {
     try testing.expectEqual(@as(c_int, -4), @intFromEnum(Error.INVALID));
     try testing.expectEqual(@as(c_int, -5), @intFromEnum(Error.NOT_SUPPORTED));
     try testing.expectEqual(@as(c_int, -6), @intFromEnum(Error.BACKEND_UNAVAILABLE));
+    try testing.expectEqual(@as(c_int, -7), @intFromEnum(Error.CONN_RESET));
+    try testing.expectEqual(@as(c_int, -8), @intFromEnum(Error.TIMED_OUT));
+    try testing.expectEqual(@as(c_int, -9), @intFromEnum(Error.CONN_REFUSED));
+    try testing.expectEqual(@as(c_int, -10), @intFromEnum(Error.ADDR_IN_USE));
+    try testing.expectEqual(@as(c_int, -11), @intFromEnum(Error.CLOSED));
+    try testing.expectEqual(@as(c_int, -12), @intFromEnum(Error.BUFFER_TOO_SMALL));
     try testing.expectEqual(@as(c_int, -99), @intFromEnum(Error.UNKNOWN));
     // sizeof 与 c_int 一致
     try testing.expectEqual(@sizeOf(c_int), @sizeOf(Error));
@@ -192,8 +198,14 @@ test "P1 Error: fromZigError 覆盖已知 + 兜底" {
     try testing.expectEqual(Error.INVALID, Error.fromZigError(error.InvalidArgument));
     try testing.expectEqual(Error.NOT_SUPPORTED, Error.fromZigError(error.NotSupported));
     try testing.expectEqual(Error.BACKEND_UNAVAILABLE, Error.fromZigError(error.BackendUnavailable));
+    try testing.expectEqual(Error.CONN_RESET, Error.fromZigError(error.ConnectionResetByPeer));
+    try testing.expectEqual(Error.TIMED_OUT, Error.fromZigError(error.Timeout));
+    try testing.expectEqual(Error.CONN_REFUSED, Error.fromZigError(error.ConnectionRefused));
+    try testing.expectEqual(Error.ADDR_IN_USE, Error.fromZigError(error.AddressInUse));
+    try testing.expectEqual(Error.CLOSED, Error.fromZigError(error.BrokenPipe));
+    try testing.expectEqual(Error.BUFFER_TOO_SMALL, Error.fromZigError(error.BufferTooSmall));
     // 未知错误 → UNKNOWN 兜底（值 -99，永不复用）
-    try testing.expectEqual(Error.UNKNOWN, Error.fromZigError(error.ConnectionResetByPeer));
+    try testing.expectEqual(Error.UNKNOWN, Error.fromZigError(error.UnexpectedHost));
 }
 
 test "P1 Config: 56 字节 C ABI 布局，append-only" {

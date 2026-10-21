@@ -99,6 +99,12 @@ typedef int zlstack_error_t;
 #define ZLSTACK_ERROR_INVALID          -4
 #define ZLSTACK_ERROR_NOT_SUPPORTED    -5
 #define ZLSTACK_ERROR_BACKEND_UNAVAILABLE -6
+#define ZLSTACK_ERROR_CONN_RESET       -7
+#define ZLSTACK_ERROR_TIMED_OUT        -8
+#define ZLSTACK_ERROR_CONN_REFUSED     -9
+#define ZLSTACK_ERROR_ADDR_IN_USE      -10
+#define ZLSTACK_ERROR_CLOSED           -11
+#define ZLSTACK_ERROR_BUFFER_TOO_SMALL -12
 #define ZLSTACK_ERROR_UNKNOWN          -99
 
 /* ============================================================================
@@ -193,6 +199,8 @@ typedef char zstack_ipc_header_size_check[sizeof(zstack_ipc_header_t) == 8 ? 1 :
 #define ZSTACK_IPC_MSG_HANDOFF_TAKEOVER  11
 #define ZSTACK_IPC_MSG_ACCEPT_CONN_BATCH 12
 #define ZSTACK_IPC_MSG_CLOSE_CONN_BATCH  13
+#define ZSTACK_IPC_MSG_SHARE_UMEM        14
+#define ZSTACK_IPC_MSG_SET_TLS_CRYPTO    15
 
 /* 单次批量 close 的最大连接数（与 zlstack_abi ipc.zig CLOSE_BATCH_MAX 同步） */
 #define ZSTACK_IPC_CLOSE_BATCH_MAX 32
@@ -209,9 +217,34 @@ typedef struct {
 } zstack_ipc_close_batch_resp_t;
 
 /* ============================================================================
+ * Shared Memory Descriptor (SHM Descriptor)
+ *
+ * 环上投递的零拷贝数据包描述符（sizeof = 24，8 字节对齐）
+ * 对应 Zig 类型：zlstack_abi.ipc.ShmDescriptor
+ * ============================================================================ */
+
+#define ZLSTACK_SHM_DESC_FLAG_FIN         1U
+#define ZLSTACK_SHM_DESC_FLAG_RST         2U
+#define ZLSTACK_SHM_DESC_FLAG_ERR         4U
+#define ZLSTACK_SHM_DESC_FLAG_CONNECTED   8U
+#define ZLSTACK_SHM_DESC_FLAG_SEND_READY 16U
+#define ZLSTACK_SHM_DESC_FLAG_LENT       32U
+#define ZLSTACK_SHM_DESC_FLAG_UDP        64U
+
+typedef struct {
+    uint64_t conn_id;   /* 连接 ID */
+    uint32_t buf_index; /* 共享内存 Buffer 的数组索引 */
+    uint32_t offset;    /* 载荷数据在 Buffer 内的偏移量 */
+    uint32_t len;       /* 载荷数据长度 */
+    uint32_t flags;     /* 连接事件/状态标志 (ZLSTACK_SHM_DESC_FLAG_*) */
+} zlstack_shm_desc_t;
+
+typedef char zlstack_shm_desc_size_check[sizeof(zlstack_shm_desc_t) == 24 ? 1 : -1];
+
+/* ============================================================================
  * Runtime Config
  *
- * 运行时配置结构（sizeof = 64）：
+ * 运行时配置结构（sizeof = 56）：
  *   uint16_t workers           @ offset 0
  *   uint16_t port              @ offset 2
  *   uint32_t max_connections   @ offset 4
@@ -249,7 +282,143 @@ typedef char zlstack_config_size_check[sizeof(zlstack_config_t) == 56 ? 1 : -1];
 }
 
 /* ============================================================================
+ * Dual-Stack Network Address (IPv4 / IPv6)
+ *
+ * 统一双栈套接字地址结构（sizeof = 32, align = 4）
+ * 对应 Zig 类型：zlstack_abi.net_addr.SocketAddr
+ * ============================================================================ */
+
+typedef uint16_t zlstack_address_family_t;
+#define ZLSTACK_AF_UNSPEC 0
+#define ZLSTACK_AF_INET   2
+#define ZLSTACK_AF_INET6  10
+
+typedef union {
+    uint32_t v4;        /* 大端网络序 IPv4 地址 */
+    uint8_t  v6[16];    /* 128 位 IPv6 原生字节数组 */
+} zlstack_ip_addr_t;
+
+typedef char zlstack_ip_addr_size_check[sizeof(zlstack_ip_addr_t) == 16 ? 1 : -1];
+
+typedef struct {
+    zlstack_address_family_t family;   /* 地址族 (AF_INET 或 AF_INET6) */
+    uint16_t                 port;     /* 网络字节序端口 */
+    uint32_t                 flowinfo; /* IPv6 流量流标签与优先级 */
+    zlstack_ip_addr_t        addr;     /* IP 地址主体 (16 字节) */
+    uint32_t                 scope_id; /* IPv6 Scope ID (接口索引) */
+    uint32_t                 pad;      /* 保留对齐填充 (32 字节边界) */
+} zlstack_socket_addr_t;
+
+typedef char zlstack_socket_addr_size_check[sizeof(zlstack_socket_addr_t) == 32 ? 1 : -1];
+
+/* ============================================================================
+ * Hardware Packet Descriptor
+ *
+ * 统一网络数据包描述符（sizeof = 8, align = 4）
+ * 对应 Zig 类型：zlstack_abi.backend_desc.PacketDesc
+ * ============================================================================ */
+
+#define ZLSTACK_PKT_FLAG_CSUM_CALCULATED  (1U << 0)
+#define ZLSTACK_PKT_FLAG_CSUM_VALID       (1U << 1)
+#define ZLSTACK_PKT_FLAG_IS_IPV4          (1U << 2)
+#define ZLSTACK_PKT_FLAG_IS_IPV6          (1U << 3)
+#define ZLSTACK_PKT_FLAG_IS_TCP           (1U << 4)
+#define ZLSTACK_PKT_FLAG_IS_UDP           (1U << 5)
+#define ZLSTACK_PKT_FLAG_IS_VLAN          (1U << 6)
+#define ZLSTACK_PKT_FLAG_HAS_HW_TIMESTAMP (1U << 7)
+
+typedef uint16_t zlstack_packet_flags_t;
+
+typedef struct {
+    uint32_t               slot_id; /* 物理大页槽位 ID (UMEM Chunk 索引) */
+    uint16_t               len;     /* 报文有效载荷长度 (字节) */
+    zlstack_packet_flags_t flags;   /* 硬件标记位域 (ZLSTACK_PKT_FLAG_*) */
+} zlstack_packet_desc_t;
+
+typedef char zlstack_packet_desc_size_check[sizeof(zlstack_packet_desc_t) == 8 ? 1 : -1];
+
+/* ============================================================================
+ * Inline TLS Hardware Offload
+ *
+ * 80 字节定长、8 字节对齐的 TLS 密钥材料注入结构体
+ * 对应 Zig 类型：zlstack_abi.tls_offload.TlsCryptoInfo
+ * ============================================================================ */
+
+#define ZLSTACK_SOL_TLS  282
+#define ZLSTACK_TLS_TX   1
+#define ZLSTACK_TLS_RX   2
+#define ZLSTACK_TLS_INFO 3
+
+typedef enum {
+    ZLSTACK_TLS_CIPHER_AES_GCM_128       = 1,
+    ZLSTACK_TLS_CIPHER_AES_GCM_256       = 2,
+    ZLSTACK_TLS_CIPHER_CHACHA20_POLY1305 = 3,
+    ZLSTACK_TLS_CIPHER_SM4_GCM           = 4,
+    ZLSTACK_TLS_CIPHER_MLKEM768_X25519   = 5,
+} zlstack_tls_cipher_type_t;
+
+typedef enum {
+    ZLSTACK_TLS_OFFLOAD_NONE              = 0,
+    ZLSTACK_TLS_OFFLOAD_SOFTWARE          = 1,
+    ZLSTACK_TLS_OFFLOAD_HARDWARE_INLINE   = 2,
+    ZLSTACK_TLS_OFFLOAD_FALLBACK_SOFTWARE = 3,
+} zlstack_tls_offload_state_t;
+
+typedef struct {
+    uint16_t cipher_type; /* 密码套件 (zlstack_tls_cipher_type_t) */
+    uint16_t direction;   /* 1=TX, 2=RX */
+    uint16_t key_len;     /* 密钥长度 (16 或 32 字节) */
+    uint16_t iv_len;      /* IV 长度 (通常 12 字节) */
+    uint16_t salt_len;    /* Salt 长度 (通常 4 字节) */
+    uint8_t  pad0[6];     /* 对齐填充 */
+    uint64_t seq_num;     /* 初始 TCP/TLS 记录序列号 */
+    uint8_t  key[32];     /* 对称密钥实体 */
+    uint8_t  iv[16];      /* 初始向量 */
+    uint8_t  salt[4];     /* 盐值 */
+    uint8_t  reserved[4]; /* 保留对齐填充 */
+} zlstack_tls_crypto_info_t;
+
+typedef char zlstack_tls_crypto_info_size_check[sizeof(zlstack_tls_crypto_info_t) == 80 ? 1 : -1];
+
+/* ============================================================================
+ * Lock-Free Lifecycle Control Ring Entries
+ *
+ * 跨进程生命周期控制条目（SPSC 环直推）
+ * 对应 Zig 类型：zlstack_abi.shm_control.AppAcceptEntry / AppCloseEntry
+ * ============================================================================ */
+
+typedef struct {
+    uint64_t              conn_id;        /* 协议栈分配的全局/分片唯一连接句柄 */
+    uint64_t              listener_id;    /* 属主监听器句柄 */
+    zlstack_socket_addr_t local_addr;     /* 本端网络地址 (32 字节) */
+    zlstack_socket_addr_t remote_addr;    /* 远端网络地址 (32 字节) */
+    uint64_t              rx_ring_offset; /* RX SHM 队列在内存池内的偏移量 */
+    uint64_t              tx_ring_offset; /* TX SHM 队列在内存池内的偏移量 */
+    uint16_t              shard_id;       /* 属主 Worker Shard 索引 */
+    uint16_t              queue_id;       /* 关联的物理网卡硬件队列索引 */
+    uint32_t              flags;          /* 扩展控制标志 */
+    uint8_t               pad[24];        /* 填充至 128 字节 (跨 2 条 64B 缓存行) */
+} zlstack_app_accept_entry_t;
+
+typedef char zlstack_app_accept_entry_size_check[sizeof(zlstack_app_accept_entry_t) == 128 ? 1 : -1];
+
+typedef struct {
+    uint64_t conn_id;  /* 待关闭的连接句柄 */
+    uint16_t shard_id; /* 属主 Worker Shard 索引 */
+    uint16_t flags;    /* 关闭标志 (0=FIN, 1=RST) */
+    uint8_t  pad[20];  /* 填充至 32 字节 */
+} zlstack_app_close_entry_t;
+
+typedef char zlstack_app_close_entry_size_check[sizeof(zlstack_app_close_entry_t) == 32 ? 1 : -1];
+
+/* ============================================================================
  * v1 ABI API Surface (Phase 5)
+ *
+ * 【架构边界提示】
+ *   - 元数据 / 能力协商入口点 (zl_abi_version, zl_capabilities, zl_capabilities_set_override)
+ *     由本静态库 (libzlstack_abi.a) 导出。
+ *   - 下列引擎生命周期、轮询调度与缓冲区驱动 API 为 zlstack 守护进程运行时符号，
+ *     调用方需链接 zlstack 运行时提供者 (libzlstack.a / 守护进程)。
  *
  * 4 类 API 完整补齐：
  *   1. Lifecycle:  引擎创建/销毁/状态查询/关闭信号

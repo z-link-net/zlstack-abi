@@ -6,6 +6,11 @@ const errors = @import("error.zig");
 const lease = @import("lease.zig");
 const capability = @import("metadata.zig").Capability;
 
+const net_addr = @import("net_addr.zig");
+const backend_desc = @import("backend_desc.zig");
+const tls_offload = @import("tls_offload.zig");
+const shm_control = @import("shm_control.zig");
+
 const structs = .{
     event.Event,
     ipc.IpcHeader,
@@ -13,6 +18,12 @@ const structs = .{
     ipc.CloseBatchResp,
     @import("config.zig").Config,
     lease.ZlstackBuf,
+    ipc.ShmDescriptor,
+    net_addr.SocketAddr,
+    backend_desc.PacketDesc,
+    tls_offload.TlsCryptoInfo,
+    shm_control.AppAcceptEntry,
+    shm_control.AppCloseEntry,
 };
 const primitives = .{
     c_int,                                     u64,                                                           u64, u64, u64, event.EventType,
@@ -26,6 +37,12 @@ const constants = .{
     @intFromEnum(errors.Error.INVALID),
     @intFromEnum(errors.Error.NOT_SUPPORTED),
     @intFromEnum(errors.Error.BACKEND_UNAVAILABLE),
+    @intFromEnum(errors.Error.CONN_RESET),
+    @intFromEnum(errors.Error.TIMED_OUT),
+    @intFromEnum(errors.Error.CONN_REFUSED),
+    @intFromEnum(errors.Error.ADDR_IN_USE),
+    @intFromEnum(errors.Error.CLOSED),
+    @intFromEnum(errors.Error.BUFFER_TOO_SMALL),
     @intFromEnum(errors.Error.UNKNOWN),
     @intFromEnum(event.EventType.accept_ready),
     @intFromEnum(event.EventType.recv_ready),
@@ -48,6 +65,8 @@ const constants = .{
     @intFromEnum(ipc.IpcMsgType.handoff_takeover),
     @intFromEnum(ipc.IpcMsgType.accept_conn_batch),
     @intFromEnum(ipc.IpcMsgType.close_conn_batch),
+    @intFromEnum(ipc.IpcMsgType.share_umem),
+    @intFromEnum(ipc.IpcMsgType.set_tls_crypto),
     ipc.CLOSE_BATCH_MAX,
     ipc.MAX_IPC_RECORD_BYTES,
     @import("handle.zig").Handle.INVALID,

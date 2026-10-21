@@ -4,15 +4,11 @@
 //   - 运行时调用 zl_abi_version 验证输出参数
 //   - 运行时调用 zl_capabilities 验证 v1 stub 返回 0
 
+#include "zstack_abi.h"
 #include <assert.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
-
-// 链接 zlstack-abi 静态库（在 build.zig 中通过 linkLibrary 配置）
-extern void zl_abi_version(uint32_t* out_major, uint32_t* out_minor, uint32_t* out_patch);
-extern uint64_t zl_capabilities(void);
-extern void zl_capabilities_set_override(uint64_t override_bits);
 
 // ===== 编译期断言：版本宏值 =====
 static_assert(ZLSTACK_ABI_VERSION_MAJOR == 0, "ABI MAJOR mismatch");

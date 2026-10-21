@@ -83,7 +83,8 @@ pub const ZlstackEvType = enum(u32) {
     err = 5,
 };
 
-/// 事件通知结构（严格 32 字节对齐，C-ABI 兼容）
+/// 历史事件通知结构（已废弃：请统一使用 src/event.zig 中的 64 字节 Event 契约）
+/// 严格 32 字节对齐，保留以向后兼容内部遗留组件
 pub const ZlstackEvent = extern struct {
     event_type: u32,
     available_bytes: u32,

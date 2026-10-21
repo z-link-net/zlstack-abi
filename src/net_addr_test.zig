@@ -26,7 +26,8 @@ test "SocketAddr: IPv4 构造与提取" {
 }
 
 test "SocketAddr: IPv4-Mapped IPv6 映射构造与提取" {
-    const ip_v4: u32 = 0x6401a8c0;
+    const ip_bytes = [_]u8{ 192, 168, 1, 100 };
+    const ip_v4: u32 = std.mem.bytesToValue(u32, &ip_bytes);
     const mapped = SocketAddr.fromIpv4Mapped(ip_v4, 443);
 
     try testing.expectEqual(AddressFamily.inet6, mapped.family);
@@ -34,10 +35,17 @@ test "SocketAddr: IPv4-Mapped IPv6 映射构造与提取" {
     try testing.expect(mapped.isIpv4Mapped());
     try testing.expectEqual(ip_v4, mapped.toIpv4().?);
 
+    // 关键断言：v6 尾部 4 字节严格保留 IPv4 网络字节序 (RFC 4291 §2.5.5.2)
+    try testing.expectEqualSlices(u8, &ip_bytes, mapped.addr.v6[12..16]);
+
     // 交叉等价性比较
     const v4_direct = SocketAddr.fromIpv4(ip_v4, 443);
     try testing.expect(mapped.equals(v4_direct));
     try testing.expect(v4_direct.equals(mapped));
+
+    var buf: [128]u8 = undefined;
+    const str = try mapped.toString(&buf);
+    try testing.expectEqualStrings("[0:0:0:0:0:ffff:c0a8:164]:443", str);
 }
 
 test "SocketAddr: 纯 IPv6 构造与不可转 IPv4 判定" {

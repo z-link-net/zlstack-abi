@@ -25,6 +25,18 @@ pub const Error = enum(c_int) {
     NOT_SUPPORTED = -5,
     /// 后端不可用
     BACKEND_UNAVAILABLE = -6,
+    /// 对端重置连接 (ECONNRESET)
+    CONN_RESET = -7,
+    /// 操作或连接超时 (ETIMEDOUT)
+    TIMED_OUT = -8,
+    /// 连接被拒绝 (ECONNREFUSED)
+    CONN_REFUSED = -9,
+    /// 地址或端口已被占用 (EADDRINUSE)
+    ADDR_IN_USE = -10,
+    /// 连接已关闭或管道破裂 (EPIPE/CLOSED)
+    CLOSED = -11,
+    /// 缓冲区空间不足 (ENOBUFS/EMSGSIZE)
+    BUFFER_TOO_SMALL = -12,
     /// 未知错误（兜底）
     UNKNOWN = -99,
 
@@ -43,6 +55,12 @@ pub const Error = enum(c_int) {
         if (err == error.InvalidArgument) return .INVALID;
         if (err == error.NotSupported) return .NOT_SUPPORTED;
         if (err == error.BackendUnavailable) return .BACKEND_UNAVAILABLE;
+        if (err == error.ConnectionResetByPeer) return .CONN_RESET;
+        if (err == error.Timeout or err == error.ConnectionTimedOut) return .TIMED_OUT;
+        if (err == error.ConnectionRefused) return .CONN_REFUSED;
+        if (err == error.AddressInUse) return .ADDR_IN_USE;
+        if (err == error.ConnectionClosed or err == error.BrokenPipe) return .CLOSED;
+        if (err == error.NoSpaceLeft or err == error.BufferTooSmall) return .BUFFER_TOO_SMALL;
         return .UNKNOWN;
     }
 };
@@ -71,6 +89,12 @@ test "all v1 error codes match C ABI values" {
         .{ Error.INVALID, @as(c_int, -4) },
         .{ Error.NOT_SUPPORTED, @as(c_int, -5) },
         .{ Error.BACKEND_UNAVAILABLE, @as(c_int, -6) },
+        .{ Error.CONN_RESET, @as(c_int, -7) },
+        .{ Error.TIMED_OUT, @as(c_int, -8) },
+        .{ Error.CONN_REFUSED, @as(c_int, -9) },
+        .{ Error.ADDR_IN_USE, @as(c_int, -10) },
+        .{ Error.CLOSED, @as(c_int, -11) },
+        .{ Error.BUFFER_TOO_SMALL, @as(c_int, -12) },
         .{ Error.UNKNOWN, @as(c_int, -99) },
     };
     inline for (cases) |c| {

@@ -5,6 +5,7 @@
 // 提供统一的 SocketAddr、IPv4-Mapped IPv6 判断与端口/地址转换
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 /// 地址族枚举 (与 POSIX AF_INET / AF_INET6 数值完全对齐)
 pub const AddressFamily = enum(u16) {
@@ -32,7 +33,7 @@ pub const IpAddr = extern union {
 
     /// IPv4 回环地址 127.0.0.1 (大端网络序: 0x7F000001)
     pub const LOOPBACK_V4: IpAddr = .{
-        .v4 = if (std.Target.current.cpu.arch.endian() == .little)
+        .v4 = if (builtin.cpu.arch.endian() == .little)
             0x0100007f
         else
             0x7f000001,
@@ -87,7 +88,7 @@ pub const SocketAddr = extern struct {
         var v6 = [_]u8{0} ** 16;
         v6[10] = 0xff;
         v6[11] = 0xff;
-        std.mem.writeInt(u32, v6[12..16], ip_net, .big);
+        @memcpy(v6[12..16], std.mem.asBytes(&ip_net));
         return SocketAddr{
             .family = .inet6,
             .port = std.mem.nativeToBig(u16, port_host),
@@ -134,7 +135,7 @@ pub const SocketAddr = extern struct {
             return self.addr.v4;
         }
         if (self.isIpv4Mapped()) {
-            return std.mem.readInt(u32, self.addr.v6[12..16], .big);
+            return std.mem.bytesToValue(u32, self.addr.v6[12..16]);
         }
         return null;
     }

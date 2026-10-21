@@ -74,6 +74,48 @@ pub fn build(b: *std.Build) void {
         if (bad_layout) run.expectExitCode(1);
         c_probe_step.dependOn(&run.step);
     }
+
+    // C 端元数据独立测试探针
+    const meta_c_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+    meta_c_module.addIncludePath(b.path("include"));
+    meta_c_module.addCSourceFile(.{
+        .file = b.path("tests/c_abi_metadata.c"),
+        .flags = &.{ "-std=c11", "-Werror" },
+    });
+    meta_c_module.linkLibrary(lib);
+    const meta_probe = b.addExecutable(.{
+        .name = "c_abi_metadata_probe",
+        .root_module = meta_c_module,
+    });
+    const run_meta = b.addRunArtifact(meta_probe);
+    c_probe_step.dependOn(&run_meta.step);
+
+    // C 端 drift check 编译期与运行时断言探针
+    const drift_c_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+    drift_c_module.addIncludePath(b.path("include"));
+    drift_c_module.addCSourceFile(.{
+        .file = b.path("tests/drift_check.c"),
+        .flags = &.{ "-std=c11", "-Werror" },
+    });
+    const drift_probe = b.addExecutable(.{
+        .name = "drift_check_probe",
+        .root_module = drift_c_module,
+    });
+    const run_drift = b.addRunArtifact(drift_probe);
+    c_probe_step.dependOn(&run_drift.step);
+
+    // Zig 端 drift check 测试
+    const drift_zig_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/drift_check.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    drift_zig_tests.root_module.addImport("zlstack_abi", lib_root);
+    const run_drift_zig_tests = b.addRunArtifact(drift_zig_tests);
+    test_step.dependOn(&run_drift_zig_tests.step);
+
     // This command runs a host compiler/linker fixture; do not pretend it
     // validates the selected foreign target.
     if (target.query.isNative()) {
