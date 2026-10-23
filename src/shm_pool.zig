@@ -756,6 +756,34 @@ pub const ShmPool = struct {
     pub const lendInitStack = __shm_pool_lend.lendInitStack;
     pub const resetLendPool = __shm_pool_lend.resetLendPool;
 
+    /// P2 崩溃恢复：强制释放 buffer 分配锁。
+    ///
+    /// alloc_lock/push_lock 是跨进程 futex-less 自旋锁，无持有者身份与超时
+    /// 语义（完整持锁者死亡协议属整改台账 F08/R10，需 daemon+app 协同设计）。
+    /// 本函数是过渡期的 supervisor 专用逃生门：仅在**已确认持锁进程死亡且
+    /// 全池静止（quiescence）**后由 daemon 清收路径（Cascade Reaper）调用，
+    /// 与 resetLendPool 的“App 停止访问后才能调”约束同级别。任何其他时机
+    /// 调用都可能破坏正在进行的临界区，严禁在存活对端活跃时触碰。
+    pub fn breakStuckPoolLocks(self: *Self) void {
+        self.header.alloc_lock.store(false, .release);
+    }
+
+    /// P2 崩溃恢复：强制释放所有 RX/UDP Sub-Ring 的 push_lock/drain_lock。
+    /// 调用约束与 breakStuckPoolLocks 相同（仅限 supervisor + quiescence）。
+    /// 锁位重置不触碰 write/read index，因此不会丢/重描述符；已持锁但宿主
+    /// 已死的写入最多留下一个未发布的 slot（sequence 模式下单消费者只读到
+    /// 最后发布位，不会读到半成品）。
+    pub fn breakStuckShardLocks(self: *Self) void {
+        for (&self.header.rx_sub_rings) |*sr| {
+            sr.push_lock.store(false, .release);
+            sr.drain_lock.store(false, .release);
+        }
+        for (&self.header.udp_rx_sub_rings) |*sr| {
+            sr.push_lock.store(false, .release);
+            sr.drain_lock.store(false, .release);
+        }
+    }
+
     /// 支持 SlabClass 多规格的 Buffer 分配
     pub fn allocSlabWithWatermark(self: *Self, class: SlabClass, allow_critical: bool) ?u32 {
         _ = class;
@@ -786,14 +814,19 @@ pub const ShmPool = struct {
     /// to advance the write index or claim the slot with a compare-and-swap.
     pub const RxReservation = struct {
         pool: *Self,
-        write_index: u64 = 0,
-        shard_idx: usize = 0,
         committed: bool = false,
 
-        pub fn commit(self: *RxReservation, desc: ShmDescriptor) void {
+        /// 发布描述符到目标 Shard 的 RX Sub-Ring。
+        /// 返回 true = 已发布（缓冲区引用随之转移给 App 侧）；
+        /// 返回 false = Sub-Ring 满，描述符**未**入环，调用方必须自行
+        /// releaseBuffer 归还引用，否则缓冲区泄漏（P2 修复：此前丢弃
+        /// rxPush 返回值导致满环时静默丢描述符）。失败后 committed 仍为
+        /// false，可重试 commit 或 cancel。
+        pub fn commit(self: *RxReservation, desc: ShmDescriptor) bool {
             std.debug.assert(!self.committed);
-            _ = self.pool.rxPush(desc);
+            if (!self.pool.rxPush(desc)) return false;
             self.committed = true;
+            return true;
         }
 
         pub fn cancel(self: *RxReservation) void {
@@ -803,11 +836,7 @@ pub const ShmPool = struct {
 
     pub fn rxReserve(self: *Self) ?RxReservation {
         if (self.rxRingOccupancy() >= self.header.ring_capacity) return null;
-        return .{
-            .pool = self,
-            .write_index = 0,
-            .shard_idx = 0,
-        };
+        return .{ .pool = self };
     }
 
     /// 按 Shard 写入专属 RX Sub-Ring (MPSC: 多生产者原子锁互斥，单消费者无锁)
@@ -816,10 +845,11 @@ pub const ShmPool = struct {
         const ring = &self.header.rx_sub_rings[s];
 
         // 修复 B2: 多个写者（IO worker、UDS 冲刷、App 转发）并发写入时加锁，防止丢描述符与覆写
-        while (ring.push_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
-            std.atomic.spinLoopHint();
-        }
-        defer ring.push_lock.store(false, .release);
+        // P2: 复用 SpinLock 的有界自旋 + yield 退避，持锁者崩溃时不再 100% 热旋
+        //（崩溃恢复见 breakStuckShardLocks，仅限 supervisor 调用）
+        const push_guard = SpinLock{ .state = &ring.push_lock };
+        push_guard.lock();
+        defer push_guard.unlock();
 
         const w = ring.write_index.load(.monotonic);
         const r = ring.read_index.load(.acquire);
@@ -935,10 +965,10 @@ pub const ShmPool = struct {
         const s = shard_idx % MAX_SHM_SHARDS;
         const ring = &self.header.udp_rx_sub_rings[s];
 
-        while (ring.push_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
-            std.atomic.spinLoopHint();
-        }
-        defer ring.push_lock.store(false, .release);
+        // P2: 复用 SpinLock 退避语义（同 rxPushShard），崩溃恢复见 breakStuckShardLocks
+        const push_guard = SpinLock{ .state = &ring.push_lock };
+        push_guard.lock();
+        defer push_guard.unlock();
 
         const w = ring.write_index.load(.monotonic);
         const r = ring.read_index.load(.acquire);
@@ -1113,7 +1143,14 @@ pub const ShmPool = struct {
             const r = self.header.tx_read_index.load(.monotonic);
             if (w -% r >= self.header.ring_capacity) return false; // 队列满
 
-            std.atomic.spinLoopHint();
+            // P2: 槽位未就绪且队列未满 → 存在已预留未填充的生产者；
+            // 短自旋避免热旋，若该生产者已永久消失（崩溃）会在此退避等待，
+            // 由 daemon 侧存活检测/重拉恢复（台账 F08/R10）。
+            {
+                var spins: usize = 0;
+                while (spins < 1024) : (spins += 1) std.atomic.spinLoopHint();
+                std.Thread.yield() catch {};
+            }
         }
     }
 
@@ -1145,8 +1182,17 @@ pub const ShmPool = struct {
                 while (i < to_push) : (i += 1) {
                     const pos = w + i;
                     const slot = &self.tx_ring[pos & mask];
+                    // P2: 预留后槽位应已就绪（几何检查保证不与未消费区间重叠）；
+                    // 若长期不就绪说明存在已死的生产者，有界退避避免烧核，
+                    // 崩溃冻结窗口的完整清理协议见台账 F08/R10。
+                    var spins: usize = 0;
                     while (slot.sequence.load(.acquire) != pos) {
-                        std.atomic.spinLoopHint();
+                        if (spins < 1024) {
+                            spins += 1;
+                            std.atomic.spinLoopHint();
+                        } else {
+                            std.Thread.yield() catch {};
+                        }
                     }
                     slot.desc = descs[i];
                     slot.sequence.store(pos + 1, .release);
@@ -1316,8 +1362,15 @@ pub const ShmPool = struct {
                 while (i < to_push) : (i += 1) {
                     const pos = w + i;
                     const slot = &self.close_ring[pos & mask];
+                    // P2: 同 txPushBatch，有界退避防烧核（F08/R10）
+                    var spins: usize = 0;
                     while (slot.sequence.load(.acquire) != pos) {
-                        std.atomic.spinLoopHint();
+                        if (spins < 1024) {
+                            spins += 1;
+                            std.atomic.spinLoopHint();
+                        } else {
+                            std.Thread.yield() catch {};
+                        }
                     }
                     slot.conn_id = conn_ids[i];
                     slot.sequence.store(pos + 1, .release);

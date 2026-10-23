@@ -100,4 +100,9 @@ EOF
 }
 run_stage "header_standalone" audit_header_standalone
 
+# 6. Provider 符号矩阵一致性（P1/F07 防回归：头文件运行时声明必须与
+#    ../zlstack 与 ../zlstack-sdk 实际 export fn 对齐；sibling 缺失时 SKIP）
+step "6. Provider 符号矩阵一致性检查"
+run_stage "provider_matrix" python3 tests/check_provider_matrix.py
+
 FINISHED=true

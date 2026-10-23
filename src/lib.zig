@@ -20,6 +20,12 @@
 //         不同的 Config 结构体（TOML 加载、KV 抽象、HTTP server 配置等）属于
 //         不同抽象层，**不是** zabi.Config 的镜像。它们应使用领域名
 //         （如 ZlstackConfig / AppConfig / ServerConfig）以避免歧义。
+//
+// 符号命名: 运行时 API 的唯一真相源是 provider 实际导出的 `zstack_*` 符号
+//         （embedded: zlstack/src/abi/zstack_exports.zig；client:
+//         zlstack-sdk/src/client.zig）。本仓头文件只声明 zstack_* 前缀；
+//         zlstack_* 门面别名属于 zlstack-sdk/include/zlstack.h 层。
+//         防回归：scripts/ci_gate.sh stage 6（tests/check_provider_matrix.py）。
 // =========================================================================
 
 const std = @import("std");

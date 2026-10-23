@@ -2,7 +2,11 @@
 
 > Documentation Status: stable
 > ABI Version: v1
-> Last Updated: 2026-07-13
+> Last Updated: 2026-10-23 (P1 fix: runtime API declarations unified to the
+> `zstack_*` symbols actually exported by providers; the legacy `zlstack_*`
+> prefixed declarations were never implemented by any provider — see the
+> boundary note in include/zstack_abi.h and the stage-6 matrix gate in
+> scripts/ci_gate.sh)
 
 ## 1. Type Definitions
 
@@ -49,47 +53,47 @@ void zl_capabilities_set_override(uint64_t bits);
 ## 3. C Lifecycle API
 
 ```c
-zlstack_error_t zlstack_engine_create(zlstack_config_t config);
-void zlstack_engine_destroy(void);
-bool zlstack_is_initialized(void);
-bool zlstack_is_running(void);
-int zlstack_get_state(void);
-void zlstack_signal_shutdown(void);
-zlstack_error_t zlstack_wait_for_shutdown(int timeout_ms);
-void zlstack_on_shutdown(void (*cb)(void*), void *user_data);
+zlstack_error_t zstack_engine_create(zlstack_config_t config);
+void zstack_engine_destroy(void);
+bool zstack_is_initialized(void);
+bool zstack_is_running(void);
+int zstack_get_state(void);
+void zstack_signal_shutdown(void);
+zlstack_error_t zstack_wait_for_shutdown(int timeout_ms);
+void zstack_on_shutdown(void (*cb)(void*), void *user_data);
 ```
 
 ## 4. C Poll API
 
 ```c
-zlstack_error_t zlstack_poll_one(int timeout_ms);
-zlstack_error_t zlstack_poll(int timeout_ms);
-zlstack_error_t zlstack_poll_on(int worker_id);
-zlstack_error_t zlstack_poll_batch(int max_iters);
-zlstack_error_t zlstack_drive_once(void);
-zlstack_error_t zlstack_drive_until_event(int timeout_ms);
+zlstack_error_t zstack_poll_one(int timeout_ms);
+zlstack_error_t zstack_poll(int timeout_ms);
+zlstack_error_t zstack_poll_on(int worker_id);
+zlstack_error_t zstack_poll_batch(int max_iters);
+zlstack_error_t zstack_drive_once(void);
+zlstack_error_t zstack_drive_until_event(int timeout_ms);
 ```
 
 ## 5. C Buffer API
 
 ```c
-void zlstack_buf_release(void *handle);
-void zlstack_buf_release_batch(void **handles, int count);
-uint64_t zlstack_buf_pool_size(void);
-uint64_t zlstack_buf_pool_available(void);
-uint32_t zlstack_buf_capacity(void);
+void zstack_buf_release(void *handle);
+void zstack_buf_release_batch(void **handles, int count);
+uint64_t zstack_buf_pool_size(void);
+uint64_t zstack_buf_pool_available(void);
+uint32_t zstack_buf_capacity(void);
 ```
 
 ## 6. C Config API
 
 ```c
-void zlstack_set_log_level(int level);
-void zlstack_set_logger(void (*cb)(int, const char*, int, void*), void *user_data);
-zlstack_error_t zlstack_set_cpu_affinity(int cpu_id);
-zlstack_error_t zlstack_set_numa_node(int node_id);
-zlstack_error_t zlstack_set_max_connections(uint64_t max_conns);
-zlstack_error_t zlstack_set_close_timeout(uint32_t timeout_ms);
-zlstack_error_t zlstack_set_poll_timeout(uint32_t timeout_ms);
+void zstack_set_log_level(int level);
+void zstack_set_logger(void (*cb)(int, const char*, int, void*), void *user_data);
+zlstack_error_t zstack_set_cpu_affinity(int cpu_id);
+zlstack_error_t zstack_set_numa_node(int node_id);
+zlstack_error_t zstack_set_max_connections(uint64_t max_conns);
+zlstack_error_t zstack_set_close_timeout(uint32_t timeout_ms);
+zlstack_error_t zstack_set_poll_timeout(uint32_t timeout_ms);
 ```
 
 ## 7. IPC Protocol

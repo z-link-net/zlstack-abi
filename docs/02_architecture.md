@@ -187,20 +187,20 @@ typedef struct {
 
 | 类别 | 函数 | 说明 |
 |------|------|------|
-| Lifecycle | `zlstack_engine_create/destroy` | 引擎生命周期 |
-| Lifecycle | `zlstack_is_initialized/running` | 状态查询 |
-| Lifecycle | `zlstack_get_state` | 获取引擎状态 |
-| Shutdown | `zlstack_signal_shutdown` | 触发关闭 |
-| Shutdown | `zlstack_wait_for_shutdown` | 等待关闭完成 |
-| Shutdown | `zlstack_on_shutdown` | 注册关闭回调 |
-| Poll | `zlstack_poll_one/poll/poll_on` | 事件轮询 |
-| Poll | `zlstack_poll_batch` | 批量轮询 |
-| Poll | `zlstack_drive_once/drive_until_event` | 驱动引擎 |
-| Buffer | `zlstack_buf_release/release_batch` | 释放缓冲区 |
-| Buffer | `zlstack_buf_pool_size/available/capacity` | 缓冲池查询 |
-| Config | `zlstack_set_log_level/logger` | 日志配置 |
-| Config | `zlstack_set_cpu_affinity/numa_node` | 资源绑定 |
-| Config | `zlstack_set_max_connections/close_timeout/poll_timeout` | 运行时参数 |
+| Lifecycle | `zstack_engine_create/destroy` | 引擎生命周期 |
+| Lifecycle | `zstack_is_initialized/running` | 状态查询 |
+| Lifecycle | `zstack_get_state` | 获取引擎状态 |
+| Shutdown | `zstack_signal_shutdown` | 触发关闭 |
+| Shutdown | `zstack_wait_for_shutdown` | 等待关闭完成 |
+| Shutdown | `zstack_on_shutdown` | 注册关闭回调 |
+| Poll | `zstack_poll_one/poll/poll_on` | 事件轮询 |
+| Poll | `zstack_poll_batch` | 批量轮询 |
+| Poll | `zstack_drive_once/drive_until_event` | 驱动引擎 |
+| Buffer | `zstack_buf_release/release_batch` | 释放缓冲区 |
+| Buffer | `zstack_buf_pool_size/available/capacity` | 缓冲池查询 |
+| Config | `zstack_set_log_level/logger` | 日志配置 |
+| Config | `zstack_set_cpu_affinity/numa_node` | 资源绑定 |
+| Config | `zstack_set_max_connections/close_timeout/poll_timeout` | 运行时参数 |
 
 ### 6.2 禁止类型
 

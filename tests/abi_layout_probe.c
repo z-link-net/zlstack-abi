@@ -59,7 +59,7 @@ static const struct { const char *name; int64_t value; } checks[] = {
     FIELD(zlstack_app_close_entry_t, flags), FIELD(zlstack_app_close_entry_t, pad),
     TYPE(zlstack_error_t), TYPE(zlstack_handle_t), TYPE(zlstack_listener_t),
     TYPE(zlstack_conn_t), TYPE(zlstack_udp_t), TYPE(zlstack_event_type_t),
-    TYPE(zlstack_shutdown_cb_t), TYPE(zlstack_log_cb_t),
+    TYPE(zstack_shutdown_cb_t), TYPE(zstack_log_cb_t),
     VALUE(ZLSTACK_SUCCESS), VALUE(ZLSTACK_ERROR_WOULD_BLOCK), VALUE(ZLSTACK_ERROR_BAD_FD),
     VALUE(ZLSTACK_ERROR_NO_MEMORY), VALUE(ZLSTACK_ERROR_INVALID), VALUE(ZLSTACK_ERROR_NOT_SUPPORTED),
     VALUE(ZLSTACK_ERROR_BACKEND_UNAVAILABLE),

@@ -297,7 +297,7 @@ test "rx reservation does not publish before commit" {
 
     try std.testing.expect(!pool.rxPop(&out));
 
-    reservation.commit(testDescriptor(7));
+    try std.testing.expect(reservation.commit(testDescriptor(7)));
     try std.testing.expect(pool.rxPop(&out));
     try std.testing.expectEqual(@as(u64, 7), out.conn_id);
 }
@@ -310,7 +310,7 @@ test "rx reservation cancel leaves slot available" {
     cancelled.cancel();
 
     var reservation = pool.rxReserve() orelse return error.TestUnexpectedResult;
-    reservation.commit(testDescriptor(11));
+    try std.testing.expect(reservation.commit(testDescriptor(11)));
 
     var out: ShmDescriptor = undefined;
     try std.testing.expect(pool.rxPop(&out));
@@ -323,10 +323,52 @@ test "rx reservation returns null when ring is full" {
 
     for (0..4) |index| {
         var reservation = pool.rxReserve() orelse return error.TestUnexpectedResult;
-        reservation.commit(testDescriptor(@intCast(index)));
+        try std.testing.expect(reservation.commit(testDescriptor(@intCast(index))));
     }
 
     try std.testing.expect(pool.rxReserve() == null);
+}
+
+test "commit reports false when target sub-ring is full and can be retried" {
+    // P2 回归：rxReserve 只保证聚合环未满；目标 shard 满时 commit 必须
+    // 返回 false（描述符未入环），调用方据此归还缓冲区引用。
+    var pool = try testPool(4); // sub_ring_capacity = 4/4 = 1
+    defer deinitTestPool(&pool);
+
+    var first = pool.rxReserve() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(first.commit(testDescriptor(1))); // shard 1
+
+    var second = pool.rxReserve() orelse return error.TestUnexpectedResult;
+    // 聚合占用 1/4 未满，但 shard 1（sub_cap=1）已满 → false，可重试
+    try std.testing.expect(!second.commit(testDescriptor(5))); // 5%4=1 同 shard
+    // 改投空闲 shard → 成功
+    try std.testing.expect(second.commit(testDescriptor(2))); // 2%4=2
+
+    var out: ShmDescriptor = undefined;
+    try std.testing.expect(pool.rxPop(&out));
+    try std.testing.expectEqual(@as(u64, 1), out.conn_id);
+    try std.testing.expect(pool.rxPop(&out));
+    try std.testing.expectEqual(@as(u64, 2), out.conn_id);
+}
+
+test "breakStuck lock helpers clear cross-process lock words" {
+    // P2 崩溃恢复逃生门：仅限 supervisor + quiescence（见函数文档），
+    // 本测试只验证锁位清零语义。
+    var pool = try testPool(4);
+    defer deinitTestPool(&pool);
+
+    pool.header.alloc_lock.store(true, .release);
+    pool.header.rx_sub_rings[0].push_lock.store(true, .release);
+    pool.header.rx_sub_rings[0].drain_lock.store(true, .release);
+    pool.header.udp_rx_sub_rings[0].push_lock.store(true, .release);
+
+    pool.breakStuckPoolLocks();
+    pool.breakStuckShardLocks();
+
+    try std.testing.expect(!pool.header.alloc_lock.load(.acquire));
+    try std.testing.expect(!pool.header.rx_sub_rings[0].push_lock.load(.acquire));
+    try std.testing.expect(!pool.header.rx_sub_rings[0].drain_lock.load(.acquire));
+    try std.testing.expect(!pool.header.udp_rx_sub_rings[0].push_lock.load(.acquire));
 }
 
 test "SlabClass sizing and alloc / slice / release lifecycle" {

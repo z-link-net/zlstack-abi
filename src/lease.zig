@@ -51,12 +51,12 @@ pub const LeaseId = struct {
 
 /// 零拷贝缓冲区切片描述符（严格 32 字节对齐，C-ABI 兼容）
 pub const ZlstackBuf = extern struct {
-    ptr: ?*anyopaque,       // 指向有效载荷物理/虚拟内存首地址
-    len: u32,               // 载荷实际有效字节数
-    capacity: u32,          // 槽位最大物理容量 (通常 2048 或 4096)
-    lease_id: u64,          // 协议栈全局唯一租约 ID
-    flags: u32,             // 控制与事件标志位 (BufFlags)
-    reserved: u32 = 0,      // 64 位对齐填充
+    ptr: ?*anyopaque, // 指向有效载荷物理/虚拟内存首地址
+    len: u32, // 载荷实际有效字节数
+    capacity: u32, // 槽位最大物理容量 (通常 2048 或 4096)
+    lease_id: u64, // 协议栈全局唯一租约 ID
+    flags: u32, // 控制与事件标志位 (BufFlags)
+    reserved: u32 = 0, // 64 位对齐填充
 
     pub fn initEmpty() ZlstackBuf {
         return .{
@@ -118,9 +118,40 @@ comptime {
     if (@sizeOf(LeaseEntry) != 32) @compileError("LeaseEntry must be exactly 32 bytes");
 }
 
+/// 进程内短临界区自旋锁（Zig 0.16 的 std.Io.Mutex 需要 Io 上下文，对
+/// 纳秒级临界区过重；std.Thread.Mutex 已不存在）。
+const SlotMutex = struct {
+    state: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+    fn lock(self: *SlotMutex) void {
+        var spins: usize = 0;
+        while (self.state.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+            if (spins < 1024) {
+                spins += 1;
+                std.atomic.spinLoopHint();
+            } else {
+                std.Thread.yield() catch {};
+            }
+        }
+    }
+
+    fn unlock(self: *SlotMutex) void {
+        self.state.store(false, .release);
+    }
+};
+
 /// 租约跟踪表（用于在协议栈或 SDK 端跟踪活跃租约，支持超时熔断与孤儿回收）
+///
+/// 线程安全（P2 修复，台账 F08 最小落地）：此前 markBorrowed 的
+/// “读 state → 写 entry”非原子，多线程并发借出同一 slot 存在 TOCTOU 双借出。
+/// 现所有变更路径（borrow/return/reclaim）在同一把进程内互斥锁下完成状态
+/// 检查与 entry 写入；active_count 保留原子读（供无锁监控）。
+/// 注意：本结构是进程内表（非 SHM 线格式），跨进程唯一终结者协议仍由
+/// 台账 F08 的 daemon/app 所有权设计裁决。
 pub const LeaseTracker = struct {
     const MAX_LEASES: usize = 65536;
+    /// 保护 entries 槽位“检查+写入”临界区（进程内，不影响任何 ABI 布局）
+    guard: SlotMutex = .{},
     entries: [MAX_LEASES]LeaseEntry = [_]LeaseEntry{.{
         .conn_id = 0,
         .borrowed_pid = 0,
@@ -135,7 +166,7 @@ pub const LeaseTracker = struct {
         return .{};
     }
 
-    /// 借出注册
+    /// 借出注册（并发安全：同一 slot 恰好一个借出者成功）
     pub fn markBorrowed(
         self: *LeaseTracker,
         slot_index: u32,
@@ -145,6 +176,8 @@ pub const LeaseTracker = struct {
         now_ns: i64,
     ) bool {
         if (slot_index >= MAX_LEASES) return false;
+        self.guard.lock();
+        defer self.guard.unlock();
         const entry = &self.entries[slot_index];
         if (entry.state != @intFromEnum(LeaseState.free)) return false;
 
@@ -156,9 +189,11 @@ pub const LeaseTracker = struct {
         return true;
     }
 
-    /// 归还注销
+    /// 归还注销（与 reclaim 并发时恰好一个成功，count 不会双减）
     pub fn markReturned(self: *LeaseTracker, slot_index: u32) bool {
         if (slot_index >= MAX_LEASES) return false;
+        self.guard.lock();
+        defer self.guard.unlock();
         const entry = &self.entries[slot_index];
         if (entry.state == @intFromEnum(LeaseState.free)) return false;
 
@@ -173,6 +208,8 @@ pub const LeaseTracker = struct {
     /// 孤儿槽位回收器：根据 PID 回收所有未归还槽位
     pub fn reclaimOrphansByPid(self: *LeaseTracker, pid: i32, out_reclaimed_slots: []u32) usize {
         var count: usize = 0;
+        self.guard.lock();
+        defer self.guard.unlock();
         for (self.entries[0..MAX_LEASES], 0..) |*entry, idx| {
             if (entry.state != @intFromEnum(LeaseState.free) and entry.borrowed_pid == pid) {
                 if (count < out_reclaimed_slots.len) {
@@ -189,9 +226,12 @@ pub const LeaseTracker = struct {
         return count;
     }
 
-    /// 检查超时租约（超过 timeout_ns 未归还）
+    /// 检查超时租约（超过 timeout_ns 未归还）。
+    /// 加锁扫描避免与并发 borrow/return 交错时读到半更新 entry。
     pub fn findTimedOutLeases(self: *LeaseTracker, now_ns: i64, timeout_ns: i64, out_slots: []u32) usize {
         var count: usize = 0;
+        self.guard.lock();
+        defer self.guard.unlock();
         for (self.entries[0..MAX_LEASES], 0..) |*entry, idx| {
             if (entry.state != @intFromEnum(LeaseState.free)) {
                 if (now_ns - entry.borrowed_timestamp_ns > timeout_ns) {
@@ -251,5 +291,73 @@ test "LeaseTracker borrow, return and reclaim flow" {
     const count = tracker.reclaimOrphansByPid(1001, &reclaimed);
     try std.testing.expectEqual(@as(usize, 1), count);
     try std.testing.expectEqual(@as(u32, 20), reclaimed[0]);
+    try std.testing.expectEqual(@as(usize, 0), tracker.active_count.load(.monotonic));
+}
+
+const BorrowCtx = struct {
+    tracker: *LeaseTracker,
+    slot: u32,
+    pid: i32,
+    successes: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+
+    fn run(self: *BorrowCtx) void {
+        if (self.tracker.markBorrowed(self.slot, 0xAA00, self.pid, .lent_rx, 1_000_000)) {
+            _ = self.successes.fetchAdd(1, .monotonic);
+        }
+    }
+};
+
+test "LeaseTracker concurrent borrow on one slot is exclusive" {
+    var tracker = LeaseTracker.init();
+    var ctx = BorrowCtx{ .tracker = &tracker, .slot = 7, .pid = 100 };
+
+    var threads: [8]std.Thread = undefined;
+    for (&threads) |*t| t.* = try std.Thread.spawn(.{}, BorrowCtx.run, .{&ctx});
+    for (&threads) |*t| t.join();
+
+    // P2 回归：恰好一个借出者成功，无 TOCTOU 双借出
+    try std.testing.expectEqual(@as(u32, 1), ctx.successes.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 1), tracker.active_count.load(.monotonic));
+
+    try std.testing.expect(tracker.markReturned(7));
+    try std.testing.expectEqual(@as(usize, 0), tracker.active_count.load(.monotonic));
+}
+
+const TerminatorCtx = struct {
+    tracker: *LeaseTracker,
+    slot: u32,
+    pid: i32,
+    won: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    use_reclaim: bool = false,
+
+    fn run(self: *TerminatorCtx) void {
+        if (self.use_reclaim) {
+            var out: [MAX_SLOTS]u32 = undefined;
+            if (self.tracker.reclaimOrphansByPid(self.pid, &out) > 0) {
+                _ = self.won.fetchAdd(1, .monotonic);
+            }
+        } else if (self.tracker.markReturned(self.slot)) {
+            _ = self.won.fetchAdd(1, .monotonic);
+        }
+    }
+
+    const MAX_SLOTS: usize = 16;
+};
+
+test "LeaseTracker return vs reclaim race terminates exactly once" {
+    var tracker = LeaseTracker.init();
+    try std.testing.expect(tracker.markBorrowed(9, 0xBB00, 200, .lent_tx, 1_000_000));
+
+    var a = TerminatorCtx{ .tracker = &tracker, .slot = 9, .pid = 200, .use_reclaim = false };
+    var b = TerminatorCtx{ .tracker = &tracker, .slot = 9, .pid = 200, .use_reclaim = true };
+
+    const ta = try std.Thread.spawn(.{}, TerminatorCtx.run, .{&a});
+    const tb = try std.Thread.spawn(.{}, TerminatorCtx.run, .{&b});
+    ta.join();
+    tb.join();
+
+    // markReturned 与 reclaimOrphansByPid 竞争同一租约：终结恰好一次，
+    // active_count 不会被双减。
+    try std.testing.expectEqual(@as(u32, 1), a.won.load(.monotonic) + b.won.load(.monotonic));
     try std.testing.expectEqual(@as(usize, 0), tracker.active_count.load(.monotonic));
 }

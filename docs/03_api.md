@@ -2,7 +2,9 @@
 
 > 文档状态：stable  
 > 适用版本：v1 ABI  
-> 最近更新时间：2026-07-13
+> 最近更新：2026-10-23（P1 修正：运行时 API 声明统一为 provider 实际导出的
+> `zstack_*` 符号名；旧 `zlstack_*` 前缀声明从未有任何 provider 实现，见
+> include/zstack_abi.h “架构边界提示”与 scripts/ci_gate.sh stage 6 矩阵门禁）
 
 ## 1. 类型定义
 
@@ -166,68 +168,68 @@ void zl_capabilities_set_override(uint64_t bits);
 
 ```c
 // 引擎生命周期
-zlstack_error_t zlstack_engine_create(zlstack_config_t config);
-void zlstack_engine_destroy(void);
+zlstack_error_t zstack_engine_create(zlstack_config_t config);
+void zstack_engine_destroy(void);
 
 // 状态查询
-bool zlstack_is_initialized(void);
-bool zlstack_is_running(void);
-int zlstack_get_state(void);
+bool zstack_is_initialized(void);
+bool zstack_is_running(void);
+int zstack_get_state(void);
 
 // 关闭
-void zlstack_signal_shutdown(void);
-zlstack_error_t zlstack_wait_for_shutdown(int timeout_ms);
-void zlstack_on_shutdown(void (*cb)(void*), void *user_data);
+void zstack_signal_shutdown(void);
+zlstack_error_t zstack_wait_for_shutdown(int timeout_ms);
+void zstack_on_shutdown(void (*cb)(void*), void *user_data);
 ```
 
 ## 4. C 语言 Poll API
 
 ```c
 // 单次轮询
-zlstack_error_t zlstack_poll_one(int timeout_ms);
+zlstack_error_t zstack_poll_one(int timeout_ms);
 
 // 持续轮询直到关闭
-zlstack_error_t zlstack_poll(int timeout_ms);
+zlstack_error_t zstack_poll(int timeout_ms);
 
 // 指定 Worker 轮询
-zlstack_error_t zlstack_poll_on(int worker_id);
+zlstack_error_t zstack_poll_on(int worker_id);
 
 // 批量轮询
-zlstack_error_t zlstack_poll_batch(int max_iters);
+zlstack_error_t zstack_poll_batch(int max_iters);
 
 // 驱动引擎
-zlstack_error_t zlstack_drive_once(void);
-zlstack_error_t zlstack_drive_until_event(int timeout_ms);
+zlstack_error_t zstack_drive_once(void);
+zlstack_error_t zstack_drive_until_event(int timeout_ms);
 ```
 
 ## 5. C 语言 Buffer API
 
 ```c
 // 释放缓冲区
-void zlstack_buf_release(void *handle);
-void zlstack_buf_release_batch(void **handles, int count);
+void zstack_buf_release(void *handle);
+void zstack_buf_release_batch(void **handles, int count);
 
 // 缓冲池查询
-uint64_t zlstack_buf_pool_size(void);
-uint64_t zlstack_buf_pool_available(void);
-uint32_t zlstack_buf_capacity(void);
+uint64_t zstack_buf_pool_size(void);
+uint64_t zstack_buf_pool_available(void);
+uint32_t zstack_buf_capacity(void);
 ```
 
 ## 6. C 语言 Config API
 
 ```c
 // 日志
-void zlstack_set_log_level(int level);
-void zlstack_set_logger(void (*cb)(int, const char*, int, void*), void *user_data);
+void zstack_set_log_level(int level);
+void zstack_set_logger(void (*cb)(int, const char*, int, void*), void *user_data);
 
 // 资源绑定
-zlstack_error_t zlstack_set_cpu_affinity(int cpu_id);
-zlstack_error_t zlstack_set_numa_node(int node_id);
+zlstack_error_t zstack_set_cpu_affinity(int cpu_id);
+zlstack_error_t zstack_set_numa_node(int node_id);
 
 // 运行时参数
-zlstack_error_t zlstack_set_max_connections(uint64_t max_conns);
-zlstack_error_t zlstack_set_close_timeout(uint32_t timeout_ms);
-zlstack_error_t zlstack_set_poll_timeout(uint32_t timeout_ms);
+zlstack_error_t zstack_set_max_connections(uint64_t max_conns);
+zlstack_error_t zstack_set_close_timeout(uint32_t timeout_ms);
+zlstack_error_t zstack_set_poll_timeout(uint32_t timeout_ms);
 ```
 
 ## 7. IPC 协议类型

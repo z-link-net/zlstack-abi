@@ -37,7 +37,7 @@ extern "C" {
  *
  * v1 实现状态：
  *   - version: 硬编码 (0, 1, 0)，与 build.zig.zon 同步
- *   - capabilities: stub — 永远返回 0（runtime 启动后填实，v1.1 待办）
+ *   - capabilities: 返回 FROZEN(ZL_ABI_CAP_ZERO_COPY) | zl_capabilities_set_override()
  * ============================================================================ */
 
 /* v1 ABI 版本号（与 build.zig.zon 同步） */
@@ -417,108 +417,116 @@ typedef char zlstack_app_close_entry_size_check[sizeof(zlstack_app_close_entry_t
  * 【架构边界提示】
  *   - 元数据 / 能力协商入口点 (zl_abi_version, zl_capabilities, zl_capabilities_set_override)
  *     由本静态库 (libzlstack_abi.a) 导出。
- *   - 下列引擎生命周期、轮询调度与缓冲区驱动 API 为 zlstack 守护进程运行时符号，
- *     调用方需链接 zlstack 运行时提供者 (libzlstack.a / 守护进程)。
+ *   - 下列引擎生命周期、轮询调度与缓冲区驱动 API 的规范符号名为 zstack_* 前缀，
+ *     与运行时提供者实际导出的符号一致：
+ *       embedded provider: libzlstack (zlstack/src/abi/zstack_exports.zig)
+ *       client  provider: libzlstack_sdk (zlstack-sdk/src/client.zig)
+ *     两个 provider 二选一链接，不要同时链接。
+ *     历史版本本头文件曾声明 zlstack_* 前缀的运行时入口，但无任何提供者导出
+ *     对应符号（契约/实现断层）。P1 修复：统一为真实 zstack_* 符号面。
+ *     全生态公开运行时 API 唯一前缀即 zstack_*（未发布版本，无兼容义务）；
+ *     zlstack_* 仅保留为 daemon↔zlcore 内部 hooks 契约符号，不属于用户 API。
  *
  * 4 类 API 完整补齐：
  *   1. Lifecycle:  引擎创建/销毁/状态查询/关闭信号
  *   2. Poll:       事件循环驱动/单次驱动/批量驱动
- *   3. Buffer:     缓冲区释放/池统计
+ *   3. Buffer:     缓冲区释放/池统计/零拷贝租约
  *   4. Set_*:      运行时配置/日志/亲和性/限制设置
  *
- * 函数命名规则：zlstack_<category>_<verb>
- *   全部函数使用 callconv(.c)（C ABI），参数和返回值类型见下文。
+ * 函数命名规则：zstack_<category>_<verb>
+ *   全部函数使用 C ABI，参数和返回值类型见下文。
  *
- * Threading 模型（与上方 Threading Model 章节对齐）：
+ * Threading 模型（与下方 Threading Model 章节对齐）：
  *   - lifecycle: 单线程调用（init/teardown）
  *   - poll:      单线程调用（事件循环主线程）
  *   - buffer:    任何线程可调用
  *   - set_*:     单线程调用（除 set_log_level 外）
  * ============================================================================ */
 
-/* ---------- 1. Lifecycle ---------- */
+/* ---------- 1. Lifecycle ---------- [embedded + client provider] */
 
 /// 创建并初始化 zlstack 引擎（v1：进程内只能创建 1 个）
 /// 内部会分配运行时数据结构，但不会启动事件循环
-zlstack_error_t zlstack_engine_create(const zlstack_config_t* config);
+zlstack_error_t zstack_engine_create(const zlstack_config_t* config);
 
 /// 销毁 zlstack 引擎并释放所有资源
 /// 必须在所有连接/监听器已关闭后调用
-void zlstack_engine_destroy(void);
+void zstack_engine_destroy(void);
 
 /// 查询引擎是否已初始化
 /// 返回 1 表示已初始化，0 表示未初始化
-uint8_t zlstack_is_initialized(void);
+uint8_t zstack_is_initialized(void);
 
 /// 查询引擎事件循环是否在运行
 /// 返回 1 表示正在运行，0 表示已停止
-uint8_t zlstack_is_running(void);
+uint8_t zstack_is_running(void);
 
 /// 查询引擎当前生命周期状态
 /// 返回 0=uninitialized, 1=initializing, 2=ready, 3=failed, 4=shutting_down
-uint32_t zlstack_get_state(void);
+uint32_t zstack_get_state(void);
 
 /// 异步发送关闭信号，事件循环在下一次 poll 后会优雅退出
-/// 调用后 zlstack_is_running() 在事件循环真正退出前仍返回 1
-void zlstack_signal_shutdown(void);
+/// 调用后 zstack_is_running() 在事件循环真正退出前仍返回 1
+void zstack_signal_shutdown(void);
 
 /// 阻塞等待关闭信号（最多 timeout_ms 毫秒）
 /// 返回 0=已收到信号, 1=超时未收到, 负数=错误码
-int32_t zlstack_wait_for_shutdown(int32_t timeout_ms);
+int32_t zstack_wait_for_shutdown(int32_t timeout_ms);
 
 /// 注册关闭回调（v1: 只支持 1 个全局回调）
-/// 回调签名: void (*zlstack_shutdown_cb)(void* user_data)
-typedef void (*zlstack_shutdown_cb_t)(void* user_data);
-zlstack_error_t zlstack_on_shutdown(zlstack_shutdown_cb_t cb, void* user_data);
+/// 回调签名: void (*zstack_shutdown_cb)(void* user_data)
+typedef void (*zstack_shutdown_cb_t)(void* user_data);
+zlstack_error_t zstack_on_shutdown(zstack_shutdown_cb_t cb, void* user_data);
 
-/* ---------- 2. Poll ---------- */
+/* ---------- 2. Poll ---------- [embedded + client provider] */
 
 /// 驱动一次事件循环迭代（单线程版，遍历所有 shard）
 /// 返回本轮产出并发布到 completion 的事件数
-size_t zlstack_poll_one(int32_t timeout_ms);
+size_t zstack_poll_one(int32_t timeout_ms);
 
 /// 阻塞驱动事件循环直到 signal_shutdown 被调用
 /// timeout_ms < 0 表示无限等待
-zlstack_error_t zlstack_poll(int32_t timeout_ms);
+zlstack_error_t zstack_poll(int32_t timeout_ms);
 
 /// 在指定 worker 上单次驱动（用于精细调度）
 /// worker_id 超出范围时立即返回 0
-size_t zlstack_poll_on(uint16_t worker_id);
+size_t zstack_poll_on(uint16_t worker_id);
 
-/// 批量驱动：连续 N 次 zlstack_poll_one，发布到 completion
+/// 批量驱动：连续 N 次 zstack_poll_one，发布到 completion
 /// 返回累计事件数；max_iters 限定最大迭代次数（防饥饿）
-size_t zlstack_poll_batch(uint32_t max_iters);
+size_t zstack_poll_batch(uint32_t max_iters);
 
 /// 触发一次非阻塞的"驱动+发布"周期（不等事件）
 /// 用于把后台 batch 的事件主动 flush 到 completion
-size_t zlstack_drive_once(void);
+size_t zstack_drive_once(void);
 
 /// 驱动事件循环直到至少产出一个事件或超时
 /// 返回产出事件数，0 表示超时未产出
-size_t zlstack_drive_until_event(int32_t timeout_ms);
+size_t zstack_drive_until_event(int32_t timeout_ms);
 
-/* ---------- 3. Buffer ---------- */
+/* ---------- 3. Buffer ---------- [embedded + client provider] */
 
-/// 释放一个由 zlstack_buf_alloc 分配的缓冲区
+/// 释放一个由 RX 事件产出的缓冲区 handle
 /// 任何线程可调用；每个 handle 必须精确调用 1 次
-/// 与 zlstack_buf_alloc 配对使用
-zlstack_error_t zlstack_buf_release(void* handle);
+/// 与 zstack_recv_zerocopy / RX 事件产出的 handle 配对使用
+zlstack_error_t zstack_buf_release(void* handle);
 
 /// 查询缓冲区池总大小（字节）
-uint64_t zlstack_buf_pool_size(void);
+uint64_t zstack_buf_pool_size(void);
 
 /// 查询缓冲区池当前可用条目数
-uint64_t zlstack_buf_pool_available(void);
+uint64_t zstack_buf_pool_available(void);
 
 /// 查询单个缓冲区容量（字节，固定值）
-uint32_t zlstack_buf_capacity(void);
+uint32_t zstack_buf_capacity(void);
 
 /// 批量释放多个 ZC 缓冲区（per-handle 仍需精确 1 次）
 /// count=0 时立即返回 SUCCESS
-zlstack_error_t zlstack_buf_release_batch(void** handles, size_t count);
+zlstack_error_t zstack_buf_release_batch(void** handles, size_t count);
 
 /* ============================================================================
  * Zero-Copy Buffer Descriptor & Borrow API (Phase 2)
+ * [client provider only: libzlstack_sdk；embedded libzlstack 不导出本组符号]
  * ============================================================================ */
 
 #define ZLSTACK_BUF_FLAG_FIN        (1U << 0)
@@ -538,85 +546,86 @@ typedef struct {
 typedef char zlstack_buf_size_check[sizeof(zlstack_buf_t) == 32 ? 1 : -1];
 
 /// 零拷贝接收：应用借用底层 PacketBuf/UMEM 槽位切片
-zlstack_error_t zlstack_recv_zerocopy(zlstack_conn_t conn, zlstack_buf_t* out_buf);
+zlstack_error_t zstack_recv_zerocopy(zlstack_conn_t conn, zlstack_buf_t* out_buf);
 
 /// 归还零拷贝切片租约
-zlstack_error_t zlstack_buf_release_slice(zlstack_buf_t* buf);
+zlstack_error_t zstack_buf_release_slice(zlstack_buf_t* buf);
 
 /// 批量归还零拷贝切片租约
-zlstack_error_t zlstack_buf_release_slice_batch(zlstack_buf_t* bufs, size_t count);
+zlstack_error_t zstack_buf_release_slice_batch(zlstack_buf_t* bufs, size_t count);
 
 /// 预分配网卡硬件 UMEM 借出切片（直写发送）
-zlstack_error_t zlstack_alloc_tx_buf(zlstack_conn_t conn, uint32_t max_len, zlstack_buf_t* out_buf);
+zlstack_error_t zstack_alloc_tx_buf(zlstack_conn_t conn, uint32_t max_len, zlstack_buf_t* out_buf);
 
 /// 提交发送预分配切片（驱动硬件发送）
-zlstack_error_t zlstack_send_commit(zlstack_conn_t conn, const zlstack_buf_t* buf);
+zlstack_error_t zstack_send_commit(zlstack_conn_t conn, const zlstack_buf_t* buf);
 
-/* ---------- 4. Set_* ---------- */
+/* ---------- 4. Set_* ---------- [embedded + client provider] */
 
 /// 设置日志级别：0=err, 1=warn, 2=info, 3=debug
 /// 多线程安全（log 内部带锁）
-zlstack_error_t zlstack_set_log_level(uint32_t level);
+zlstack_error_t zstack_set_log_level(uint32_t level);
 
 /// 设置自定义日志回调
-/// 回调签名: void (*zlstack_log_cb)(uint32_t level, const char* msg, void* user_data)
-typedef void (*zlstack_log_cb_t)(uint32_t level, const char* msg, void* user_data);
-zlstack_error_t zlstack_set_logger(zlstack_log_cb_t cb, void* user_data);
+/// 回调签名: void (*zstack_log_cb)(uint32_t level, const char* msg, void* user_data)
+typedef void (*zstack_log_cb_t)(uint32_t level, const char* msg, void* user_data);
+zlstack_error_t zstack_set_logger(zstack_log_cb_t cb, void* user_data);
 
 /// 把当前工作线程绑定到指定 CPU 核心
 /// 单线程调用；多次调用会覆盖前一次
-zlstack_error_t zlstack_set_cpu_affinity(uint32_t cpu_id);
+zlstack_error_t zstack_set_cpu_affinity(uint32_t cpu_id);
 
 /// 把当前工作线程绑定到指定 NUMA 节点
-zlstack_error_t zlstack_set_numa_node(uint32_t node_id);
+zlstack_error_t zstack_set_numa_node(uint32_t node_id);
 
 /// 运行时调整最大连接数（v1: 只能缩小不能放大）
 /// 返回调整后的实际值
-uint32_t zlstack_set_max_connections(uint32_t max_conns);
+uint32_t zstack_set_max_connections(uint32_t max_conns);
 
 /// 运行时调整关闭超时（毫秒）
-uint32_t zlstack_set_close_timeout(uint32_t timeout_ms);
+uint32_t zstack_set_close_timeout(uint32_t timeout_ms);
 
 /// 运行时调整轮询超时默认值（毫秒）
-uint32_t zlstack_set_poll_timeout(int32_t timeout_ms);
+uint32_t zstack_set_poll_timeout(int32_t timeout_ms);
 
 /* ============================================================================
  * Threading Model (v1 Contract)
  *
- * 1. zlstack_engine_create / zlstack_engine_destroy:
+ * 1. zstack_engine_create / zstack_engine_destroy:
  *    - 单线程调用，进程内只能创建 1 个 engine
  *    - create 必须在任何其他 API 之前调用
  *    - destroy 必须在所有连接/监听器关闭后调用
  *
- * 2. zlstack_poll / zlstack_poll_one / zlstack_poll_on:
+ * 2. zstack_poll / zstack_poll_one / zstack_poll_on:
  *    - 单线程调用（事件循环主线程）
  *    - 同一时刻只能有一个线程在调用 poll 类函数
  *    - 返回的事件结构（zlstack_event_t）生命周期到下次 poll 调用为止
- *      若需长期保存事件 data 指针，必须在事件有效期内 zlstack_buf_release
+ *      若需长期保存事件 data 指针，必须在事件有效期内 zstack_buf_release
  *      之外，**自行 memcpy**
  *
- * 3. zlstack_send / zlstack_recv / zlstack_close:
- *    - 多线程安全（per-handle 内部锁）
- *    - 不同 handle 可在不同线程并发操作
- *    - 同一 handle 的 send/recv/close 调用由实现保证互斥
+ * 3. 同步 send/recv/close 入口:
+ *    - v1 provider 不导出 zlstack_send/zlstack_recv/zlstack_close 符号
+ *    - embedded provider 的发送路径是 SHM TX ring（ipc.zig），接收路径是
+ *      RX sub-ring；client provider 提供 zstack_send_commit / zstack_recv_zerocopy
+ *      与 zlstack_* 门面别名（见 zlstack-sdk/include/zlstack.h）
  *
- * 4. zlstack_buf_release:
+ * 4. zstack_buf_release:
  *    - 任何线程可调用
  *    - 必须精确调用 1 次（per-handle），多调用 = 内存损坏
  *    - 调用后 handle 立即失效，再使用 = 未定义行为
  *
  * 5. zlstack_set_*:
- *    - zlstack_set_log_level / zlstack_set_logger: 多线程安全
+ *    - zstack_set_log_level / zstack_set_logger: 多线程安全
  *    - 其他 set_*: 单线程调用
  *
  * 6. 句柄（handle）跨线程传递：
- *    - 一旦 handle 通过 zlstack_* API 返回给用户，用户可任意线程使用
+ *    - 一旦 handle 通过 zstack_* API 返回给用户，用户可任意线程使用
  *    - 但 release/close 必须由拥有该 handle 的线程或显式同步后调用
  *
  * 7. 回调重入（Callback reentrancy）：
- *    - 用户注册的回调（zlstack_shutdown_cb_t / zlstack_log_cb_t）内**禁止**
+ *    - 用户注册的回调（zstack_shutdown_cb_t / zstack_log_cb_t）内**禁止**
  *      调用会调用回调本身的 API（避免重入死锁）
- *    - 回调内可调用非回调 API（如 zlstack_buf_release / zlstack_set_*）
+ *    - 回调内可调用非回调 API（如 zstack_buf_release / zstack_set_*）
  *
  * 违反以上契约 = 未定义行为。
  * ============================================================================ */
@@ -627,12 +636,12 @@ uint32_t zlstack_set_poll_timeout(int32_t timeout_ms);
  * 1. 事件中的 data 指针：
  *    - 来源：ZLSTACK_EVENT_RECV_READY / ZLSTACK_EVENT_UDP_RECV_READY
  *    - 指向 zlstack 内部 buffer（UMEM/PacketBuf），用户**只读**
- *    - 生命周期：到下次 zlstack_poll 调用为止
- *    - 延长生命周期：必须在事件有效期内 memcpy 出去，或调用 zlstack_buf_release
+ *    - 生命周期：到下次 zstack_poll 调用为止
+ *    - 延长生命周期：必须在事件有效期内 memcpy 出去，或调用 zstack_buf_release
  *      之外的"快照"机制（v1 不提供）
  *
  * 2. 用户提供的 send 缓冲区：
- *    - 调用 zlstack_send 后，用户**不能**立即 free/mutate
+ *    - 通过 zstack_send_commit 提交后，用户**不能**立即 free/mutate 非借租切片
  *    - v1 实现是 memcpy，所以同步返回后即可释放
  *    - v2 计划支持 zero-copy send，届时此规则会变化
  *
@@ -652,20 +661,21 @@ uint32_t zlstack_set_poll_timeout(int32_t timeout_ms);
 /* ============================================================================
  * Buffer Ownership (v1 Contract)
  *
- * 1. zlstack_recv 返回的 buffer 由 zlstack 内部拥有
+ * 1. 零拷贝接收（zstack_recv_zerocopy）产出的 buffer 由协议栈内部拥有
  * 2. 用户**不能** free 它，不能在 data 指针之外写入
- * 3. 用户**必须**调用 zlstack_buf_release 归还（per-buffer 精确 1 次）
+ * 3. 用户**必须**调用 zstack_buf_release 归还（per-buffer 精确 1 次）
  * 4. v1 不支持 zero-copy send（调用方提供的 buffer 总是被 memcpy）
- * 5. recv 返回的 data 指针生命周期到 zlstack_buf_release 为止
- * 6. zlstack_buf_release 之后 handle 立即失效
- * 7. 多线程访问同一 buffer 必须 zlstack_buf_release 之后才可释放所有权
+ * 5. recv 返回的 data 指针生命周期到 zstack_buf_release 为止
+ * 6. zstack_buf_release 之后 handle 立即失效
+ * 7. 多线程访问同一 buffer 必须 zstack_buf_release 之后才可释放所有权
  *
- * 推荐用法（典型）：
- *   zlstack_event_t ev;
- *   zlstack_poll_one(100, &ev);
+ * 推荐用法（典型，事件经 SHM completion ring 交付）：
+ *   zstack_poll_one(100);                         // 驱动一轮事件循环
+ *   // 从 completion ring 取出 zlstack_event_t（嵌入式 provider 经 ipc 环，
+ *   // client provider 经 zstack_poller/门面接口，见 zlstack.h）
  *   if (ev.event_type == ZLSTACK_EVENT_RECV_READY) {
- *       process(ev.data, ev.data_len);   // 只读处理
- *       zlstack_buf_release((void*)ev.data);  // 归还
+ *       process(ev.data, ev.data_len);            // 只读处理
+ *       zstack_buf_release((void*)ev.data);       // 归还 handle
  *   }
  * ============================================================================ */
 
@@ -677,7 +687,8 @@ uint32_t zlstack_set_poll_timeout(int32_t timeout_ms);
  * 3. ZLSTACK_ERROR_BAD_FD 通常意味着句柄已关闭：调用方应丢弃句柄
  * 4. ZLSTACK_ERROR_BACKEND_UNAVAILABLE：尝试备用 backend 或退化为 fallback
  * 5. 实现**不**在错误时修改任何 out_* 参数（除被显式定义为"已写入"的情况）
- * 6. 错误描述：使用 zlstack_strerror(err)（在 zlstack.h 中提供）
+ * 6. 错误描述：v1 provider 未导出 strerror 符号；调用方应基于本头文件的
+ *    ZLSTACK_ERROR_* 枚举自行映射描述文本
  * ============================================================================ */
 
 /* ============================================================================
@@ -690,7 +701,7 @@ uint32_t zlstack_set_poll_timeout(int32_t timeout_ms);
  * 5. 添加新 API（不影响旧符号）= minor version bump（v1.1）
  * 6. 文档/注释修改 = patch version bump（v1.0.1）
  *
- * 当前版本：v1.0.0（来源：build.zig.zon）
+ * 当前版本：0.1.0（与 build.zig.zon 同步；zl_abi_version() 返回同一值）
  * ============================================================================ */
 
 /* ============================================================================
