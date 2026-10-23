@@ -15,25 +15,26 @@ pub const BufFlags = struct {
 };
 
 /// 64 位全局租约 ID (Lease ID) 编码与解码
-///   bits 48-63: shard_id   (16 bits)
-///   bits 32-47: worker_id  (16 bits)
+///   bits 48-63: generation (15 bits + 高位保护) — 槽位每次借出自增，归还时
+///               校验一致，消灭“晚到的重复归还在槽位复用后误消费新租约”的 ABA
+///   bits 32-47: worker_id  (16 bits；SDK 端复用为 0xFFFF 未跟踪哨兵)
 ///   bits  0-31: slot_index (32 bits)
 pub const LeaseId = struct {
-    pub const SHARD_SHIFT: u6 = 48;
+    pub const GEN_SHIFT: u6 = 48;
     pub const WORKER_SHIFT: u6 = 32;
     pub const SLOT_MASK: u64 = 0xFFFFFFFF;
 
-    pub inline fn encode(shard_id: u16, worker_id: u16, slot_index: u32) u64 {
-        const s = @as(u64, shard_id) << SHARD_SHIFT;
+    pub inline fn encode(generation: u16, worker_id: u16, slot_index: u32) u64 {
+        const s = @as(u64, generation) << GEN_SHIFT;
         const w = @as(u64, worker_id) << WORKER_SHIFT;
         const idx = @as(u64, slot_index) & SLOT_MASK;
         const id = s | w | idx;
-        // 保证非 0（若是 slot 0 且 shard/worker 均为 0，置保留最高位保护）
+        // 保证非 0（若是 slot 0 且 worker/generation 均为 0，置保留最高位保护）
         return if (id == 0) (@as(u64, 1) << 63) else id;
     }
 
-    pub inline fn getShardId(id: u64) u16 {
-        return @intCast((id >> SHARD_SHIFT) & 0x7FFF); // 掩去最高位保护 bit
+    pub inline fn getGeneration(id: u64) u16 {
+        return @intCast((id >> GEN_SHIFT) & 0x7FFF); // 掩去最高位保护 bit
     }
 
     pub inline fn getWorkerId(id: u64) u16 {
@@ -111,6 +112,8 @@ pub const LeaseEntry = extern struct {
     state: u8,
     pad0: [3]u8 = [_]u8{0} ** 3,
     borrowed_timestamp_ns: i64,
+    /// 兼作 generation 存储：本槽位历史借出代数（u16 截断），归还路径不清零，
+    /// 下次借出 +1；lease_id 内嵌该值供归还时校验，消灭槽位复用 ABA。
     reserved: u64 = 0,
 };
 
@@ -166,7 +169,9 @@ pub const LeaseTracker = struct {
         return .{};
     }
 
-    /// 借出注册（并发安全：同一 slot 恰好一个借出者成功）
+    /// 借出注册（并发安全：同一 slot 恰好一个借出者成功）。
+    /// 成功返回本代 generation（1 起，每次复用槽位 +1），供调用方编入
+    /// lease_id；失败返回 null。
     pub fn markBorrowed(
         self: *LeaseTracker,
         slot_index: u32,
@@ -174,22 +179,26 @@ pub const LeaseTracker = struct {
         pid: i32,
         state: LeaseState,
         now_ns: i64,
-    ) bool {
-        if (slot_index >= MAX_LEASES) return false;
+    ) ?u16 {
+        if (slot_index >= MAX_LEASES) return null;
         self.guard.lock();
         defer self.guard.unlock();
         const entry = &self.entries[slot_index];
-        if (entry.state != @intFromEnum(LeaseState.free)) return false;
+        if (entry.state != @intFromEnum(LeaseState.free)) return null;
 
+        // generation 限制在 15 位（bit63 为 lease_id==0 保护位，getGeneration 会掩掉）
+        const gen: u16 = (@as(u16, @truncate(entry.reserved +% 1))) & 0x7FFF;
         entry.conn_id = conn_id;
         entry.borrowed_pid = pid;
         entry.borrowed_timestamp_ns = now_ns;
         entry.state = @intFromEnum(state);
+        entry.reserved = gen;
         _ = self.active_count.fetchAdd(1, .monotonic);
-        return true;
+        return gen;
     }
 
     /// 归还注销（与 reclaim 并发时恰好一个成功，count 不会双减）
+    /// 注意：保留 entry.reserved（generation 历史）供下次借出自增。
     pub fn markReturned(self: *LeaseTracker, slot_index: u32) bool {
         if (slot_index >= MAX_LEASES) return false;
         self.guard.lock();
@@ -205,16 +214,35 @@ pub const LeaseTracker = struct {
         return true;
     }
 
-    /// 条件归还：仅当槽位处于借出状态且归属指定 conn_id 时才注销。
-    /// conn_id == 0 表示跳过归属检查（等价于 markReturned）。
-    /// 用于 SDK 发送提交路径：原子消费租约，防止同一 lease 双提交、
-    /// 伪造 lease_id 或跨连接冒用他人租约（P0 数据面收口）。
-    pub fn markReturnedFor(self: *LeaseTracker, slot_index: u32, conn_id: u64) bool {
+    /// 代次校验归还：仅当槽位借出中且 generation 与归还者持有的 lease_id 一致
+    /// 才注销。消灭 ABA：旧 lease_id 的迟到双归还会误消费槽位复用后的新租约。
+    pub fn markReturnedG(self: *LeaseTracker, slot_index: u32, generation: u16) bool {
         if (slot_index >= MAX_LEASES) return false;
         self.guard.lock();
         defer self.guard.unlock();
         const entry = &self.entries[slot_index];
         if (entry.state == @intFromEnum(LeaseState.free)) return false;
+        if (@as(u16, @truncate(entry.reserved)) != generation) return false;
+
+        entry.state = @intFromEnum(LeaseState.free);
+        entry.conn_id = 0;
+        entry.borrowed_pid = 0;
+        entry.borrowed_timestamp_ns = 0;
+        _ = self.active_count.fetchSub(1, .monotonic);
+        return true;
+    }
+
+    /// 条件归还：仅当槽位处于借出状态、generation 匹配且归属指定 conn_id 时才
+    /// 注销。conn_id == 0 表示跳过归属检查。
+    /// 用于 SDK 发送提交路径：原子消费租约，防止同一 lease 双提交、
+    /// 伪造 lease_id、跨连接冒用或槽位复用后的旧代消费（P0 数据面收口）。
+    pub fn markReturnedFor(self: *LeaseTracker, slot_index: u32, conn_id: u64, generation: u16) bool {
+        if (slot_index >= MAX_LEASES) return false;
+        self.guard.lock();
+        defer self.guard.unlock();
+        const entry = &self.entries[slot_index];
+        if (entry.state == @intFromEnum(LeaseState.free)) return false;
+        if (@as(u16, @truncate(entry.reserved)) != generation) return false;
         if (conn_id != 0 and entry.conn_id != conn_id) return false;
 
         entry.state = @intFromEnum(LeaseState.free);
@@ -271,13 +299,13 @@ pub const LeaseTracker = struct {
 // ============================================================================
 
 test "LeaseId encode and decode roundtrip" {
-    const shard: u16 = 3;
+    const gen: u16 = 3;
     const worker: u16 = 7;
     const slot: u32 = 12345;
 
-    const id = LeaseId.encode(shard, worker, slot);
+    const id = LeaseId.encode(gen, worker, slot);
     try std.testing.expect(LeaseId.isValid(id));
-    try std.testing.expectEqual(shard, LeaseId.getShardId(id));
+    try std.testing.expectEqual(gen, LeaseId.getGeneration(id));
     try std.testing.expectEqual(worker, LeaseId.getWorkerId(id));
     try std.testing.expectEqual(slot, LeaseId.getSlotIndex(id));
 }
@@ -285,7 +313,7 @@ test "LeaseId encode and decode roundtrip" {
 test "LeaseId zero protection" {
     const id = LeaseId.encode(0, 0, 0);
     try std.testing.expect(LeaseId.isValid(id));
-    try std.testing.expectEqual(@as(u16, 0), LeaseId.getShardId(id));
+    try std.testing.expectEqual(@as(u16, 0), LeaseId.getGeneration(id));
     try std.testing.expectEqual(@as(u16, 0), LeaseId.getWorkerId(id));
     try std.testing.expectEqual(@as(u32, 0), LeaseId.getSlotIndex(id));
 }
@@ -295,12 +323,12 @@ test "LeaseTracker borrow, return and reclaim flow" {
     try std.testing.expectEqual(@as(usize, 0), tracker.active_count.load(.monotonic));
 
     // Borrow 2 slots for PID 1001
-    try std.testing.expect(tracker.markBorrowed(10, 0x1234, 1001, .lent_rx, 1_000_000));
-    try std.testing.expect(tracker.markBorrowed(20, 0x1234, 1001, .lent_tx, 1_000_000));
+    try std.testing.expectEqual(@as(u16, 1), tracker.markBorrowed(10, 0x1234, 1001, .lent_rx, 1_000_000).?);
+    try std.testing.expectEqual(@as(u16, 1), tracker.markBorrowed(20, 0x1234, 1001, .lent_tx, 1_000_000).?);
     try std.testing.expectEqual(@as(usize, 2), tracker.active_count.load(.monotonic));
 
     // Cannot double borrow
-    try std.testing.expect(!tracker.markBorrowed(10, 0x5678, 1002, .lent_rx, 2_000_000));
+    try std.testing.expect(tracker.markBorrowed(10, 0x5678, 1002, .lent_rx, 2_000_000) == null);
 
     // Return slot 10 normally
     try std.testing.expect(tracker.markReturned(10));
@@ -321,27 +349,50 @@ const BorrowCtx = struct {
     successes: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 
     fn run(self: *BorrowCtx) void {
-        if (self.tracker.markBorrowed(self.slot, 0xAA00, self.pid, .lent_rx, 1_000_000)) {
+        if (self.tracker.markBorrowed(self.slot, 0xAA00, self.pid, .lent_rx, 1_000_000) != null) {
             _ = self.successes.fetchAdd(1, .monotonic);
         }
     }
 };
 
-test "LeaseTracker markReturnedFor enforces conn ownership" {
+test "LeaseTracker markReturnedFor enforces conn ownership and generation" {
     var tracker = LeaseTracker.init();
-    try std.testing.expect(tracker.markBorrowed(31, 0x1111, 300, .lent_tx, 1_000_000));
+    const gen1 = tracker.markBorrowed(31, 0x1111, 300, .lent_tx, 1_000_000).?;
 
     // 跨连接冒用：conn 不匹配必须拒绝，且租约仍在
-    try std.testing.expect(!tracker.markReturnedFor(31, 0x2222));
+    try std.testing.expect(!tracker.markReturnedFor(31, 0x2222, gen1));
     try std.testing.expectEqual(@as(usize, 1), tracker.active_count.load(.monotonic));
 
+    // 旧代 generation 必须拒绝（槽位复用 ABA 防护）
+    try std.testing.expect(!tracker.markReturnedFor(31, 0x1111, gen1 +% 1));
+
     // 归属者成功消费；重复消费必须失败（双提交防护）
-    try std.testing.expect(tracker.markReturnedFor(31, 0x1111));
-    try std.testing.expect(!tracker.markReturnedFor(31, 0x1111));
+    try std.testing.expect(tracker.markReturnedFor(31, 0x1111, gen1));
+    try std.testing.expect(!tracker.markReturnedFor(31, 0x1111, gen1));
     try std.testing.expectEqual(@as(usize, 0), tracker.active_count.load(.monotonic));
 
     // 未注册的 slot（伪造租约）直接拒绝
-    try std.testing.expect(!tracker.markReturnedFor(32, 0x1111));
+    try std.testing.expect(!tracker.markReturnedFor(32, 0x1111, 1));
+}
+
+test "LeaseTracker generation rejects stale release after slot reuse" {
+    var tracker = LeaseTracker.init();
+    const gen1 = tracker.markBorrowed(41, 0xAAAA, 400, .lent_rx, 1_000_000).?;
+    try std.testing.expect(tracker.markReturnedG(41, gen1));
+
+    // 槽位复用：新借出 generation 递增
+    const gen2 = tracker.markBorrowed(41, 0xBBBB, 401, .lent_rx, 2_000_000).?;
+    try std.testing.expectEqual(@as(u16, gen1 + 1), gen2);
+
+    // 旧 lease_id 的迟到重复归还不能误消费新租约
+    try std.testing.expect(!tracker.markReturnedG(41, gen1));
+    try std.testing.expectEqual(@as(usize, 1), tracker.active_count.load(.monotonic));
+
+    // 当代归还成功
+    try std.testing.expect(tracker.markReturnedG(41, gen2));
+    try std.testing.expectEqual(@as(usize, 0), tracker.active_count.load(.monotonic));
+    // 对空闲槽的任意代归还均拒绝
+    try std.testing.expect(!tracker.markReturnedG(41, gen2));
 }
 
 test "LeaseTracker concurrent borrow on one slot is exclusive" {
@@ -383,7 +434,7 @@ const TerminatorCtx = struct {
 
 test "LeaseTracker return vs reclaim race terminates exactly once" {
     var tracker = LeaseTracker.init();
-    try std.testing.expect(tracker.markBorrowed(9, 0xBB00, 200, .lent_tx, 1_000_000));
+    try std.testing.expect(tracker.markBorrowed(9, 0xBB00, 200, .lent_tx, 1_000_000) != null);
 
     var a = TerminatorCtx{ .tracker = &tracker, .slot = 9, .pid = 200, .use_reclaim = false };
     var b = TerminatorCtx{ .tracker = &tracker, .slot = 9, .pid = 200, .use_reclaim = true };
