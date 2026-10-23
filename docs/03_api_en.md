@@ -32,7 +32,7 @@ accept_ready=1, recv_ready=2, send_ready=3, closed=4, err=5, connected=6, udp_re
 
 ### 1.4 Event (64 bytes)
 
-Fields (offset): event_type(c_int,0), reserved_0(u32,4), conn_id(u64,8), data_len(u64,16), data(?*const u8,24), reserved[8](u32,32).
+Fields (offset): event_type(c_int,0), listener_id_lo32(u32,4), conn_id(u64,8), data_len(u64,16), data(?*const u8,24), reserved[8](u32,32).
 
 ### 1.5 Config (56 bytes)
 

@@ -28,7 +28,7 @@ pub const EventType = enum(c_int) {
 /// C ABI 兼容事件结构
 /// 布局（必须与 zstack_abi.h 中 zlstack_event_t 完全一致）：
 ///   u32 event_type
-///   u32 reserved_0 (padding for alignment)
+///   u32 listener_id_lo32 (listener 路由子字段)
 ///   u64 conn_id
 ///   u64 data_len
 ///   u64 data (pointer)
@@ -36,12 +36,24 @@ pub const EventType = enum(c_int) {
 /// 总计 8 + 8 + 8 + 8 + 32 = 64 bytes
 pub const Event = extern struct {
     event_type: EventType,
-    reserved_0: u32 = 0,
+    /// listener 路由：交付新连接的 accept_ready 事件携带 listener_id 低 32 位
+    /// （多 listener 场景供消费者路由新连接）；空 accept 通知与其余事件为 0。
+    listener_id_lo32: u32 = 0,
     conn_id: u64,
     data_len: u64,
     data: ?*const u8,
     reserved: [8]u32 = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
 };
+
+test "Event listener routing field contract" {
+    var ev = Event{ .event_type = .accept_ready, .conn_id = 5, .data_len = 0, .data = null };
+    try testing.expectEqual(@as(u32, 0), ev.listener_id_lo32);
+    ev.listener_id_lo32 = 0x1234_5678;
+    try testing.expectEqual(@as(u32, 0x1234_5678), ev.listener_id_lo32);
+    // 布局不变：路由字段仍在对齐 padding 位置（offset 4）
+    try testing.expectEqual(@as(usize, 4), @offsetOf(Event, "listener_id_lo32"));
+    try testing.expectEqual(@as(usize, 64), @sizeOf(Event));
+}
 
 test "Event is extern struct (C ABI compatible)" {
     // Zig 0.16 的 extern struct 遵循 C 对齐规则（size = align of largest field）

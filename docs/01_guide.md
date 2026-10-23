@@ -141,7 +141,7 @@ zlstack-abi 使用语义化版本 `MAJOR.MINOR.PATCH`：
 | 字段 | 类型 | 偏移 | 大小 |
 |------|------|:---:|:---:|
 | `event_type` | `c_int` | 0 | 4 |
-| `reserved_0` | `u32` | 4 | 4 |
+| `listener_id_lo32` | `u32` | 4 | 4 |
 | `conn_id` | `u64` | 8 | 8 |
 | `data_len` | `u64` | 16 | 8 |
 | `data` | `?*const u8` | 24 | 8 |

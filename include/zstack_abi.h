@@ -131,12 +131,13 @@ typedef uint64_t zlstack_udp_t;        /* UDP 句柄 */
  * Event Type & Structure
  *
  * 事件结构布局（sizeof = 64）：
- *   uint32_t event_type        @ offset 0
- *   uint32_t reserved_0        @ offset 4  (padding for 8-byte alignment)
- *   uint64_t conn_id           @ offset 8
- *   uint64_t data_len          @ offset 16
- *   uint8_t* data              @ offset 24 (pointer, 8 bytes)
- *   uint32_t reserved[8]       @ offset 32 (32 bytes，未来 append)
+ *   uint32_t event_type         @ offset 0
+ *   uint32_t listener_id_lo32   @ offset 4  (交付新连接的 ACCEPT_READY 携带
+ *                                             listener_id 低 32 位；其余事件为 0)
+ *   uint64_t conn_id            @ offset 8
+ *   uint64_t data_len           @ offset 16
+ *   uint8_t* data               @ offset 24 (pointer, 8 bytes)
+ *   uint32_t reserved[8]        @ offset 32 (32 bytes，未来 append)
  * ============================================================================ */
 
 typedef enum {
@@ -152,7 +153,8 @@ typedef enum {
 
 typedef struct {
     zlstack_event_type_t event_type;   /* 事件类型 */
-    uint32_t reserved_0;              /* padding，保留 */
+    uint32_t listener_id_lo32;        /* listener 路由：交付新连接的 ACCEPT_READY 事件为
+                                         listener_id 低 32 位；空 accept 通知与其余事件为 0 */
     zlstack_conn_t conn_id;            /* 关联的连接 ID 或监听器 ID */
     uint64_t data_len;                /* 数据长度（部分事件携带数据） */
     const uint8_t* data;              /* 数据指针（可能为 NULL） */

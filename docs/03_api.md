@@ -87,7 +87,7 @@ pub const EventType = enum(c_int) {
 ```zig
 pub const Event = extern struct {
     event_type: EventType,
-    reserved_0: u32,
+    listener_id_lo32: u32,
     conn_id: Handle,
     data_len: u64,
     data: ?*const u8,
@@ -98,7 +98,7 @@ pub const Event = extern struct {
 ```c
 typedef struct {
     zlstack_event_type_t event_type;
-    uint32_t reserved_0;
+    uint32_t listener_id_lo32;
     zlstack_conn_t conn_id;
     uint64_t data_len;
     const uint8_t *data;

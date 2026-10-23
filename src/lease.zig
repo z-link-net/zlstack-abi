@@ -205,6 +205,26 @@ pub const LeaseTracker = struct {
         return true;
     }
 
+    /// 条件归还：仅当槽位处于借出状态且归属指定 conn_id 时才注销。
+    /// conn_id == 0 表示跳过归属检查（等价于 markReturned）。
+    /// 用于 SDK 发送提交路径：原子消费租约，防止同一 lease 双提交、
+    /// 伪造 lease_id 或跨连接冒用他人租约（P0 数据面收口）。
+    pub fn markReturnedFor(self: *LeaseTracker, slot_index: u32, conn_id: u64) bool {
+        if (slot_index >= MAX_LEASES) return false;
+        self.guard.lock();
+        defer self.guard.unlock();
+        const entry = &self.entries[slot_index];
+        if (entry.state == @intFromEnum(LeaseState.free)) return false;
+        if (conn_id != 0 and entry.conn_id != conn_id) return false;
+
+        entry.state = @intFromEnum(LeaseState.free);
+        entry.conn_id = 0;
+        entry.borrowed_pid = 0;
+        entry.borrowed_timestamp_ns = 0;
+        _ = self.active_count.fetchSub(1, .monotonic);
+        return true;
+    }
+
     /// 孤儿槽位回收器：根据 PID 回收所有未归还槽位
     pub fn reclaimOrphansByPid(self: *LeaseTracker, pid: i32, out_reclaimed_slots: []u32) usize {
         var count: usize = 0;
@@ -306,6 +326,23 @@ const BorrowCtx = struct {
         }
     }
 };
+
+test "LeaseTracker markReturnedFor enforces conn ownership" {
+    var tracker = LeaseTracker.init();
+    try std.testing.expect(tracker.markBorrowed(31, 0x1111, 300, .lent_tx, 1_000_000));
+
+    // 跨连接冒用：conn 不匹配必须拒绝，且租约仍在
+    try std.testing.expect(!tracker.markReturnedFor(31, 0x2222));
+    try std.testing.expectEqual(@as(usize, 1), tracker.active_count.load(.monotonic));
+
+    // 归属者成功消费；重复消费必须失败（双提交防护）
+    try std.testing.expect(tracker.markReturnedFor(31, 0x1111));
+    try std.testing.expect(!tracker.markReturnedFor(31, 0x1111));
+    try std.testing.expectEqual(@as(usize, 0), tracker.active_count.load(.monotonic));
+
+    // 未注册的 slot（伪造租约）直接拒绝
+    try std.testing.expect(!tracker.markReturnedFor(32, 0x1111));
+}
 
 test "LeaseTracker concurrent borrow on one slot is exclusive" {
     var tracker = LeaseTracker.init();

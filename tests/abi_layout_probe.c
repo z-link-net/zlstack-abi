@@ -11,7 +11,7 @@ extern int64_t zl_abi_probe_value(uint32_t index);
 
 static const struct { const char *name; int64_t value; } checks[] = {
     TYPE(zlstack_event_t),
-    FIELD(zlstack_event_t, event_type), FIELD(zlstack_event_t, reserved_0),
+    FIELD(zlstack_event_t, event_type), FIELD(zlstack_event_t, listener_id_lo32),
     FIELD(zlstack_event_t, conn_id), FIELD(zlstack_event_t, data_len),
     FIELD(zlstack_event_t, data), FIELD(zlstack_event_t, reserved),
     TYPE(zstack_ipc_header_t),
