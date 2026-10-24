@@ -75,29 +75,6 @@ comptime {
     if (@sizeOf(ZlstackBuf) != 32) @compileError("ZlstackBuf must be exactly 32 bytes");
 }
 
-/// 事件类型枚举（与 include/zlstack.h 完全对齐）
-pub const ZlstackEvType = enum(u32) {
-    accept_ready = 1,
-    recv_ready = 2,
-    send_ready = 3,
-    closed = 4,
-    err = 5,
-};
-
-/// 历史事件通知结构（已废弃：请统一使用 src/event.zig 中的 64 字节 Event 契约）
-/// 严格 32 字节对齐，保留以向后兼容内部遗留组件
-pub const ZlstackEvent = extern struct {
-    event_type: u32,
-    available_bytes: u32,
-    handle: u64,
-    user_data: ?*anyopaque,
-    reserved: u64 = 0,
-};
-
-comptime {
-    if (@sizeOf(ZlstackEvent) != 32) @compileError("ZlstackEvent must be exactly 32 bytes");
-}
-
 /// 租约状态机
 pub const LeaseState = enum(u8) {
     free = 0,
@@ -431,6 +408,57 @@ const TerminatorCtx = struct {
 
     const MAX_SLOTS: usize = 16;
 };
+
+const AbaDriver = struct {
+    tracker: *LeaseTracker,
+    history: []std.atomic.Value(u16),
+    rounds: usize,
+    stale_replays_accepted: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+
+    /// 合法借用者：每轮 borrow 后公布代次，随即当代归还（槽位快速复用）
+    fn runBorrower(self: *AbaDriver) void {
+        for (0..self.rounds) |i| {
+            const conn: u64 = 0xC000 + @as(u64, i);
+            const pid: i32 = 500 + @as(i32, @intCast(i));
+            const gen = self.tracker.markBorrowed(51, conn, pid, .lent_rx, @as(i64, @intCast(i))) orelse return;
+            self.history[i].store(gen, .release);
+            _ = self.tracker.markReturnedG(51, gen);
+        }
+    }
+
+    /// 迟到归还者：仅重放“确认已被更新一代覆盖”的旧 lease（观察 i+2 轮
+    /// 已借出才重放第 i 代），此时旧代消费必须全部被拒。
+    fn runStaleReplayer(self: *AbaDriver) void {
+        var i: usize = 0;
+        while (i + 2 < self.rounds) : (i += 1) {
+            while (self.history[i + 2].load(.acquire) == 0) std.atomic.spinLoopHint();
+            const stale_gen = self.history[i].load(.acquire);
+            if (self.tracker.markReturnedG(51, stale_gen)) {
+                _ = self.stale_replays_accepted.fetchAdd(1, .monotonic);
+            }
+        }
+    }
+};
+
+test "LeaseTracker threaded stale-generation replay never consumes live leases" {
+    var tracker = LeaseTracker.init();
+    const rounds: usize = 512;
+    var raw_history: [rounds]std.atomic.Value(u16) =
+        [_]std.atomic.Value(u16){std.atomic.Value(u16).init(0)} ** rounds;
+
+    var driver = AbaDriver{ .tracker = &tracker, .history = &raw_history, .rounds = rounds };
+    const ta = try std.Thread.spawn(.{}, AbaDriver.runBorrower, .{&driver});
+    const tb = try std.Thread.spawn(.{}, AbaDriver.runStaleReplayer, .{&driver});
+    ta.join();
+    tb.join();
+
+    // E3 回归：真并发下旧代重放必须被 generation 校验全部拒绝，
+    // 不得误消费借用者的当代租约或把 active_count 减到负偏。
+    try std.testing.expectEqual(@as(u32, 0), driver.stale_replays_accepted.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 0), tracker.active_count.load(.monotonic));
+    // 任何历史代次对空闲槽均无效
+    try std.testing.expect(!tracker.markReturnedG(51, 1));
+}
 
 test "LeaseTracker return vs reclaim race terminates exactly once" {
     var tracker = LeaseTracker.init();

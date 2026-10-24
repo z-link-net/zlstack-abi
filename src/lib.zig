@@ -79,10 +79,10 @@ pub const zl_abi_version = metadata.zl_abi_version;
 pub const zl_capabilities = metadata.zl_capabilities;
 pub const zl_capabilities_set_override = metadata.zl_capabilities_set_override;
 
-// 阶段二新增：零拷贝租约与缓冲区类型
+// 阶段二新增：零拷贝租约与缓冲区类型（32 字节遗留 ZlstackEvent 已删除：
+// 事件契约唯一真相源为 src/event.zig 的 64 字节 Event，事件空间 1-8）
 pub const LeaseId = lease.LeaseId;
 pub const ZlstackBuf = lease.ZlstackBuf;
-pub const ZlstackEvent = lease.ZlstackEvent;
 pub const LeaseTracker = lease.LeaseTracker;
 
 test "lib re-exports all v1 types" {
@@ -97,7 +97,6 @@ test "lib re-exports all v1 types" {
     _ = PacketDesc;
     _ = PacketFlags;
     _ = ZlstackBuf;
-    _ = ZlstackEvent;
     _ = LeaseTracker;
     _ = @import("shm_pool.zig");
     _ = @import("ipc.zig");
