@@ -130,8 +130,12 @@ const SlotMutex = struct {
 /// 台账 F08 的 daemon/app 所有权设计裁决。
 pub const LeaseTracker = struct {
     const MAX_LEASES: usize = 65536;
-    /// 保护 entries 槽位“检查+写入”临界区（进程内，不影响任何 ABI 布局）
-    guard: SlotMutex = .{},
+    /// 分片锁：单锁会把每收发的 borrow/return 全部串行化，是高并发伸缩性硬伤。
+    /// 按槽位连续分块切 256 片（每片 256 槽），不同 worker/slot 落在不同片可并行；
+    /// 同一槽的所有操作恒落同一片，保持 TOCTOU 互斥。仅进程内，不影响 ABI 布局。
+    const SHARDS: usize = 256;
+    const SLOTS_PER_SHARD: usize = MAX_LEASES / SHARDS;
+    guards: [SHARDS]SlotMutex = [_]SlotMutex{.{}} ** SHARDS,
     entries: [MAX_LEASES]LeaseEntry = [_]LeaseEntry{.{
         .conn_id = 0,
         .borrowed_pid = 0,
@@ -158,8 +162,9 @@ pub const LeaseTracker = struct {
         now_ns: i64,
     ) ?u16 {
         if (slot_index >= MAX_LEASES) return null;
-        self.guard.lock();
-        defer self.guard.unlock();
+        const g = &self.guards[slot_index / SLOTS_PER_SHARD];
+        g.lock();
+        defer g.unlock();
         const entry = &self.entries[slot_index];
         if (entry.state != @intFromEnum(LeaseState.free)) return null;
 
@@ -178,8 +183,9 @@ pub const LeaseTracker = struct {
     /// 注意：保留 entry.reserved（generation 历史）供下次借出自增。
     pub fn markReturned(self: *LeaseTracker, slot_index: u32) bool {
         if (slot_index >= MAX_LEASES) return false;
-        self.guard.lock();
-        defer self.guard.unlock();
+        const g = &self.guards[slot_index / SLOTS_PER_SHARD];
+        g.lock();
+        defer g.unlock();
         const entry = &self.entries[slot_index];
         if (entry.state == @intFromEnum(LeaseState.free)) return false;
 
@@ -195,8 +201,9 @@ pub const LeaseTracker = struct {
     /// 才注销。消灭 ABA：旧 lease_id 的迟到双归还会误消费槽位复用后的新租约。
     pub fn markReturnedG(self: *LeaseTracker, slot_index: u32, generation: u16) bool {
         if (slot_index >= MAX_LEASES) return false;
-        self.guard.lock();
-        defer self.guard.unlock();
+        const g = &self.guards[slot_index / SLOTS_PER_SHARD];
+        g.lock();
+        defer g.unlock();
         const entry = &self.entries[slot_index];
         if (entry.state == @intFromEnum(LeaseState.free)) return false;
         if (@as(u16, @truncate(entry.reserved)) != generation) return false;
@@ -215,8 +222,9 @@ pub const LeaseTracker = struct {
     /// 伪造 lease_id、跨连接冒用或槽位复用后的旧代消费（P0 数据面收口）。
     pub fn markReturnedFor(self: *LeaseTracker, slot_index: u32, conn_id: u64, generation: u16) bool {
         if (slot_index >= MAX_LEASES) return false;
-        self.guard.lock();
-        defer self.guard.unlock();
+        const g = &self.guards[slot_index / SLOTS_PER_SHARD];
+        g.lock();
+        defer g.unlock();
         const entry = &self.entries[slot_index];
         if (entry.state == @intFromEnum(LeaseState.free)) return false;
         if (@as(u16, @truncate(entry.reserved)) != generation) return false;
@@ -230,42 +238,52 @@ pub const LeaseTracker = struct {
         return true;
     }
 
-    /// 孤儿槽位回收器：根据 PID 回收所有未归还槽位
+    /// 孤儿槽位回收器：根据 PID 回收所有未归还槽位（逐片加锁扫描，片间释放以提高并行度）
     pub fn reclaimOrphansByPid(self: *LeaseTracker, pid: i32, out_reclaimed_slots: []u32) usize {
         var count: usize = 0;
-        self.guard.lock();
-        defer self.guard.unlock();
-        for (self.entries[0..MAX_LEASES], 0..) |*entry, idx| {
-            if (entry.state != @intFromEnum(LeaseState.free) and entry.borrowed_pid == pid) {
-                if (count < out_reclaimed_slots.len) {
-                    out_reclaimed_slots[count] = @intCast(idx);
-                    count += 1;
+        for (0..SHARDS) |s| {
+            const g = &self.guards[s];
+            g.lock();
+            const start = s * SLOTS_PER_SHARD;
+            const end = start + SLOTS_PER_SHARD;
+            for (self.entries[start..end], start..) |*entry, idx| {
+                if (entry.state != @intFromEnum(LeaseState.free) and entry.borrowed_pid == pid) {
+                    if (count < out_reclaimed_slots.len) {
+                        out_reclaimed_slots[count] = @intCast(idx);
+                        count += 1;
+                    }
+                    entry.state = @intFromEnum(LeaseState.free);
+                    entry.conn_id = 0;
+                    entry.borrowed_pid = 0;
+                    entry.borrowed_timestamp_ns = 0;
+                    _ = self.active_count.fetchSub(1, .monotonic);
                 }
-                entry.state = @intFromEnum(LeaseState.free);
-                entry.conn_id = 0;
-                entry.borrowed_pid = 0;
-                entry.borrowed_timestamp_ns = 0;
-                _ = self.active_count.fetchSub(1, .monotonic);
             }
+            g.unlock();
         }
         return count;
     }
 
     /// 检查超时租约（超过 timeout_ns 未归还）。
-    /// 加锁扫描避免与并发 borrow/return 交错时读到半更新 entry。
+    /// 逐片加锁扫描，避免与并发 borrow/return 交错时读到半更新 entry。
     pub fn findTimedOutLeases(self: *LeaseTracker, now_ns: i64, timeout_ns: i64, out_slots: []u32) usize {
         var count: usize = 0;
-        self.guard.lock();
-        defer self.guard.unlock();
-        for (self.entries[0..MAX_LEASES], 0..) |*entry, idx| {
-            if (entry.state != @intFromEnum(LeaseState.free)) {
-                if (now_ns - entry.borrowed_timestamp_ns > timeout_ns) {
-                    if (count < out_slots.len) {
-                        out_slots[count] = @intCast(idx);
-                        count += 1;
+        for (0..SHARDS) |s| {
+            const g = &self.guards[s];
+            g.lock();
+            const start = s * SLOTS_PER_SHARD;
+            const end = start + SLOTS_PER_SHARD;
+            for (self.entries[start..end], start..) |*entry, idx| {
+                if (entry.state != @intFromEnum(LeaseState.free)) {
+                    if (now_ns - entry.borrowed_timestamp_ns > timeout_ns) {
+                        if (count < out_slots.len) {
+                            out_slots[count] = @intCast(idx);
+                            count += 1;
+                        }
                     }
                 }
             }
+            g.unlock();
         }
         return count;
     }
