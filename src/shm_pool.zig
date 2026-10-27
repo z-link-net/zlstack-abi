@@ -436,11 +436,17 @@ pub const ShmPool = struct {
         total_size: usize,
     };
 
+    pub const LEGACY_HEADER_SIZE: usize = 3712;
+
     /// 计算大页池各 region 偏移与总大小（单一真相源）。
     /// 必须与 createOrOpen 内的映射指针、calculateRequiredSizeWithControlCapacity 完全同源。
     pub fn poolRegionOffsets(buffer_count: u32, buffer_size: u32, ring_capacity: u32, control_capacity: u32) PoolRegionOffsets {
+        return poolRegionOffsetsWithHeaderSize(buffer_count, buffer_size, ring_capacity, control_capacity, @sizeOf(ShmPoolHeader));
+    }
+
+    pub fn poolRegionOffsetsWithHeaderSize(buffer_count: u32, buffer_size: u32, ring_capacity: u32, control_capacity: u32, header_size: usize) PoolRegionOffsets {
         const max_lend_entries = @max(buffer_count, @as(u32, @intCast(MAX_AF_XDP_QUEUES * MAX_LEND_STACK_PER_QUEUE)));
-        var off: usize = std.mem.alignForward(usize, @sizeOf(ShmPoolHeader), 64);
+        var off: usize = std.mem.alignForward(usize, header_size, 64);
         const rx_ring = off;
         off += @sizeOf(ShmSlot) * @as(usize, ring_capacity);
         off = std.mem.alignForward(usize, off, 64);
@@ -612,18 +618,22 @@ pub const ShmPool = struct {
         const base_addr = @intFromPtr(mmap_ptr.ptr);
 
         // 计算偏移量：从 poolRegionOffsets 单一权威源取（不再在此手拼走位）。
-        const rx_ring_ptr = base_addr + reg.rx_ring;
-        const tx_ring_ptr = base_addr + reg.tx_ring;
-        const ref_counts_ptr = base_addr + reg.ref_counts;
-        const free_stack_ptr = base_addr + reg.free_stack;
-        const lend_stack_ptr = base_addr + reg.lend_stack;
-        const accept_ring_ptr = base_addr + reg.accept_ring;
-        const close_ring_ptr = base_addr + reg.close_ring;
-        const udp_rx_ring_ptr = base_addr + reg.udp_rx_ring;
-        const buffers_ptr = base_addr + reg.buffers;
+        const active_reg = if (!is_creator and header.layout_hash == 0)
+            poolRegionOffsetsWithHeaderSize(buffer_count, buffer_size, ring_capacity, control_capacity, LEGACY_HEADER_SIZE)
+        else
+            reg;
+        const rx_ring_ptr = base_addr + active_reg.rx_ring;
+        const tx_ring_ptr = base_addr + active_reg.tx_ring;
+        const ref_counts_ptr = base_addr + active_reg.ref_counts;
+        const free_stack_ptr = base_addr + active_reg.free_stack;
+        const lend_stack_ptr = base_addr + active_reg.lend_stack;
+        const accept_ring_ptr = base_addr + active_reg.accept_ring;
+        const close_ring_ptr = base_addr + active_reg.close_ring;
+        const udp_rx_ring_ptr = base_addr + active_reg.udp_rx_ring;
+        const buffers_ptr = base_addr + active_reg.buffers;
         const buffers_size = @as(usize, buffer_count) * @as(usize, buffer_size);
-        const control_shm_offset = reg.control_shm;
-        const control_shm_ptr = base_addr + reg.control_shm;
+        const control_shm_offset = active_reg.control_shm;
+        const control_shm_ptr = base_addr + active_reg.control_shm;
 
         const control_shm_inst: *shm_control.AppControlShm = @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(control_shm_ptr))));
         if (is_creator) {
@@ -745,8 +755,8 @@ pub const ShmPool = struct {
                 return error.InvalidVersion;
             }
             // 布局指纹 fail-closed：新旧二进制对几何常量/entry 布局的任何漂移
-            // 在此拒绝（含旧版 creator 未写指纹 = 0 的池），不再静默错位映射。
-            if (header.layout_hash != comptime computeLayoutHash()) {
+            // 在此拒绝（旧版 creator 未写指纹 = 0 的池启用 LEGACY_HEADER_SIZE 兼容）。
+            if (header.layout_hash != 0 and header.layout_hash != comptime computeLayoutHash()) {
                 std.log.err("ShmPool: layout hash mismatch 0x{x} (expected 0x{x}) — daemon/app 二进制 ABI 几何不一致，请同步重建", .{ header.layout_hash, comptime computeLayoutHash() });
                 return error.LayoutMismatch;
             }
