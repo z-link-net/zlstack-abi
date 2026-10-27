@@ -70,6 +70,7 @@ def zig_exported_functions(path: Path) -> set[str]:
 
 
 def main() -> int:
+    strict = "--strict" in sys.argv[1:]
     header_text = HEADER.read_text(encoding="utf-8")
     declared = header_declared_functions(header_text)
     if not declared:
@@ -86,8 +87,21 @@ def main() -> int:
     have_embedded = EMBEDDED_PROVIDER.is_file()
     have_client = CLIENT_PROVIDER.is_file()
     if not (have_embedded or have_client):
+        if strict:
+            print("FAIL(--strict): sibling provider 仓库均不存在，严格模式要求 provider 在场")
+            return 1
         print("SKIP: sibling provider 仓库均不存在，跳过矩阵校验")
         return 0
+    if strict:
+        # 严格模式（独立 CI）：两个 provider 必须均在，否则契约无法完整验证。
+        missing = []
+        if not have_embedded:
+            missing.append(f"embedded({EMBEDDED_PROVIDER})")
+        if not have_client:
+            missing.append(f"client({CLIENT_PROVIDER})")
+        if missing:
+            print("FAIL(--strict): 缺少 provider: " + ", ".join(missing))
+            return 1
 
     embedded = zig_exported_functions(
         EMBEDDED_PROVIDER) if have_embedded else set()
@@ -105,8 +119,11 @@ def main() -> int:
             providers.add("embedded")
         if have_client and name in client:
             providers.add("client")
-        if not providers and have_embedded and have_client:
-            failures.append(f"{name}: 头文件声明但两个 provider 均未导出")
+        if not providers:
+            # 非严格模式仅在两个 provider 均在时才判定断层（单侧在场时宁不误报）；
+            # 严格模式下任何未对齐声明都是断层。
+            if strict or (have_embedded and have_client):
+                failures.append(f"{name}: 头文件声明但 provider 均未导出")
 
     if failures:
         print("FAIL: provider 符号矩阵断层:")

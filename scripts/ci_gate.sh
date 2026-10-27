@@ -93,7 +93,8 @@ run_stage "boundary_audit" audit_boundary
 # 5. C 头文件自洽与编译期断言验证
 step "5. C 头文件自洽性独立编译验证"
 audit_header_standalone() {
-    zig cc -std=c11 -Wall -Wextra -Werror -Iinclude -x c -c -o /dev/null - << 'EOF'
+    # -o /dev/null：输入用 "-"（stdin）时 zig cc 默认会在 cwd 生成字面量名 "-.o" 残渣
+    zig cc -std=c11 -Wall -Wextra -Werror -Iinclude -o /dev/null -x c -c - << 'EOF'
 #include "zstack_abi.h"
 int main(void) { return 0; }
 EOF

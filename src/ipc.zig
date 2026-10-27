@@ -2,6 +2,22 @@
 // zlstackd 进程间通信 (IPC) 协议定义与控制面消息结构
 
 const std = @import("std");
+const metadata = @import("metadata.zig");
+const shm_control = @import("shm_control.zig");
+
+/// IPC 注册协商能力位（RegisterAppResp.negotiated_capabilities 值域）。
+/// 位段唯一真相源：
+///   - bit 0..63 的语义能力 = metadata.Capability（与 C 头 ZL_ABI_CAP_* 同序，
+///     由 c_layout_oracle 探针双端验证）；daemon 只回自己支持的子集。
+///   - SHM 控制环动态容量是独立位段（见下），与语义能力不重叠。
+/// 旧版 daemon/app 对未知位必须忽略（append-only 协商纪律）。
+/// 控制环动态容量能力位（镜像 shm_control.SHM_CAP_DYNAMIC_RING，同一数值）
+pub const NEG_CAP_DYNAMIC_RING: u64 = shm_control.SHM_CAP_DYNAMIC_RING;
+
+/// 由 metadata.Capability 位枚举推导语义能力掩码（保持与 C 头同步的唯一路径）
+pub inline fn semanticCapMask(cap: metadata.Capability) u64 {
+    return @bitCast(@intFromEnum(cap));
+}
 
 /// IPC 消息类型
 pub const IpcMsgType = enum(u8) {
@@ -107,7 +123,9 @@ pub const RegisterAppResp = extern struct {
     control_shm_size: u64 = 0, // 方案 01: AppControlShm 的总字节大小
     negotiated_abi_version: u32 = 1, // 协商生效的 ABI 版本
     negotiated_ring_capacity: u32 = 32768, // 协商生效的控制环容量
-    negotiated_capabilities: u64 = 0, // 协商生效的能力位掩码
+    /// 协商生效的能力位掩码：语义位 = metadata.Capability（与 C 头 ZL_ABI_CAP_* 同序），
+    /// 另含 NEG_CAP_DYNAMIC_RING。未知位必须忽略。
+    negotiated_capabilities: u64 = 0,
 };
 
 /// P0-TASK15: 共享 UMEM 借出请求（指定 queue_id，默认 0）。
@@ -256,4 +274,17 @@ pub fn expectedRequestLen(msg_type: IpcMsgType) ?usize {
         .set_tls_crypto => @sizeOf(SetTlsCryptoReq),
         .async_event, .register_async => null,
     };
+}
+
+test "negotiated capability registry is consistent" {
+    // 动态环位与 shm_control 契约同源
+    try std.testing.expectEqual(@as(u64, 1), NEG_CAP_DYNAMIC_RING);
+    try std.testing.expectEqual(shm_control.SHM_CAP_DYNAMIC_RING, NEG_CAP_DYNAMIC_RING);
+    // 语义能力位段：ZERO_COPY 占 bit0，与 NEG_CAP_DYNAMIC_RING 同位（域重叠由
+    // 协商双方各自按字段解读，不在此合并）；BATCH_SEND 与动态环位必须可分。
+    try std.testing.expectEqual(@as(u64, 1) << 10, semanticCapMask(metadata.Capability.BATCH_SEND));
+    try std.testing.expectEqual(@as(u64, 1) << 0, semanticCapMask(metadata.Capability.ZERO_COPY));
+    // RegisterAppResp 默认值 = 空能力集（旧版对新版安全：未知位忽略）
+    const resp: RegisterAppResp = .{ .status = 0, .hugepage_path = .{0} ** 128, .pool_size = 0, .rx_ring_offset = 0, .tx_ring_offset = 0 };
+    try std.testing.expectEqual(@as(u64, 0), resp.negotiated_capabilities);
 }

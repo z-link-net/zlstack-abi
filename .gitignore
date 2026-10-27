@@ -6,4 +6,7 @@ zig-*
 *.o
 *.a
 *.so
+# zig cc 参数拼接错误可能生成字面量 "-.o" 残渣文件
+-.o
+artifacts/
 .DS_Store

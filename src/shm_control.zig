@@ -56,6 +56,11 @@ pub const AppControlShm = extern struct {
     pub const RING_CAPACITY: u32 = 32768;
     pub const RING_MASK: u32 = RING_CAPACITY - 1;
 
+    /// 历史固定的 Accept 区头部长度：游标/状态字/协商元数据区之后、
+    /// accept_entries 之前保留 256 字节对齐垫（既有池映射布局，永不改）。
+    /// 字段增删改变化会破坏该值，由下方 comptime 断言集拦截。
+    pub const ACCEPT_PAD_HEADER_SIZE: usize = 576;
+
     // ------------------------------------------------------------------------
     // Accept SPSC 环控制游标：Worker Shard (单生产者) -> App (单消费者)
     // ------------------------------------------------------------------------
@@ -94,7 +99,7 @@ pub const AppControlShm = extern struct {
 
     /// 计算给定容量下 AppControlShm 所需的完整内存字节数
     pub fn calculateTotalSize(capacity: u32) usize {
-        const header_size: usize = 576;
+        const header_size: usize = ACCEPT_PAD_HEADER_SIZE;
         const accept_size = @as(usize, capacity) * @sizeOf(AppAcceptEntry);
         const close_size = @as(usize, capacity) * @sizeOf(AppCloseEntry);
         return std.mem.alignForward(usize, header_size + accept_size + close_size, 64);
@@ -148,10 +153,14 @@ pub const AppControlShm = extern struct {
     }
 
     /// 获取 Close 槽位首地址指针 (支持 v2 动态偏移寻址)
+    /// v1 静态布局下 close_entries 紧跟 accept_entries；v2 动态容量时按运行时
+    /// ring_capacity 重算偏移（两者必须与 calculateTotalSize 同源，否则几何静默错位）。
     pub inline fn getCloseEntries(self: *AppControlShm) [*]AppCloseEntry {
         if (self.magic == SHM_MAGIC and self.abi_version >= SHM_ABI_VERSION_2) {
-            const base: [*]u8 = @ptrCast(self);
-            const offset = 576 + @as(usize, self.ring_capacity) * @sizeOf(AppAcceptEntry);
+            // 动态容量必须是 2 的幂（调用方创建时已校验）：保证 accept 区长度与
+            // 头部 576 都是 64 的倍数，重算偏移后对齐不变。
+            const offset = ACCEPT_PAD_HEADER_SIZE + @as(usize, self.ring_capacity) * @sizeOf(AppAcceptEntry);
+            const base: [*]u8 = @ptrCast(@alignCast(self));
             return @ptrCast(@alignCast(base + offset));
         }
         return @ptrCast(&self.close_entries);
@@ -293,3 +302,35 @@ pub const AppControlShm = extern struct {
         return to_pop;
     }
 };
+
+// 布局防漂移：硬编码的 ACCEPT_PAD_HEADER_SIZE 必须与实际字段布局一致。
+// 前导字段任何增删/重排都会改变游标区绝对偏移或 accept_entries 落点，
+// 这里编译期锁定已命名字段偏移，并用派生等式锚定 entries 区入口；
+// 运行时另见 shm_control_test.zig 的 entries 绝对偏移断言。
+comptime {
+    if (@offsetOf(AppControlShm, "accept_write_index") != 0) @compileError("AppControlShm.accept_write_index offset drifted");
+    if (@offsetOf(AppControlShm, "accept_read_index") != 64) @compileError("AppControlShm.accept_read_index offset drifted");
+    if (@offsetOf(AppControlShm, "accept_drop_count") != 128) @compileError("AppControlShm.accept_drop_count offset drifted");
+    if (@offsetOf(AppControlShm, "close_write_index") != 192) @compileError("AppControlShm.close_write_index offset drifted");
+    if (@offsetOf(AppControlShm, "close_read_index") != 256) @compileError("AppControlShm.close_read_index offset drifted");
+    if (@offsetOf(AppControlShm, "close_drop_count") != 320) @compileError("AppControlShm.close_drop_count offset drifted");
+    if (@offsetOf(AppControlShm, "app_sleeping_count") != 384) @compileError("AppControlShm.app_sleeping_count offset drifted");
+    if (@offsetOf(AppControlShm, "daemon_sleeping_flags") != 448) @compileError("AppControlShm.daemon_sleeping_flags offset drifted");
+    if (@offsetOf(AppControlShm, "magic") != 512) @compileError("AppControlShm.magic offset drifted");
+    if (@offsetOf(AppControlShm, "abi_version") != 516) @compileError("AppControlShm.abi_version offset drifted");
+    if (@offsetOf(AppControlShm, "capabilities") != 520) @compileError("AppControlShm.capabilities offset drifted");
+    if (@offsetOf(AppControlShm, "ring_capacity") != 528) @compileError("AppControlShm.ring_capacity offset drifted");
+    if (@offsetOf(AppControlShm, "ring_mask") != 532) @compileError("AppControlShm.ring_mask offset drifted");
+    if (@offsetOf(AppControlShm, "reserved") != 536) @compileError("AppControlShm.reserved offset drifted");
+
+    // entries 区锚点（extern 布局下剩余字节全部属于两个数组，按声明顺序排列）：
+    //   size = header(576) + accept(RING_CAPACITY*128) + close(RING_CAPACITY*32)
+    // 任一前导字段/entry 类型变化都会使该等式失败。
+    if (@sizeOf(AppControlShm) != AppControlShm.ACCEPT_PAD_HEADER_SIZE +
+        @as(usize, AppControlShm.RING_CAPACITY) * (@sizeOf(AppAcceptEntry) + @sizeOf(AppCloseEntry))) {
+        @compileError("AppControlShm entries anchor drifted from ACCEPT_PAD_HEADER_SIZE");
+    }
+    // ACCEPT_PAD_HEADER_SIZE 必须为 64 的倍数（v2 动态偏移重算依赖）
+    if (AppControlShm.ACCEPT_PAD_HEADER_SIZE % 64 != 0) @compileError("ACCEPT_PAD_HEADER_SIZE must stay 64-byte aligned");
+    if (@sizeOf(AppAcceptEntry) % 64 != 0) @compileError("AppAcceptEntry must stay a multiple of 64 bytes");
+}

@@ -10,6 +10,7 @@ const net_addr = @import("net_addr.zig");
 const backend_desc = @import("backend_desc.zig");
 const tls_offload = @import("tls_offload.zig");
 const shm_control = @import("shm_control.zig");
+const shm_pool = @import("shm_pool.zig");
 
 const structs = .{
     event.Event,
@@ -82,6 +83,15 @@ const constants = .{
     @intFromEnum(capability.TCP_FAST_OPEN),
     @intFromEnum(capability.TCP_SACK),
     @intFromEnum(capability.BATCH_SEND),
+    // P3-ABI-2026-10 t13：SHM 池几何常量（与 zstack_abi.h ZLSTACK_* 宏逐项双端锁定）。
+    @as(i64, @intCast(shm_pool.MAX_SHM_SHARDS)),
+    @as(i64, @intCast(shm_pool.MAX_AF_XDP_QUEUES)),
+    @as(i64, @intCast(shm_pool.MAX_LEND_STACK_PER_QUEUE)),
+    @as(i64, shm_pool.LIFECYCLE_RING_CAPACITY),
+    @as(i64, shm_pool.DEFAULT_UDP_SUB_RING_CAPACITY),
+    @as(i64, shm_pool.INVALID_CHUNK_U32),
+    @as(i64, @intCast(shm_control.AppControlShm.ACCEPT_PAD_HEADER_SIZE)),
+    @as(i64, @intCast(lease.INVALID_LEASE_ID)),
 };
 const count = blk: {
     var n: usize = constants.len + 2 * primitives.len;

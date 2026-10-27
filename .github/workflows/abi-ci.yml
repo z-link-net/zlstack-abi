@@ -1,0 +1,87 @@
+name: abi-ci
+
+# zlstack-abi 独立门禁（fail-closed）。本仓库是被 zlstack / zlcore / zlstack-sdk
+# 三方消费的 ABI 契约层，必须在无外部依赖时也能独立裁决其布局/符号契约：
+#   1. 全量单元测试 + C/Zig 布局探针（含 SHM 几何常量双端锁定）
+#   2. 头文件自洽编译 + 依赖边界审计 + 本地 fail-closed 门禁（ci_gate.sh）
+#   3. Provider 符号矩阵 --strict（独立 job，需 sibling 在场）
+#
+# sibling 仓库缺失时矩阵检查降级为 SKIP（见 check_provider_matrix.py），故 standalone
+# job 不依赖外部；provider-matrix job 显式 checkout 三方后启用 --strict。
+
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: abi-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  standalone-gate:
+    name: Standalone gate (tests + probes + ci_gate)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout zlstack-abi
+        uses: actions/checkout@v4
+        with:
+          path: zlstack-abi
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libc6-dev clang llvm
+
+      - name: Unit/integration tests (Debug, fail-closed)
+        working-directory: zlstack-abi
+        run: zig build test
+
+      - name: C/Zig layout probes (test-abi-c)
+        working-directory: zlstack-abi
+        run: zig build test-abi-c
+
+      - name: Local fail-closed gate (ci_gate.sh)
+        working-directory: zlstack-abi
+        run: ./scripts/ci_gate.sh
+
+  provider-matrix:
+    name: Provider symbol matrix (--strict, siblings present)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      # 三方需落在同一父目录：脚本以 ABI_ROOT.parent 相对定位 sibling。
+      - name: Checkout zlstack-abi
+        uses: actions/checkout@v4
+        with:
+          path: zlstack-abi
+
+      - name: Checkout zlstack (embedded provider)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/zlstack
+          path: zlstack
+          token: ${{ secrets.WORKSPACE_PAT || github.token }}
+
+      - name: Checkout zlstack-sdk (client provider)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/zlstack-sdk
+          path: zlstack-sdk
+          token: ${{ secrets.WORKSPACE_PAT || github.token }}
+
+      - name: Provider matrix strict consistency
+        working-directory: zlstack-abi
+        run: python3 tests/check_provider_matrix.py --strict

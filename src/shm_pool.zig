@@ -114,12 +114,11 @@ pub const ShmPoolHeader = extern struct {
     // P0-TASK15 2026-09-09: 直接 UMEM 借出（Direct UMEM Chunk Lending）。
     // daemon 把一小批 UMEM chunk 借给 app：app 直接写入共享 UMEM 映射，
     // 通过 FLAG_LENT TX 描述符返回，daemon 零拷贝提交到 NIC。
-    // 借出块用 LIFO 栈管理（append-only ABI，追加在头部末尾）：
-    //   lend_free_head: 空闲借出 chunk 栈顶（栈内存于 umem 映射的 chunk 数据区，
-    //                    首个 u64 为 next 指针；INVALID_CHUNK_IDX 表示栈空）
+    // 借出块用 Treiber 栈管理（append-only ABI，追加在头部末尾）：
+    //   lend_free_head: 空闲借出 chunk 栈顶，(tag:u32, chunk:u32) 打包；
+    //                    chunk = INVALID_CHUNK_U32 表示栈空，tag 为防 ABA 版本号
     //   lend_chunk_base / lend_chunk_count: 借出区在 UMEM 中的 chunk 范围
-    //   lend_refs: 借出区起始处 u64 引用计数数组（每个 chunk 一个，
-    //              0=空闲, >0=在途/已借出；completion 后 fetchSub 到 0 归还栈）
+    //   栈 next 链接存于 SHM 内 lend_stack 区（每 chunk 一个 u32 槽位）
     lend_free_head: std.atomic.Value(u64) align(64),
     lend_chunk_base: u64 align(64),
     lend_chunk_count: u32,
@@ -163,6 +162,21 @@ pub const ShmPoolHeader = extern struct {
     session_lookup_misses: std.atomic.Value(u64) align(64),
     session_inserts: std.atomic.Value(u64) align(64),
     session_evictions: std.atomic.Value(u64) align(64),
+
+    /// P0-ABI-2026-10: 池布局指纹（append-only ABI）。creator 初始化时写入，
+    /// opener 不匹配即拒绝映射——旧版/新版二进制对关键几何常量
+    /// （分片数/环容量/entry 布局）的漂移在此 fail-closed，消灭静默错位。
+    /// 计算见 computeLayoutHash；0（旧版 creator 未写）同样拒绝（fail-closed）。
+    layout_hash: u64 align(64),
+    /// P1-ABI-2026-10: alloc_lock 持锁者身份（encodeLockHolder(pid, seq)；
+    /// 锁空闲时为 0）。supervisor 可据此判别持锁进程是否存活，定向救援。
+    alloc_lock_holder: std.atomic.Value(u64) align(64),
+    /// P1-ABI-2026-10: TX 批量预留者 pid（0=无在途批量预留）。生产者 CAS 预留
+    /// N 槽前置本进程 pid，逐槽发布后清零；崩溃留下的“已 claim 未发布”死槽
+    /// 由任意观察到停滞且确认 claimant 已死的进程惰性定稿（见 repairTxBatchClaimant）。
+    tx_batch_claimant: std.atomic.Value(u64) align(64),
+    /// 显式尾部对齐垫：头部固定 64 字节倍数，后续 append-only 字段从整行开始
+    _hdr_pad: [56]u8 = [_]u8{0} ** 56,
 };
 
 pub const LIFECYCLE_RING_CAPACITY: u32 = 65536;
@@ -197,6 +211,74 @@ pub const LendQueueGeometry = extern struct {
 /// P1-PERF 2026-09-08: 双端 need_wakeup 标志位。
 pub const SHM_FLAG_APP_SLEEPING: u32 = 1 << 0;
 pub const SHM_FLAG_DAEMON_SLEEPING: u32 = 1 << 1;
+
+/// P1-ABI-2026-10: alloc_lock 持锁者身份编码：高 32 位 pid（bitcast），低 32 位
+/// 为 creator 启动魔数（当前恒 0；保留供后续救援协议扩展）。0 = 无主/空闲。
+pub inline fn encodeLockHolder(pid: i32) u64 {
+    return @as(u64, @bitCast(@as(i64, pid))) << 32;
+}
+pub inline fn decodeLockHolderPid(holder: u64) ?i32 {
+    if (holder == 0) return null;
+    const hi: u32 = @truncate(holder >> 32);
+    return @bitCast(hi);
+}
+
+/// 进程存活探测（kill(pid,0)）：ESRCH=已死；EPERM 及其它=存活（保守）。
+/// pid<=0 视为无主。注意 PID 复用窗口内会保守判存活（不损坏数据，
+/// 极端场景需 supervisor 人工 breakStuck* 兜底）。
+pub fn processIsAlive(pid: i32) bool {
+    if (pid <= 0) return false;
+    // 绕过 SIG 枚举（signal 0 无对应成员）：直发 SYS_kill，等价 kill(pid, 0)。
+    const rc = std.os.linux.syscall2(.kill, @as(usize, @bitCast(@as(isize, pid))), 0);
+    const errno = std.os.linux.errno(rc);
+    return switch (errno) {
+        .SUCCESS, .PERM => true,
+        .SRCH => false,
+        else => true,
+    };
+}
+
+/// P0-ABI-2026-10: 池布局指纹（FNV-1a 64）。
+/// 折叠所有跨进程几何常量与关键类型布局；任何影响共享内存布局的
+/// 改动（含刻意 bump）必须同步 bump POOL_LAYOUT_VERSION。
+/// creator 写入 header.layout_hash，opener 拒绝不一致的池。
+pub const POOL_LAYOUT_VERSION: u64 = 1;
+
+fn hashFold(acc: *u64, val: u64) void {
+    acc.* ^= val;
+    acc.* *%= 0x100000001b3;
+}
+
+pub fn computeLayoutHash() u64 {
+    var h: u64 = 0xcbf29ce484222325;
+    hashFold(&h, POOL_LAYOUT_VERSION);
+    hashFold(&h, @as(u64, @intCast(MAX_SHM_SHARDS)));
+    hashFold(&h, @as(u64, @intCast(MAX_AF_XDP_QUEUES)));
+    hashFold(&h, @as(u64, @intCast(MAX_LEND_STACK_PER_QUEUE)));
+    hashFold(&h, @as(u64, LIFECYCLE_RING_CAPACITY));
+    hashFold(&h, @as(u64, DEFAULT_UDP_SUB_RING_CAPACITY));
+    hashFold(&h, @as(u64, @intCast(@sizeOf(ShmPoolHeader))));
+    hashFold(&h, @as(u64, @intCast(@alignOf(ShmPoolHeader))));
+    const layout_types = comptime [_]type{
+        ShmSlot, ShmSubRing, ShmUdpDesc, ShmDescriptor, ShmAcceptSlot, ShmCloseSlot,
+        LendQueueGeometry, ipc.ShmDescriptor, shm_control.AppControlShm,
+        shm_control.AppAcceptEntry, shm_control.AppCloseEntry,
+    };
+    inline for (layout_types) |T| {
+        hashFold(&h, @as(u64, @intCast(@sizeOf(T))));
+        hashFold(&h, @as(u64, @intCast(@alignOf(T))));
+        inline for (std.meta.fields(T)) |field| {
+            hashFold(&h, @as(u64, @intCast(@offsetOf(T, field.name))));
+        }
+    }
+    // 关键头部字段绝对偏移（region 布局的真相源）
+    hashFold(&h, @as(u64, @intCast(@offsetOf(ShmPoolHeader, "rx_write_index"))));
+    hashFold(&h, @as(u64, @intCast(@offsetOf(ShmPoolHeader, "alloc_lock"))));
+    hashFold(&h, @as(u64, @intCast(@offsetOf(ShmPoolHeader, "rx_sub_rings"))));
+    hashFold(&h, @as(u64, @intCast(@offsetOf(ShmPoolHeader, "udp_rx_sub_rings"))));
+    hashFold(&h, @as(u64, @intCast(@offsetOf(ShmPoolHeader, "lend_queues"))));
+    return h;
+}
 
 /// Phase 8 / Task 12.2: Lend Arbiter 发布的 TX 模式（ShmPoolHeader.lend_tx_mode 值域）。
 /// copy = SHM 拷贝通道（保守默认）；zero_copy = UMEM lend 直写通道。
@@ -296,6 +378,23 @@ pub const ShmPool = struct {
         }
 
         pub fn tryLock(self: SpinLock) bool {
+            return self.state.cmpxchgWeak(false, true, .acquire, .monotonic) == null;
+        }
+
+        /// 有界 tryLock：自旋+退避至多 max_spins 次，拿不到则返回 false。
+        /// 用于生产者投递路径：持锁者崩溃时不再无限热旋烧核，而是转化为背压
+        /// （调用方收到 false 自行 releaseBuffer 归还），与消费端 drain 的非阻塞
+        /// tryLock 对称。崩溃恢复的无条件清零仍由 supervisor 的 breakStuckShardLocks 兑底。
+        pub fn tryLockBounded(self: SpinLock, max_spins: usize) bool {
+            var spins: usize = 0;
+            while (spins < max_spins) : (spins += 1) {
+                if (self.state.cmpxchgWeak(false, true, .acquire, .monotonic) == null) return true;
+                if (spins < 1024) {
+                    std.atomic.spinLoopHint();
+                } else {
+                    std.Thread.yield() catch {};
+                }
+            }
             return self.state.cmpxchgWeak(false, true, .acquire, .monotonic) == null;
         }
 
@@ -513,6 +612,9 @@ pub const ShmPool = struct {
             header.magic = 0x5A4C5350;
             header.version = 1;
             header.pool_size = mapped_size;
+            header.layout_hash = computeLayoutHash();
+            header.alloc_lock_holder = std.atomic.Value(u64).init(0);
+            header.tx_batch_claimant = std.atomic.Value(u64).init(0);
             header.buffer_count = buffer_count;
             header.buffer_size = buffer_size;
             header.rx_write_index = std.atomic.Value(u64).init(0);
@@ -600,6 +702,12 @@ pub const ShmPool = struct {
                 std.log.err("ShmPool: version mismatch {} (expected 1)", .{header.version});
                 return error.InvalidVersion;
             }
+            // 布局指纹 fail-closed：新旧二进制对几何常量/entry 布局的任何漂移
+            // 在此拒绝（含旧版 creator 未写指纹 = 0 的池），不再静默错位映射。
+            if (header.layout_hash != comptime computeLayoutHash()) {
+                std.log.err("ShmPool: layout hash mismatch 0x{x} (expected 0x{x}) — daemon/app 二进制 ABI 几何不一致，请同步重建", .{ header.layout_hash, comptime computeLayoutHash() });
+                return error.LayoutMismatch;
+            }
             if (header.pool_size != mapped_size) {
                 std.log.err("ShmPool: pool_size mismatch {} (expected {})", .{ header.pool_size, mapped_size });
                 return error.SizeMismatch;
@@ -642,9 +750,24 @@ pub const ShmPool = struct {
         return SpinLock{ .state = &self.header.alloc_lock };
     }
 
+    /// P1-ABI-2026-10: alloc_lock 临界区进出记录/清除持锁者身份（pid）。
+    /// 身份仅作救援判别参考：unlock 先释锁后清身份，窗口内存量值可能是
+    /// 上一任持有者，supervisor 仅在 lock 位为 true 时消费它。
+    fn allocLockAcquire(self: *Self) void {
+        self.getLock().lock();
+        self.header.alloc_lock_holder.store(encodeLockHolder(std.c.getpid()), .release);
+    }
+
+    fn allocLockRelease(self: *Self) void {
+        self.getLock().unlock();
+        self.header.alloc_lock_holder.store(0, .monotonic);
+    }
+
     /// 获取内存池实时用量与水位线统计
     pub fn getStats(self: *const Self) ShmPoolStats {
         const total = self.header.buffer_count -| 1;
+        // free_stack_top 在 alloc_lock 临界区内被并发修改：saturating 减法
+        // 保证无符号瞬时不一致只低估不回绕（监控读侧不另加锁）。
         const free = self.header.free_stack_top;
         const used = total -| free;
         const ratio = if (total > 0) @as(f32, @floatFromInt(used)) / @as(f32, @floatFromInt(total)) else 0.0;
@@ -676,9 +799,8 @@ pub const ShmPool = struct {
 
     /// 支持三级水位线反压管制的 Buffer 分配
     pub fn allocBufferWithWatermark(self: *Self, allow_critical: bool) ?u32 {
-        const lock = self.getLock();
-        lock.lock();
-        defer lock.unlock();
+        self.allocLockAcquire();
+        defer self.allocLockRelease();
 
         if (self.header.free_stack_top == 0) return null;
 
@@ -717,9 +839,8 @@ pub const ShmPool = struct {
         const prev = self.ref_counts[buf_idx].fetchSub(1, .acq_rel);
         if (prev == 1) {
             // 引用计数归零，回收 Buffer
-            const lock = self.getLock();
-            lock.lock();
-            defer lock.unlock();
+            self.allocLockAcquire();
+            defer self.allocLockRelease();
 
             if (self.header.free_stack_top < self.header.buffer_count - 1) {
                 self.free_stack[self.header.free_stack_top] = buf_idx;
@@ -758,19 +879,35 @@ pub const ShmPool = struct {
 
     /// P2 崩溃恢复：强制释放 buffer 分配锁。
     ///
-    /// alloc_lock/push_lock 是跨进程 futex-less 自旋锁，无持有者身份与超时
-    /// 语义（完整持锁者死亡协议属整改台账 F08/R10，需 daemon+app 协同设计）。
-    /// 本函数是过渡期的 supervisor 专用逃生门：仅在**已确认持锁进程死亡且
-    /// 全池静止（quiescence）**后由 daemon 清收路径（Cascade Reaper）调用，
-    /// 与 resetLendPool 的“App 停止访问后才能调”约束同级别。任何其他时机
-    /// 调用都可能破坏正在进行的临界区，严禁在存活对端活跃时触碰。
-    pub fn breakStuckPoolLocks(self: *Self) void {
+    /// P1-ABI-2026-10 升级：alloc_lock_holder 现在记录持锁者 pid，本函数
+    /// 仅在「锁被持有且持锁者已确认死亡（或无主）」时清零；持锁者存活时
+    /// 为 no-op（返回 false），杜绝在存活临界区上盲踩。quiescence 约束
+    /// 不变：仅限 daemon 清收路径（Cascade Reaper）确认 App 已死后调用。
+    /// 返回 true = 已清零（或锁本就空闲）。
+    pub fn breakStuckPoolLocks(self: *Self) bool {
+        if (!self.header.alloc_lock.load(.acquire)) return true;
+        const holder = self.header.alloc_lock_holder.load(.acquire);
+        if (decodeLockHolderPid(holder)) |pid| {
+            if (processIsAlive(pid)) {
+                std.log.err("ShmPool: breakStuckPoolLocks refused — holder pid {} alive", .{pid});
+                return false;
+            }
+        }
+        self.header.alloc_lock_holder.store(0, .release);
         self.header.alloc_lock.store(false, .release);
+        return true;
+    }
+
+    /// 持锁者存活状态查询：锁空闲返回 null；被持有返回 pid（可能为 0=无主旧池）。
+    pub fn poolLockHolderPid(self: *Self) ?i32 {
+        if (!self.header.alloc_lock.load(.acquire)) return null;
+        return decodeLockHolderPid(self.header.alloc_lock_holder.load(.acquire));
     }
 
     /// P2 崩溃恢复：强制释放所有 RX/UDP Sub-Ring 的 push_lock/drain_lock。
     /// 调用约束与 breakStuckPoolLocks 相同（仅限 supervisor + quiescence）。
-    /// 锁位重置不触碰 write/read index，因此不会丢/重描述符；已持锁但宿主
+    /// 注：ShmSubRing 为既有跨进程布局，锁字无持锁者身份位（扩展需布局
+    /// bump，由 layout_hash 管辖），故仍保留无条件清零语义；已持锁但宿主
     /// 已死的写入最多留下一个未发布的 slot（sequence 模式下单消费者只读到
     /// 最后发布位，不会读到半成品）。
     pub fn breakStuckShardLocks(self: *Self) void {
@@ -848,7 +985,9 @@ pub const ShmPool = struct {
         // P2: 复用 SpinLock 的有界自旋 + yield 退避，持锁者崩溃时不再 100% 热旋
         //（崩溃恢复见 breakStuckShardLocks，仅限 supervisor 调用）
         const push_guard = SpinLock{ .state = &ring.push_lock };
-        push_guard.lock();
+        // P2-ABI-2026-10 t10：有界 tryLock——持锁者（并发写者）崩溃时不再无限热旋，
+        // 超时返回 false 转化为背压；调用方必须 releaseBuffer 归还（同 commit 失败语义）。
+        if (!push_guard.tryLockBounded(4096)) return false;
         defer push_guard.unlock();
 
         const w = ring.write_index.load(.monotonic);
@@ -894,7 +1033,22 @@ pub const ShmPool = struct {
 
             const diff = w -% r;
             if (diff > sub_cap) {
-                // 环指针异常（溢出或下溢），重置消除 2^64 假死
+                // 环指针异常（溢出或下溢），重置消除 2^64 假死。
+                // 丢弃 [r,w) 待处理描述符前先归还其 SHM buffer，否则永久泄漏：
+                // 物理环仅 sub_cap 槽位，至多回收 sub_cap 个；跳过 refcount==0
+                // 的陈旧/已释放槽，避免重复归还破坏 free stack。
+                const to_recover: usize = @intCast(@min(diff, @as(u64, sub_cap)));
+                var ri: usize = 0;
+                while (ri < to_recover) : (ri += 1) {
+                    const sidx = s * sub_cap + ((r + ri) & sub_mask);
+                    const buf_idx = self.rx_ring[sidx].desc.buf_index;
+                    if (buf_idx != 0 and buf_idx < self.header.buffer_count and
+                        self.ref_counts[buf_idx].load(.acquire) > 0)
+                    {
+                        self.releaseBuffer(buf_idx);
+                    }
+                }
+                std.log.warn("ShmPool: drain shard {} index anomaly diff={} — released up to {} leaked buffers", .{ s, diff, to_recover });
                 sub_ring.read_index.store(w, .release);
                 continue;
             }
@@ -967,7 +1121,8 @@ pub const ShmPool = struct {
 
         // P2: 复用 SpinLock 退避语义（同 rxPushShard），崩溃恢复见 breakStuckShardLocks
         const push_guard = SpinLock{ .state = &ring.push_lock };
-        push_guard.lock();
+        // P2-ABI-2026-10 t10：同 rxPushShard——有界 tryLock，崩溃时转背压返回 false。
+        if (!push_guard.tryLockBounded(4096)) return false;
         defer push_guard.unlock();
 
         const w = ring.write_index.load(.monotonic);
@@ -1051,9 +1206,8 @@ pub const ShmPool = struct {
     /// 批量申请空闲 Buffer（单次获取自旋锁，批量出栈）
     pub fn allocBufferBatch(self: *Self, out_indices: []u32, allow_critical: bool) usize {
         if (out_indices.len == 0) return 0;
-        const lock = self.getLock();
-        lock.lock();
-        defer lock.unlock();
+        self.allocLockAcquire();
+        defer self.allocLockRelease();
 
         if (self.header.free_stack_top == 0) return 0;
 
@@ -1089,30 +1243,28 @@ pub const ShmPool = struct {
                 to_free[free_count] = buf_idx;
                 free_count += 1;
                 if (free_count == to_free.len) {
-                    const lock = self.getLock();
-                    lock.lock();
+                    self.allocLockAcquire();
                     for (to_free[0..free_count]) |idx| {
                         if (self.header.free_stack_top < self.header.buffer_count - 1) {
                             self.free_stack[self.header.free_stack_top] = idx;
                             self.header.free_stack_top += 1;
                         }
                     }
-                    lock.unlock();
+                    self.allocLockRelease();
                     free_count = 0;
                 }
             }
         }
 
         if (free_count > 0) {
-            const lock = self.getLock();
-            lock.lock();
+            self.allocLockAcquire();
             for (to_free[0..free_count]) |idx| {
                 if (self.header.free_stack_top < self.header.buffer_count - 1) {
                     self.free_stack[self.header.free_stack_top] = idx;
                     self.header.free_stack_top += 1;
                 }
             }
-            lock.unlock();
+            self.allocLockRelease();
         }
     }
 
@@ -1176,7 +1328,12 @@ pub const ShmPool = struct {
                 continue;
             }
 
-            // 单次原子 CAS 预留 to_push 个连续槽位
+            // 单次原子 CAS 预留 to_push 个连续槽位。
+            // P1-ABI-2026-10：CAS 前记录本进程 pid 为批量预留者。TX 环为 MPSC
+            // （多生产者线程同属一个 App 进程），单 pid 字段即可归属预留区间。
+            // 若发布过程中进程崩溃，消费端在停滞点观察到 claimant 已死即可
+            // 惰性定稿死槽（见 repairTxBatchClaimant），消除永久冻结窗口。
+            self.header.tx_batch_claimant.store(encodeLockHolder(std.c.getpid()), .release);
             if (self.header.tx_write_index.cmpxchgWeak(w, w + to_push, .acq_rel, .acquire) == null) {
                 var i: u32 = 0;
                 while (i < to_push) : (i += 1) {
@@ -1200,6 +1357,48 @@ pub const ShmPool = struct {
                 return to_push;
             }
             // 抢占失败重试
+        }
+    }
+
+    /// P1-ABI-2026-10：崩溃冻结窗口惰性定稿。
+    /// 消费端观察到「队列非空但队首槽位未就绪」时调用：若 tx_batch_claimant
+    /// 记录的生产者进程已确认死亡，则把 tx_write_index 回退到最后一个连续就绪
+    /// 位置（截断未发布的死槽尾），使队列恢复可消费；崩溃者已分配但未发布的
+    /// buffer 由 Cascade Reaper 单独回收，本函数只消除冻结窗口、不动数据。
+    /// claimant 存活（正常在途发布）或无在途预留时为 no-op。多线程同进程生产者
+    /// 共享同一 pid，故写端发布成功后不清零 claimant（清零会误伤并发在途批次），
+    /// 仅在此处定稿后清零。返回 true = 已执行回退定稿。
+    pub fn repairTxBatchClaimant(self: *Self) bool {
+        const mask = self.header.ring_mask;
+        const cap = self.header.ring_capacity;
+        while (true) {
+            const claimant = self.header.tx_batch_claimant.load(.acquire);
+            const pid = decodeLockHolderPid(claimant) orelse return false; // 无在途预留
+            if (processIsAlive(pid)) return false; // claimant 存活：正常在途，不可动
+            const r = self.header.tx_read_index.load(.acquire);
+            const w = self.header.tx_write_index.load(.monotonic);
+            if (r == w) { // 已被消费/本就空：仅清 claimant
+                _ = self.header.tx_batch_claimant.cmpxchgWeak(claimant, 0, .release, .acquire);
+                return false;
+            }
+            // 统计从读游标起的连续就绪前缀
+            const avail = w -% r;
+            const to_check: u32 = @intCast(@min(avail, @as(u64, cap)));
+            var ready: u32 = 0;
+            while (ready < to_check) : (ready += 1) {
+                const pos = r + ready;
+                const slot = &self.tx_ring[pos & mask];
+                if (slot.sequence.load(.acquire) != pos + 1) break;
+            }
+            const new_w = r +% ready;
+            if (new_w == w) return false; // 全部就绪（可能刚发布完），无需回退
+            // CAS 回退：若失败说明有并发推进写游标（claimant 实际存活或在发布），重试。
+            if (self.header.tx_write_index.cmpxchgWeak(w, new_w, .acq_rel, .acquire) != null) {
+                continue;
+            }
+            _ = self.header.tx_batch_claimant.cmpxchgWeak(claimant, 0, .release, .acquire);
+            std.log.warn("ShmPool: repaired tx freeze window — trimmed write_index {} -> {} (dead claimant pid {})", .{ w, new_w, pid });
+            return true;
         }
     }
 
@@ -1234,6 +1433,7 @@ pub const ShmPool = struct {
         if (out_descs.len == 0) return 0;
         const mask = self.header.ring_mask;
         const cap = self.header.ring_capacity;
+        var repair_attempted = false;
 
         while (true) {
             const r = self.header.tx_read_index.load(.monotonic);
@@ -1251,7 +1451,15 @@ pub const ShmPool = struct {
                 if (slot.sequence.load(.acquire) != pos + 1) break;
             }
 
-            if (ready_count == 0) return 0;
+            if (ready_count == 0) {
+                // 停滞症状：available>0 但队首未就绪。惰性尝试定稿崩溃遗留的
+                // 死槽尾（仅一次，避免本调用内循环）；定稿成功则重试消费就绪前缀。
+                if (!repair_attempted) {
+                    repair_attempted = true;
+                    if (self.repairTxBatchClaimant()) continue;
+                }
+                return 0;
+            }
 
             // 单次 CAS 推进读指针
             if (self.header.tx_read_index.cmpxchgWeak(r, r + ready_count, .acq_rel, .acquire) == null) {

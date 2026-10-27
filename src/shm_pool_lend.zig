@@ -71,9 +71,21 @@ pub fn lendReturnChunkForQueue(self: *ShmPool, queue_id: u32, chunk_idx: u64) vo
     const q_geom = &self.header.lend_queues[queue_id];
     if (chunk_idx >= q_geom.chunk_base + q_geom.chunk_count) return;
     if (chunk_idx < q_geom.chunk_base) return;
+    // P2-ABI-2026-10 t11：双重归还防护（O(1)，不扫栈）。
+    // 不变式：free_count 不可能超过物理块总数。若已满仍归还，必为重复归还：
+    // 强行入栈会使 lend_stack[slot] 回指链上已有节点形成自环（pop 后无限循环）。
+    if (q_geom.free_count.load(.acquire) >= q_geom.chunk_count) {
+        std.log.warn("ShmPool: double-return chunk {} on queue {} rejected (free_count already at capacity {})", .{ chunk_idx, queue_id, q_geom.chunk_count });
+        return;
+    }
     while (true) {
         const head = q_geom.free_head.load(.acquire);
         const unpacked = unpackHead(head);
+        // 栈顶即待归还块：重复归还，再入栈将令 slot 自引用（2 节点自环）。幂等丢弃。
+        if (unpacked.chunk == @as(u32, @intCast(chunk_idx))) {
+            std.log.warn("ShmPool: double-return of top chunk {} on queue {} ignored (idempotent)", .{ chunk_idx, queue_id });
+            return;
+        }
         const slot = @as(usize, queue_id) * MAX_LEND_STACK_PER_QUEUE + @as(usize, @intCast(chunk_idx - q_geom.chunk_base));
         if (slot < self.lend_stack.len) self.lend_stack[slot] = unpacked.chunk;
         const new_head = packHead(unpacked.tag +% 1, @as(u32, @intCast(chunk_idx)));
@@ -92,6 +104,11 @@ pub fn lendReturnChunk(self: *ShmPool, chunk_idx: u64) void {
     while (true) {
         const head = self.header.lend_free_head.load(.acquire);
         const unpacked = unpackHead(head);
+        // P2-ABI-2026-10 t11：栈顶即待归还块→重复归还，再入栈会自引用成环。幂等丢弃。
+        if (unpacked.chunk == @as(u32, @intCast(chunk_idx))) {
+            std.log.warn("ShmPool: double-return of top chunk {} ignored (idempotent)", .{chunk_idx});
+            return;
+        }
         const slot = @as(usize, @intCast(chunk_idx - self.header.lend_chunk_base));
         if (slot < self.lend_stack.len) self.lend_stack[slot] = unpacked.chunk;
         const new_head = packHead(unpacked.tag +% 1, @as(u32, @intCast(chunk_idx)));
@@ -112,6 +129,9 @@ pub fn lendInitStackForQueue(self: *ShmPool, queue_id: u32) void {
         return;
     }
     q_geom.free_head.store(INVALID_LENT_CHUNK, .release);
+    // 重建前清零空闲计数：否则 lendReturnChunkForQueue 的“已满→拒绝双重归还”
+    // 预检会把整池重建误判为重复归还而全部丢弃（reaper 二次 reset 场景）。
+    q_geom.free_count.store(0, .release);
     var i: u32 = count;
     while (i > 0) {
         i -= 1;

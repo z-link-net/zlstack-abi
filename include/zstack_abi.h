@@ -244,6 +244,24 @@ typedef struct {
 typedef char zlstack_shm_desc_size_check[sizeof(zlstack_shm_desc_t) == 24 ? 1 : -1];
 
 /* ============================================================================
+ * SHM 池几何常量（跨进程共享内存布局的真相源，Zig<->C 双端校验）
+ *
+ * 对应 zlstack_abi.shm_pool / shm_control / lease 常量。由 c_layout_oracle
+ * 与 tests/abi_layout_probe.c 逐项交叉锁定：任一侧数值漂移即门禁红，
+ * 从源头消灭 daemon/app 二进制对几何常量的静默不一致。
+ * 修改任一值都需双端同步，并按 shm_pool.POOL_LAYOUT_VERSION 规则 bump。
+ * ============================================================================ */
+#define ZLSTACK_MAX_SHM_SHARDS                4U
+#define ZLSTACK_MAX_AF_XDP_QUEUES             4U
+#define ZLSTACK_MAX_LEND_STACK_PER_QUEUE      16384U
+#define ZLSTACK_LIFECYCLE_RING_CAPACITY       65536U
+#define ZLSTACK_DEFAULT_UDP_SUB_RING_CAPACITY 65536U
+#define ZLSTACK_INVALID_CHUNK_U32             4294967295U
+#define ZLSTACK_ACCEPT_PAD_HEADER_SIZE        576U
+#define ZLSTACK_INVALID_LEASE_ID              0ULL
+
+
+/* ============================================================================
  * Runtime Config
  *
  * 运行时配置结构（sizeof = 56）：

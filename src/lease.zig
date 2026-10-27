@@ -101,7 +101,10 @@ comptime {
 /// 进程内短临界区自旋锁（Zig 0.16 的 std.Io.Mutex 需要 Io 上下文，对
 /// 纳秒级临界区过重；std.Thread.Mutex 已不存在）。
 const SlotMutex = struct {
-    state: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    // state 强制 align(64)：使每个分片锁独占一条缓存行，消除相邻分片锁的
+    // false sharing（不同 worker 命中相邻片时不再互相抖动同一 line）。
+    state: std.atomic.Value(bool) align(64) = std.atomic.Value(bool).init(false),
+    _cache_pad: [63]u8 = [_]u8{0} ** 63,
 
     fn lock(self: *SlotMutex) void {
         var spins: usize = 0;
@@ -120,6 +123,12 @@ const SlotMutex = struct {
     }
 };
 
+comptime {
+    // 分片锁必须独占一条缓存行（64B），否则 [SHARDS]guards 相邻片仍共享 line，
+    // t7 的 false-sharing 修复失效。
+    if (@sizeOf(SlotMutex) != 64) @compileError("SlotMutex must occupy exactly one 64B cache line");
+}
+
 /// 租约跟踪表（用于在协议栈或 SDK 端跟踪活跃租约，支持超时熔断与孤儿回收）
 ///
 /// 线程安全（P2 修复，台账 F08 最小落地）：此前 markBorrowed 的
@@ -136,6 +145,10 @@ pub const LeaseTracker = struct {
     const SHARDS: usize = 256;
     const SLOTS_PER_SHARD: usize = MAX_LEASES / SHARDS;
     guards: [SHARDS]SlotMutex = [_]SlotMutex{.{}} ** SHARDS,
+    /// 每片在用租约计数（在对应片锁内维护）：reclaim/timeout 扫描前先查此值，
+    /// 空片直接跳过整段 256 槽线性扫描——租约稀疏时把 O(MAX_LEASES) 降为
+    /// O(非空片数)；读取仅在持锁后进行，无锁下不访问，故无需原子。
+    shard_live: [SHARDS]u32 = [_]u32{0} ** SHARDS,
     entries: [MAX_LEASES]LeaseEntry = [_]LeaseEntry{.{
         .conn_id = 0,
         .borrowed_pid = 0,
@@ -162,7 +175,8 @@ pub const LeaseTracker = struct {
         now_ns: i64,
     ) ?u16 {
         if (slot_index >= MAX_LEASES) return null;
-        const g = &self.guards[slot_index / SLOTS_PER_SHARD];
+        const s = slot_index / SLOTS_PER_SHARD;
+        const g = &self.guards[s];
         g.lock();
         defer g.unlock();
         const entry = &self.entries[slot_index];
@@ -175,15 +189,24 @@ pub const LeaseTracker = struct {
         entry.borrowed_timestamp_ns = now_ns;
         entry.state = @intFromEnum(state);
         entry.reserved = gen;
+        self.shard_live[s] += 1;
         _ = self.active_count.fetchAdd(1, .monotonic);
         return gen;
     }
 
     /// 归还注销（与 reclaim 并发时恰好一个成功，count 不会双减）
     /// 注意：保留 entry.reserved（generation 历史）供下次借出自增。
+    ///
+    /// P2-ABI-2026-10 语义收口：本函数为**强制释放**——不校验 generation 与
+    /// conn 归属，会释放槽位上“当前存在的任意租约”。仅适用于调用方确定独占
+    /// 槽位的拆除/回收路径（进程退出、reaper 清理自有 PID）。数据面收发提交路径
+    /// 必须使用 generation/ownership 安全的 markReturnedG / markReturnedFor，以消灭
+    /// 槽位复用后旧 lease 迟到归还误消费新租约的 ABA。经跨仓审查，除单测拆除外
+    /// 无生产调用点使用本弱语义，故保留以维持 SDK API 稳定。
     pub fn markReturned(self: *LeaseTracker, slot_index: u32) bool {
         if (slot_index >= MAX_LEASES) return false;
-        const g = &self.guards[slot_index / SLOTS_PER_SHARD];
+        const s = slot_index / SLOTS_PER_SHARD;
+        const g = &self.guards[s];
         g.lock();
         defer g.unlock();
         const entry = &self.entries[slot_index];
@@ -193,6 +216,7 @@ pub const LeaseTracker = struct {
         entry.conn_id = 0;
         entry.borrowed_pid = 0;
         entry.borrowed_timestamp_ns = 0;
+        self.shard_live[s] -= 1;
         _ = self.active_count.fetchSub(1, .monotonic);
         return true;
     }
@@ -201,7 +225,8 @@ pub const LeaseTracker = struct {
     /// 才注销。消灭 ABA：旧 lease_id 的迟到双归还会误消费槽位复用后的新租约。
     pub fn markReturnedG(self: *LeaseTracker, slot_index: u32, generation: u16) bool {
         if (slot_index >= MAX_LEASES) return false;
-        const g = &self.guards[slot_index / SLOTS_PER_SHARD];
+        const s = slot_index / SLOTS_PER_SHARD;
+        const g = &self.guards[s];
         g.lock();
         defer g.unlock();
         const entry = &self.entries[slot_index];
@@ -212,6 +237,7 @@ pub const LeaseTracker = struct {
         entry.conn_id = 0;
         entry.borrowed_pid = 0;
         entry.borrowed_timestamp_ns = 0;
+        self.shard_live[s] -= 1;
         _ = self.active_count.fetchSub(1, .monotonic);
         return true;
     }
@@ -222,7 +248,8 @@ pub const LeaseTracker = struct {
     /// 伪造 lease_id、跨连接冒用或槽位复用后的旧代消费（P0 数据面收口）。
     pub fn markReturnedFor(self: *LeaseTracker, slot_index: u32, conn_id: u64, generation: u16) bool {
         if (slot_index >= MAX_LEASES) return false;
-        const g = &self.guards[slot_index / SLOTS_PER_SHARD];
+        const s = slot_index / SLOTS_PER_SHARD;
+        const g = &self.guards[s];
         g.lock();
         defer g.unlock();
         const entry = &self.entries[slot_index];
@@ -234,6 +261,7 @@ pub const LeaseTracker = struct {
         entry.conn_id = 0;
         entry.borrowed_pid = 0;
         entry.borrowed_timestamp_ns = 0;
+        self.shard_live[s] -= 1;
         _ = self.active_count.fetchSub(1, .monotonic);
         return true;
     }
@@ -244,6 +272,10 @@ pub const LeaseTracker = struct {
         for (0..SHARDS) |s| {
             const g = &self.guards[s];
             g.lock();
+            if (self.shard_live[s] == 0) { // 空片快路径：跳过整段 256 槽线性扫描
+                g.unlock();
+                continue;
+            }
             const start = s * SLOTS_PER_SHARD;
             const end = start + SLOTS_PER_SHARD;
             for (self.entries[start..end], start..) |*entry, idx| {
@@ -256,6 +288,7 @@ pub const LeaseTracker = struct {
                     entry.conn_id = 0;
                     entry.borrowed_pid = 0;
                     entry.borrowed_timestamp_ns = 0;
+                    self.shard_live[s] -= 1;
                     _ = self.active_count.fetchSub(1, .monotonic);
                 }
             }
@@ -271,6 +304,10 @@ pub const LeaseTracker = struct {
         for (0..SHARDS) |s| {
             const g = &self.guards[s];
             g.lock();
+            if (self.shard_live[s] == 0) { // 空片快路径：跳过整段 256 槽线性扫描
+                g.unlock();
+                continue;
+            }
             const start = s * SLOTS_PER_SHARD;
             const end = start + SLOTS_PER_SHARD;
             for (self.entries[start..end], start..) |*entry, idx| {
@@ -335,6 +372,28 @@ test "LeaseTracker borrow, return and reclaim flow" {
     try std.testing.expectEqual(@as(usize, 1), count);
     try std.testing.expectEqual(@as(u32, 20), reclaimed[0]);
     try std.testing.expectEqual(@as(usize, 0), tracker.active_count.load(.monotonic));
+}
+
+test "LeaseTracker shard_live skip keeps sparse reclaim/timeout correct" {
+    // t9：跨分片稀疏租约下，空片跳过不得漏扫。两个不同分片的租约，
+    // 回收其中一个 PID 后另一 PID 仍能被超时扫描完整发现。
+    var tracker = LeaseTracker.init();
+    // slot 10 -> shard 0；slot 300 -> shard 1（SLOTS_PER_SHARD=256）。
+    _ = tracker.markBorrowed(10, 0x1, 111, .lent_rx, 1_000).?;
+    _ = tracker.markBorrowed(300, 0x2, 222, .lent_rx, 2_000).?;
+    try std.testing.expectEqual(@as(usize, 2), tracker.active_count.load(.monotonic));
+
+    var reclaimed: [8]u32 = undefined;
+    const rc = tracker.reclaimOrphansByPid(111, &reclaimed);
+    try std.testing.expectEqual(@as(usize, 1), rc);
+    try std.testing.expectEqual(@as(u32, 10), reclaimed[0]);
+    // shard 0 已空（shard_live 回 0），shard 1 仍有一个；后续扫描必须仍能命中 shard 1。
+    try std.testing.expectEqual(@as(usize, 1), tracker.active_count.load(.monotonic));
+
+    var timedout: [8]u32 = undefined;
+    const tc = tracker.findTimedOutLeases(10_000, 1_000, &timedout);
+    try std.testing.expectEqual(@as(usize, 1), tc);
+    try std.testing.expectEqual(@as(u32, 300), timedout[0]);
 }
 
 const BorrowCtx = struct {

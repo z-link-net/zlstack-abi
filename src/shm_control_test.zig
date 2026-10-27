@@ -81,8 +81,10 @@ test "AppControlShm ABI layout stability and zero drift" {
     try testing.expectEqual(@as(usize, 528), @offsetOf(AppControlShm, "ring_capacity"));
     try testing.expectEqual(@as(usize, 532), @offsetOf(AppControlShm, "ring_mask"));
 
-    // 验证核心槽位连续数组首地址偏移完全未动
+    // 验证核心槽位连续数组首地址偏移完全未动（与硬编码头部长度常量交叉锁定：
+    // 若两者漂移，此处与 shm_control.zig 的 comptime 断言双重拦截）
     try testing.expectEqual(@as(usize, 576), @offsetOf(AppControlShm, "accept_entries"));
+    try testing.expectEqual(AppControlShm.ACCEPT_PAD_HEADER_SIZE, @offsetOf(AppControlShm, "accept_entries"));
     try testing.expectEqual(@as(usize, 576 + 32768 * 128), @offsetOf(AppControlShm, "close_entries"));
 
     // 验证 v1 容量推导总大小与 @sizeOf 完全一致
@@ -141,17 +143,17 @@ test "AppControlShm v2 getCloseEntries dynamic offset addressing" {
     const v1_expected = @intFromPtr(&ctrl.close_entries);
     try testing.expectEqual(v1_expected, @intFromPtr(v1_close));
 
-    // 2. v2 模式 capacity=65536：close_entries 偏移 = 576 + 65536*128
+    // 2. v2 模式 capacity=65536：close_entries 偏移 = HEADER + 65536*128（与 calculateTotalSize 同源）
     ctrl.initWithCapacity(65536, shm_control.SHM_ABI_VERSION_2);
     const v2_close = ctrl.getCloseEntries();
     const v2_base: [*]u8 = @ptrCast(&ctrl);
-    const v2_expected_offset: usize = 576 + 65536 * @sizeOf(AppAcceptEntry);
+    const v2_expected_offset: usize = AppControlShm.ACCEPT_PAD_HEADER_SIZE + 65536 * @sizeOf(AppAcceptEntry);
     try testing.expectEqual(@intFromPtr(v2_base) + v2_expected_offset, @intFromPtr(v2_close));
 
-    // 3. v2 模式 capacity=131072：close_entries 偏移 = 576 + 131072*128
+    // 3. v2 模式 capacity=131072：close_entries 偏移 = HEADER + 131072*128
     ctrl.initWithCapacity(131072, shm_control.SHM_ABI_VERSION_2);
     const v2_131k_close = ctrl.getCloseEntries();
-    const v2_131k_expected_offset: usize = 576 + 131072 * @sizeOf(AppAcceptEntry);
+    const v2_131k_expected_offset: usize = AppControlShm.ACCEPT_PAD_HEADER_SIZE + 131072 * @sizeOf(AppAcceptEntry);
     try testing.expectEqual(@intFromPtr(v2_base) + v2_131k_expected_offset, @intFromPtr(v2_131k_close));
 
     // 4. v1 降级保护：magic 不匹配时 getCloseEntries 回退到编译期固定偏移

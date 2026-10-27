@@ -288,6 +288,45 @@ test "P0-TASK15 lent chunk ring acquire and return lifecycle" {
     try std.testing.expectEqual(@as(usize, 4), reclaimed);
 }
 
+test "lend stack rejects double-return instead of self-looping" {
+    // P2-ABI-2026-10 t11：重复归还不得使 Treiber 栈自环（否则 acquire 无限
+    // 重复弹出同一块）；防护后栈仍恰好回满可用。
+    var pool = try testPool(8);
+    defer deinitTestPool(&pool);
+
+    // legacy 单队列：base=0 count=4
+    pool.header.lend_chunk_base = 0;
+    pool.header.lend_chunk_count = 4;
+    pool.lendInitStack();
+
+    const c = pool.lendAcquireChunk().?;
+    pool.lendReturnChunk(c); // head = c
+    pool.lendReturnChunk(c); // 双重归还：栈顶即 c → 幂等丢弃
+    var got: usize = 0;
+    while (pool.lendAcquireChunk()) |_| got += 1;
+    try std.testing.expectEqual(@as(usize, 4), got); // 未膨胀/未成环
+
+    // per-queue：queue0 base=0 count=4
+    pool.header.lend_queue_count = 1;
+    const q = &pool.header.lend_queues[0];
+    q.chunk_base = 0;
+    q.chunk_count = 4;
+    q.free_count.store(0, .release);
+    pool.lendInitStackForQueue(0);
+    try std.testing.expectEqual(@as(u32, 4), q.free_count.load(.acquire));
+
+    const c2 = pool.lendAcquireChunkForQueue(0).?;
+    try std.testing.expectEqual(@as(u32, 3), q.free_count.load(.acquire));
+    pool.lendReturnChunkForQueue(0, c2); // 归还，head=c2
+    pool.lendReturnChunkForQueue(0, c2); // 双重归还：free_count 已满=4 → 拒绝
+    try std.testing.expectEqual(@as(u32, 4), q.free_count.load(.acquire));
+
+    var got2: usize = 0;
+    while (pool.lendAcquireChunkForQueue(0)) |_| got2 += 1;
+    try std.testing.expectEqual(@as(usize, 4), got2);
+    try std.testing.expectEqual(@as(u32, 0), q.free_count.load(.acquire));
+}
+
 test "rx reservation does not publish before commit" {
     var pool = try testPool(4);
     defer deinitTestPool(&pool);
@@ -362,13 +401,101 @@ test "breakStuck lock helpers clear cross-process lock words" {
     pool.header.rx_sub_rings[0].drain_lock.store(true, .release);
     pool.header.udp_rx_sub_rings[0].push_lock.store(true, .release);
 
-    pool.breakStuckPoolLocks();
+    // 无主持锁（holder=0）：breakStuckPoolLocks 应判定为可救援并清零，返回 true。
+    try std.testing.expect(pool.breakStuckPoolLocks());
     pool.breakStuckShardLocks();
 
     try std.testing.expect(!pool.header.alloc_lock.load(.acquire));
     try std.testing.expect(!pool.header.rx_sub_rings[0].push_lock.load(.acquire));
     try std.testing.expect(!pool.header.rx_sub_rings[0].drain_lock.load(.acquire));
     try std.testing.expect(!pool.header.udp_rx_sub_rings[0].push_lock.load(.acquire));
+}
+
+test "repairTxBatchClaimant trims dead claimant's unpublished tail" {
+    // P1-ABI-2026-10 崩溃冻结窗口：生产者 CAS 预留 2 槽后崩溃，
+    // 仅发布第 0 槽，写游标停在 +2。消费端应先拿到就绪前缀，
+    // 再在下一次消费时惰性定稿死槽（回退写游标至读游标、清零 claimant）。
+    var pool = try testPool(8);
+    defer deinitTestPool(&pool);
+
+    // 确认已死的 claimant：processIsAlive 对 pid<=0 恒返 false（与 ESRCH 同一门控
+    // 分支），用 -1 作为确定性“已死”信号，避免 fork 重复 --listen=- 协议 fd。
+    const dead_pid: i32 = -1;
+    try std.testing.expect(!parent.processIsAlive(dead_pid));
+
+    const mask = pool.header.ring_mask;
+    const w0 = pool.header.tx_write_index.load(.monotonic); // 0
+    // 发布 slot0（pos=w0），slot1（pos=w0+1）保持未发布。
+    const slot0 = &pool.tx_ring[w0 & mask];
+    slot0.desc = testDescriptor(111);
+    slot0.sequence.store(w0 + 1, .release);
+    // 模拟已 CAS 预留 2 槽：写游标 +2，claimant = 死 pid。
+    pool.header.tx_write_index.store(w0 + 2, .release);
+    pool.header.tx_batch_claimant.store(parent.encodeLockHolder(dead_pid), .release);
+
+    // 第一次：应消费就绪前缀 slot0（不触发定稿）。
+    var out: [4]ShmDescriptor = undefined;
+    const got = pool.txPopBatch(out[0..]);
+    try std.testing.expectEqual(@as(usize, 1), got);
+    try std.testing.expectEqual(@as(u64, 111), out[0].conn_id);
+
+    // 第二次：队首未就绪且 claimant 已死 → 惰性定稿，回退写游标至读游标。
+    const got2 = pool.txPopBatch(out[0..]);
+    try std.testing.expectEqual(@as(usize, 0), got2);
+    try std.testing.expectEqual(
+        pool.header.tx_read_index.load(.monotonic),
+        pool.header.tx_write_index.load(.monotonic),
+    );
+    try std.testing.expectEqual(@as(u64, 0), pool.header.tx_batch_claimant.load(.monotonic));
+}
+
+test "repairTxBatchClaimant is no-op when claimant still alive" {
+    // claimant = 当前存活进程 → 不可回退（正常在途发布）。
+    var pool = try testPool(8);
+    defer deinitTestPool(&pool);
+
+    const mask = pool.header.ring_mask;
+    const w0 = pool.header.tx_write_index.load(.monotonic);
+    // 预留 2 槽、均不发布，claimant = 本进程（存活）。
+    pool.header.tx_write_index.store(w0 + 2, .release);
+    pool.header.tx_batch_claimant.store(parent.encodeLockHolder(std.c.getpid()), .release);
+
+    try std.testing.expect(!pool.repairTxBatchClaimant());
+    // 写游标与 claimant 均不变。
+    try std.testing.expectEqual(w0 + 2, pool.header.tx_write_index.load(.monotonic));
+    try std.testing.expect(pool.header.tx_batch_claimant.load(.monotonic) != 0);
+    _ = mask;
+}
+
+test "drain index anomaly recovery releases pending buffers (no leak)" {
+    // P1-ABI-2026-10 t3：sub-ring 写游标异常（diff>cap）时，丢弃待处理描述符前
+    // 归还其 SHM buffer，杜绝泄漏；跳过 refcount==0 陈槽防重复归还。
+    var pool = try testPool(8);
+    defer deinitTestPool(&pool);
+
+    const buf = pool.allocBuffer().?; // refcount=1
+    try std.testing.expect(pool.rxPushShard(0, .{
+        .conn_id = 0,
+        .buf_index = buf,
+        .offset = 0,
+        .len = 0,
+        .flags = ShmDescriptor.FLAG_CONNECTED,
+    }));
+
+    const free_before = pool.header.free_stack_top;
+    // 注入异常：shard 0 写游标跳到 read + sub_cap + 2（diff > sub_cap=2）。
+    const sub = &pool.header.rx_sub_rings[0];
+    const r = sub.read_index.load(.monotonic);
+    sub.write_index.store(r + pool.header.sub_ring_capacity + 2, .release);
+
+    var out: [4]ShmDescriptor = undefined;
+    const got = pool.drainRxRingForWorker(null, out[0..]);
+    try std.testing.expectEqual(@as(usize, 0), got); // 异常分片被重置，不产出
+    // 泄漏的 buffer 已被归还：free 栈 +1，refcount 归零。
+    try std.testing.expectEqual(free_before + 1, pool.header.free_stack_top);
+    try std.testing.expectEqual(@as(u32, 0), pool.ref_counts[buf].load(.acquire));
+    // 重置后队列恢复空（read==write）。
+    try std.testing.expectEqual(sub.write_index.load(.monotonic), sub.read_index.load(.monotonic));
 }
 
 test "SlabClass sizing and alloc / slice / release lifecycle" {
