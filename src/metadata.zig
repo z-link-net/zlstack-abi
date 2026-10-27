@@ -56,13 +56,15 @@ pub const FROZEN_CAPABILITIES: u64 = @intFromEnum(Capability.ZERO_COPY);
 /// v1 协议：调用方在 init 之后调用 zl_capabilities_set_override()，
 /// zl_capabilities() 会返回 override | FROZEN_CAPABILITIES。
 /// 这允许 ABI 层不依赖 zlstack 内部状态。
-var g_cap_override: u64 = 0;
+/// F5: 用 std.atomic.Value(u64) 消除单写多读的形式数据竞争（即使主流平台
+/// 对齐 u64 写不会 tear，原子存取也使跨平台/编译器优化下语义确定）。
+var g_cap_override: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
 
 /// 设置运行时能力位覆盖
 /// v1 contract: 在 zlstack 初始化完成后调用一次，再次调用将覆盖
 /// 线程安全：单写者场景（init 期），多读无锁
 pub export fn zl_capabilities_set_override(override_bits: u64) callconv(.c) void {
-    g_cap_override = override_bits;
+    g_cap_override.store(override_bits, .release);
 }
 
 // ============================================================================
@@ -130,11 +132,10 @@ pub export fn zl_abi_version(
 ///   - override 由 zlstack 运行时在 init 阶段设置
 ///   - 默认为 FROZEN_CAPABILITIES（保证 ABI 头声明的能力一定存在）
 ///
-/// 线程安全：读 g_cap_override 是非原子的（u64 写），但 v1 协议要求"init 期单写、运行期多读"
-/// 在主流平台（x86_64/aarch64）上 u64 写是原子的，多线程读到中间态仅导致偶尔
-/// 看到新旧混合，但不会出现 tear。
+/// 线程安全：F5 后 g_cap_override 为 std.atomic.Value(u64)，读侧 .acquire 与写侧
+/// .release 配对，跨平台语义确定（不依赖“对齐 u64 写天然原子”的隐含假设）。
 pub export fn zl_capabilities() callconv(.c) u64 {
-    return g_cap_override | FROZEN_CAPABILITIES;
+    return g_cap_override.load(.acquire) | FROZEN_CAPABILITIES;
 }
 
 // ============================================================================

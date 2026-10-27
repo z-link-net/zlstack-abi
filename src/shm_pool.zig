@@ -100,8 +100,9 @@ pub const ShmPoolHeader = extern struct {
     ///     （release），醒来后清除；daemon 投递前检查，未置位则跳过 eventfd 写。
     ///   - SHM_FLAG_DAEMON_SLEEPING：daemon 侧队列空闲退避标志（预留，
     ///     app 侧 push 前可据此跳过 tx eventfd 写）。
-    /// 该字段必须附加在头部末尾（append-only ABI），zlcore 本地副本
-    /// 与 zlstack-abi 保持布局完全一致。
+    /// 该字段必须附加在头部末尾（append-only ABI）。zlcore 并不维护本地副本，
+    /// 而是直接 import 本类型（zlcore `pub const ShmPoolHeader = zabi.shm_pool.ShmPoolHeader;`），
+    /// 故布局唯一真相源即此处，跨仓天然一致，无需手工同步。
     flags: std.atomic.Value(u32) align(64),
     /// P1-PERF 2026-09-08 (Task4): 睡眠 worker 计数。
     /// 多 worker 共享同一个 app SHM pool 时，单个睡眠位会被唤醒的 worker
@@ -175,6 +176,12 @@ pub const ShmPoolHeader = extern struct {
     /// N 槽前置本进程 pid，逐槽发布后清零；崩溃留下的“已 claim 未发布”死槽
     /// 由任意观察到停滞且确认 claimant 已死的进程惰性定稿（见 repairTxBatchClaimant）。
     tx_batch_claimant: std.atomic.Value(u64) align(64),
+    /// P1-ABI-2026-10 F1: Close 批量预留者 pid（与 tx_batch_claimant 同构）。
+    /// Close 环同为 App 生产 / Daemon 消费，closePushBatch 用与 txPushBatch
+    /// 完全相同的“CAS 批量预留 → 逐槽发布”模式；若生产者进程在预留中途死亡，
+    /// Daemon 消费端会永久冻结（见 repairCloseBatchClaimant）。独立 cache line
+    /// 避免与 TX claimant 伪共享（FIN 洪峰下 close 批量预留较频繁）。
+    close_batch_claimant: std.atomic.Value(u64) align(64),
     /// 显式尾部对齐垫：头部固定 64 字节倍数，后续 append-only 字段从整行开始
     _hdr_pad: [56]u8 = [_]u8{0} ** 56,
 };
@@ -260,23 +267,27 @@ pub fn computeLayoutHash() u64 {
     hashFold(&h, @as(u64, @intCast(@sizeOf(ShmPoolHeader))));
     hashFold(&h, @as(u64, @intCast(@alignOf(ShmPoolHeader))));
     const layout_types = comptime [_]type{
-        ShmSlot, ShmSubRing, ShmUdpDesc, ShmDescriptor, ShmAcceptSlot, ShmCloseSlot,
-        LendQueueGeometry, ipc.ShmDescriptor, shm_control.AppControlShm,
-        shm_control.AppAcceptEntry, shm_control.AppCloseEntry,
+        ShmPoolHeader,
+        ShmSlot,
+        ShmSubRing,
+        ShmUdpDesc,
+        ShmDescriptor,
+        ShmAcceptSlot,
+        ShmCloseSlot,
+        LendQueueGeometry,
+        shm_control.AppControlShm,
+        shm_control.AppAcceptEntry,
+        shm_control.AppCloseEntry,
     };
     inline for (layout_types) |T| {
         hashFold(&h, @as(u64, @intCast(@sizeOf(T))));
         hashFold(&h, @as(u64, @intCast(@alignOf(T))));
+        // F4: 折叠全部字段偏移（而非抽样），任何字段增删/重排/对齐变化都会改变指纹；
+        // ShmDescriptor 即 ipc.ShmDescriptor（见文件顶 alias），不再重复列入。
         inline for (std.meta.fields(T)) |field| {
             hashFold(&h, @as(u64, @intCast(@offsetOf(T, field.name))));
         }
     }
-    // 关键头部字段绝对偏移（region 布局的真相源）
-    hashFold(&h, @as(u64, @intCast(@offsetOf(ShmPoolHeader, "rx_write_index"))));
-    hashFold(&h, @as(u64, @intCast(@offsetOf(ShmPoolHeader, "alloc_lock"))));
-    hashFold(&h, @as(u64, @intCast(@offsetOf(ShmPoolHeader, "rx_sub_rings"))));
-    hashFold(&h, @as(u64, @intCast(@offsetOf(ShmPoolHeader, "udp_rx_sub_rings"))));
-    hashFold(&h, @as(u64, @intCast(@offsetOf(ShmPoolHeader, "lend_queues"))));
     return h;
 }
 
@@ -366,9 +377,9 @@ pub const ShmPool = struct {
             var spins: usize = 0;
             while (self.state.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
                 spins += 1;
-                if (spins < 128) {
-                    std.atomic.spinLoopHint();
-                } else if (spins < 1024) {
+                // F8: 合并冗余退避分支（原 <128 / <1024 两段行为相同）：短旋 pause 提示，
+                // 超过阈值让出 CPU，避免持锁者被调度走时长时间烧核。
+                if (spins < 1024) {
                     std.atomic.spinLoopHint();
                 } else {
                     std.Thread.yield() catch {};
@@ -403,6 +414,77 @@ pub const ShmPool = struct {
         }
     };
 
+    /// F3: 共享大页池各区（region）绝对偏移的单一权威源。
+    /// 此前该布局推算被手工复刻三处（ABI size 公式、ABI createOrOpen 偏移走位、
+    /// zlcore ipc_client），任一 region 增删/重排都可能与另两处静默漂移。
+    /// 现由本函数唯一确定：creator/consumer 均调用它，字段顺序与对齐规则集中一处。
+    /// 区域顺序（均 64 字节对齐）：header, rx, tx, ref_counts, free_stack, lend_stack,
+    ///   accept_ring, close_ring, udp_rx_ring, buffers, control_shm。
+    pub const PoolRegionOffsets = struct {
+        rx_ring: usize,
+        tx_ring: usize,
+        ref_counts: usize,
+        free_stack: usize,
+        lend_stack: usize,
+        accept_ring: usize,
+        close_ring: usize,
+        udp_rx_ring: usize,
+        buffers: usize,
+        control_shm: usize,
+        max_lend_entries: u32,
+        /// 2MB 大页对齐后的最终映射字节数（等于 calculateRequiredSizeWithControlCapacity）。
+        total_size: usize,
+    };
+
+    /// 计算大页池各 region 偏移与总大小（单一真相源）。
+    /// 必须与 createOrOpen 内的映射指针、calculateRequiredSizeWithControlCapacity 完全同源。
+    pub fn poolRegionOffsets(buffer_count: u32, buffer_size: u32, ring_capacity: u32, control_capacity: u32) PoolRegionOffsets {
+        const max_lend_entries = @max(buffer_count, @as(u32, @intCast(MAX_AF_XDP_QUEUES * MAX_LEND_STACK_PER_QUEUE)));
+        var off: usize = std.mem.alignForward(usize, @sizeOf(ShmPoolHeader), 64);
+        const rx_ring = off;
+        off += @sizeOf(ShmSlot) * @as(usize, ring_capacity);
+        off = std.mem.alignForward(usize, off, 64);
+        const tx_ring = off;
+        off += @sizeOf(ShmSlot) * @as(usize, ring_capacity);
+        off = std.mem.alignForward(usize, off, 64);
+        const ref_counts = off;
+        off += @sizeOf(std.atomic.Value(u32)) * @as(usize, buffer_count);
+        off = std.mem.alignForward(usize, off, 64);
+        const free_stack = off;
+        off += @sizeOf(u32) * @as(usize, buffer_count);
+        off = std.mem.alignForward(usize, off, 64);
+        const lend_stack = off;
+        off += @sizeOf(u64) * @as(usize, max_lend_entries);
+        off = std.mem.alignForward(usize, off, 64);
+        const accept_ring = off;
+        off += @sizeOf(ShmAcceptSlot) * @as(usize, LIFECYCLE_RING_CAPACITY);
+        off = std.mem.alignForward(usize, off, 64);
+        const close_ring = off;
+        off += @sizeOf(ShmCloseSlot) * @as(usize, LIFECYCLE_RING_CAPACITY);
+        off = std.mem.alignForward(usize, off, 64);
+        const udp_rx_ring = off;
+        off += @sizeOf(ShmUdpDesc) * @as(usize, DEFAULT_UDP_SUB_RING_CAPACITY * MAX_SHM_SHARDS);
+        off = std.mem.alignForward(usize, off, 64);
+        const buffers = off;
+        off += std.mem.alignForward(usize, @as(usize, buffer_count) * @as(usize, buffer_size), 64);
+        const control_shm = off;
+        off += shm_control.AppControlShm.calculateTotalSize(control_capacity);
+        return .{
+            .rx_ring = rx_ring,
+            .tx_ring = tx_ring,
+            .ref_counts = ref_counts,
+            .free_stack = free_stack,
+            .lend_stack = lend_stack,
+            .accept_ring = accept_ring,
+            .close_ring = close_ring,
+            .udp_rx_ring = udp_rx_ring,
+            .buffers = buffers,
+            .control_shm = control_shm,
+            .max_lend_entries = max_lend_entries,
+            .total_size = std.mem.alignForward(usize, off, 2 * 1024 * 1024), // 2MB 大页对齐
+        };
+    }
+
     /// 计算大页池所需总大小
     /// 计算大页池所需总大小 (默认 v1 控制环容量 32768)
     pub fn calculateRequiredSize(buffer_count: u32, buffer_size: u32, ring_capacity: u32) usize {
@@ -410,23 +492,9 @@ pub const ShmPool = struct {
     }
 
     /// 计算大页池所需总大小 (支持指定控制环动态容量，如 65536 或 131072)
+    /// F3: 委派至 poolRegionOffsets（单一权威布局源），不再重复手拼各 region 尺寸。
     pub fn calculateRequiredSizeWithControlCapacity(buffer_count: u32, buffer_size: u32, ring_capacity: u32, control_capacity: u32) usize {
-        const header_size = std.mem.alignForward(usize, @sizeOf(ShmPoolHeader), 64);
-        const rx_ring_size = std.mem.alignForward(usize, @sizeOf(ShmSlot) * @as(usize, ring_capacity), 64);
-        const tx_ring_size = std.mem.alignForward(usize, @sizeOf(ShmSlot) * @as(usize, ring_capacity), 64);
-        const ref_counts_size = std.mem.alignForward(usize, @sizeOf(std.atomic.Value(u32)) * @as(usize, buffer_count), 64);
-        const free_stack_size = std.mem.alignForward(usize, @sizeOf(u32) * @as(usize, buffer_count), 64);
-        const max_lend_entries = @max(buffer_count, @as(u32, @intCast(MAX_AF_XDP_QUEUES * MAX_LEND_STACK_PER_QUEUE)));
-        const lend_stack_size = std.mem.alignForward(usize, @sizeOf(u64) * @as(usize, max_lend_entries), 64);
-        const accept_ring_size = std.mem.alignForward(usize, @sizeOf(ShmAcceptSlot) * @as(usize, LIFECYCLE_RING_CAPACITY), 64);
-        const close_ring_size = std.mem.alignForward(usize, @sizeOf(ShmCloseSlot) * @as(usize, LIFECYCLE_RING_CAPACITY), 64);
-        const udp_rx_ring_size = std.mem.alignForward(usize, @sizeOf(ShmUdpDesc) * @as(usize, DEFAULT_UDP_SUB_RING_CAPACITY * MAX_SHM_SHARDS), 64);
-        const buffers_size = @as(usize, buffer_count) * @as(usize, buffer_size);
-        const control_shm_size = shm_control.AppControlShm.calculateTotalSize(control_capacity);
-
-        // 页面对齐要求
-        const raw_size = header_size + rx_ring_size + tx_ring_size + ref_counts_size + free_stack_size + lend_stack_size + accept_ring_size + close_ring_size + udp_rx_ring_size + buffers_size + control_shm_size;
-        return std.mem.alignForward(usize, raw_size, 2 * 1024 * 1024); // 2MB 大页对齐
+        return poolRegionOffsets(buffer_count, buffer_size, ring_capacity, control_capacity).total_size;
     }
 
     /// 创建或打开共享大页池 (默认 v1 传统容量 32768)
@@ -475,8 +543,10 @@ pub const ShmPool = struct {
             return error.InvalidRingCapacity;
         }
 
-        const mapped_size = calculateRequiredSizeWithControlCapacity(buffer_count, buffer_size, ring_capacity, control_capacity);
-        const max_lend_entries = @max(buffer_count, @as(u32, @intCast(MAX_AF_XDP_QUEUES * MAX_LEND_STACK_PER_QUEUE)));
+        // F3: 一次算出各 region 偏移（单一权威源），mapped_size 同源于此。
+        const reg = poolRegionOffsets(buffer_count, buffer_size, ring_capacity, control_capacity);
+        const mapped_size = reg.total_size;
+        const max_lend_entries = reg.max_lend_entries;
 
         var path_buf: [256:0]u8 = undefined;
         const path_z = try std.fmt.bufPrintZ(&path_buf, "{s}", .{path});
@@ -541,48 +611,19 @@ pub const ShmPool = struct {
         const header: *ShmPoolHeader = @ptrCast(@alignCast(mmap_ptr.ptr));
         const base_addr = @intFromPtr(mmap_ptr.ptr);
 
-        // 计算偏移量（各区严格 64 字节对齐）
-        var current_offset: usize = std.mem.alignForward(usize, @sizeOf(ShmPoolHeader), 64);
-
-        const rx_ring_ptr = base_addr + current_offset;
-        current_offset += @sizeOf(ShmSlot) * ring_capacity;
-        current_offset = std.mem.alignForward(usize, current_offset, 64);
-
-        const tx_ring_ptr = base_addr + current_offset;
-        current_offset += @sizeOf(ShmSlot) * ring_capacity;
-        current_offset = std.mem.alignForward(usize, current_offset, 64);
-
-        const ref_counts_ptr = base_addr + current_offset;
-        current_offset += @sizeOf(std.atomic.Value(u32)) * buffer_count;
-        current_offset = std.mem.alignForward(usize, current_offset, 64);
-
-        const free_stack_ptr = base_addr + current_offset;
-        current_offset += @sizeOf(u32) * buffer_count;
-        current_offset = std.mem.alignForward(usize, current_offset, 64);
-
-        const lend_stack_ptr = base_addr + current_offset;
-        current_offset += @sizeOf(u64) * max_lend_entries;
-        current_offset = std.mem.alignForward(usize, current_offset, 64);
-
-        const accept_ring_ptr = base_addr + current_offset;
-        current_offset += @sizeOf(ShmAcceptSlot) * LIFECYCLE_RING_CAPACITY;
-        current_offset = std.mem.alignForward(usize, current_offset, 64);
-
-        const close_ring_ptr = base_addr + current_offset;
-        current_offset += @sizeOf(ShmCloseSlot) * LIFECYCLE_RING_CAPACITY;
-        current_offset = std.mem.alignForward(usize, current_offset, 64);
-
-        const udp_rx_ring_ptr = base_addr + current_offset;
-        current_offset += @sizeOf(ShmUdpDesc) * (DEFAULT_UDP_SUB_RING_CAPACITY * MAX_SHM_SHARDS);
-        current_offset = std.mem.alignForward(usize, current_offset, 64);
-
-        const buffers_ptr = base_addr + current_offset;
-        const buffers_size = @as(usize, buffer_count) * buffer_size;
-        current_offset += std.mem.alignForward(usize, buffers_size, 64);
-
-        const control_shm_offset = current_offset;
-        const control_shm_ptr = base_addr + current_offset;
-        current_offset += shm_control.AppControlShm.calculateTotalSize(control_capacity);
+        // 计算偏移量：从 poolRegionOffsets 单一权威源取（不再在此手拼走位）。
+        const rx_ring_ptr = base_addr + reg.rx_ring;
+        const tx_ring_ptr = base_addr + reg.tx_ring;
+        const ref_counts_ptr = base_addr + reg.ref_counts;
+        const free_stack_ptr = base_addr + reg.free_stack;
+        const lend_stack_ptr = base_addr + reg.lend_stack;
+        const accept_ring_ptr = base_addr + reg.accept_ring;
+        const close_ring_ptr = base_addr + reg.close_ring;
+        const udp_rx_ring_ptr = base_addr + reg.udp_rx_ring;
+        const buffers_ptr = base_addr + reg.buffers;
+        const buffers_size = @as(usize, buffer_count) * @as(usize, buffer_size);
+        const control_shm_offset = reg.control_shm;
+        const control_shm_ptr = base_addr + reg.control_shm;
 
         const control_shm_inst: *shm_control.AppControlShm = @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(control_shm_ptr))));
         if (is_creator) {
@@ -615,6 +656,7 @@ pub const ShmPool = struct {
             header.layout_hash = computeLayoutHash();
             header.alloc_lock_holder = std.atomic.Value(u64).init(0);
             header.tx_batch_claimant = std.atomic.Value(u64).init(0);
+            header.close_batch_claimant = std.atomic.Value(u64).init(0);
             header.buffer_count = buffer_count;
             header.buffer_size = buffer_size;
             header.rx_write_index = std.atomic.Value(u64).init(0);
@@ -833,11 +875,27 @@ pub const ShmPool = struct {
         _ = self.ref_counts[buf_idx].fetchAdd(1, .acq_rel);
     }
 
+    /// 减少 Buffer 引用计数，归零时回收到 free stack。
+    /// F2: 防下溢 CAS 环——重复归还（当前计数已为 0）时拒绝递减并记 warn，
+    /// 避免 fetchSub 将 refcount 回绕为 0xFFFFFFFF 造成 buffer 永久泄漏/计数错乱。
+    /// 返回 true = 本次调用将引用计数从 1 降到 0（应回收）。
+    fn releaseRefGuarded(self: *Self, buf_idx: u32) bool {
+        while (true) {
+            const cur = self.ref_counts[buf_idx].load(.acquire);
+            if (cur == 0) {
+                std.log.warn("ShmPool: releaseBuffer on zero refcount buf={} (double/stray release ignored)", .{buf_idx});
+                return false;
+            }
+            if (self.ref_counts[buf_idx].cmpxchgStrong(cur, cur - 1, .acq_rel, .acquire) == null) {
+                return cur == 1;
+            }
+        }
+    }
+
     /// 减少 Buffer 引用计数，归零时回收到 free stack
     pub fn releaseBuffer(self: *Self, buf_idx: u32) void {
         if (buf_idx == 0 or buf_idx >= self.header.buffer_count) return;
-        const prev = self.ref_counts[buf_idx].fetchSub(1, .acq_rel);
-        if (prev == 1) {
+        if (self.releaseRefGuarded(buf_idx)) {
             // 引用计数归零，回收 Buffer
             self.allocLockAcquire();
             defer self.allocLockRelease();
@@ -1238,8 +1296,7 @@ pub const ShmPool = struct {
 
         for (in_indices) |buf_idx| {
             if (buf_idx == 0 or buf_idx >= self.header.buffer_count) continue;
-            const prev = self.ref_counts[buf_idx].fetchSub(1, .acq_rel);
-            if (prev == 1) {
+            if (self.releaseRefGuarded(buf_idx)) {
                 to_free[free_count] = buf_idx;
                 free_count += 1;
                 if (free_count == to_free.len) {
@@ -1282,6 +1339,9 @@ pub const ShmPool = struct {
 
             // 当 seq 等于 w 时，说明此槽已被消费完毕且可写入
             if (seq == w) {
+                // F11: 与 txPushBatch 对称——CAS 预留前置本进程 pid，单槽 claim→publish
+                // 之间崩溃同样留下死槽；消费端 repairTxBatchClaimant 观察到 claimant 已死即可定稿。
+                self.header.tx_batch_claimant.store(encodeLockHolder(std.c.getpid()), .release);
                 // 尝试 CAS 抢占该写位置
                 if (self.header.tx_write_index.cmpxchgWeak(w, w + 1, .acq_rel, .acquire) == null) {
                     slot.desc = desc;
@@ -1398,6 +1458,48 @@ pub const ShmPool = struct {
             }
             _ = self.header.tx_batch_claimant.cmpxchgWeak(claimant, 0, .release, .acquire);
             std.log.warn("ShmPool: repaired tx freeze window — trimmed write_index {} -> {} (dead claimant pid {})", .{ w, new_w, pid });
+            return true;
+        }
+    }
+
+    /// P1-ABI-2026-10 F1：Close 批量环崩溃冻结窗口惰性定稿。
+    /// 与 repairTxBatchClaimant 完全同构，作用域为 Close 环（App 生产 / Daemon 消费）：
+    /// 消费端观察到「队列非空但队首槽位未就绪」时调用；若 close_batch_claimant
+    /// 记录的生产者进程已确认死亡，则把 close_write_index 回退到最后一个连续就绪
+    /// 位置（截断未发布的死槽尾），使队列恢复可消费；崩溃者遗留的连接由
+    /// Cascade Reaper 单独回收，本函数只消除冻结窗口、不动数据。
+    /// claimant 存活（正常在途发布）或无在途预留时为 no-op。返回 true = 已执行回退定稿。
+    pub fn repairCloseBatchClaimant(self: *Self) bool {
+        const mask = self.header.lifecycle_ring_mask;
+        const cap = self.header.lifecycle_ring_capacity;
+        if (cap == 0) return false;
+        while (true) {
+            const claimant = self.header.close_batch_claimant.load(.acquire);
+            const pid = decodeLockHolderPid(claimant) orelse return false; // 无在途预留
+            if (processIsAlive(pid)) return false; // claimant 存活：正常在途，不可动
+            const r = self.header.close_read_index.load(.acquire);
+            const w = self.header.close_write_index.load(.monotonic);
+            if (r == w) { // 已被消费/本就空：仅清 claimant
+                _ = self.header.close_batch_claimant.cmpxchgWeak(claimant, 0, .release, .acquire);
+                return false;
+            }
+            // 统计从读游标起的连续就绪前缀
+            const avail = w -% r;
+            const to_check: u32 = @intCast(@min(avail, @as(u64, cap)));
+            var ready: u32 = 0;
+            while (ready < to_check) : (ready += 1) {
+                const pos = r + ready;
+                const slot = &self.close_ring[pos & mask];
+                if (slot.sequence.load(.acquire) != pos + 1) break;
+            }
+            const new_w = r +% ready;
+            if (new_w == w) return false; // 全部就绪（可能刚发布完），无需回退
+            // CAS 回退：若失败说明有并发推进写游标（claimant 实际存活或在发布），重试。
+            if (self.header.close_write_index.cmpxchgWeak(w, new_w, .acq_rel, .acquire) != null) {
+                continue;
+            }
+            _ = self.header.close_batch_claimant.cmpxchgWeak(claimant, 0, .release, .acquire);
+            std.log.warn("ShmPool: repaired close freeze window — trimmed write_index {} -> {} (dead claimant pid {})", .{ w, new_w, pid });
             return true;
         }
     }
@@ -1565,6 +1667,8 @@ pub const ShmPool = struct {
                 continue;
             }
 
+            // F1: CAS 预留前记录本进程为批量预留者，崩溃后由消费端惰性定稿（见 repairCloseBatchClaimant）。
+            self.header.close_batch_claimant.store(encodeLockHolder(std.c.getpid()), .release);
             if (self.header.close_write_index.cmpxchgWeak(w, w + to_push, .acq_rel, .acquire) == null) {
                 var i: u32 = 0;
                 while (i < to_push) : (i += 1) {
@@ -1594,6 +1698,7 @@ pub const ShmPool = struct {
         const mask = self.header.lifecycle_ring_mask;
         const cap = self.header.lifecycle_ring_capacity;
         if (cap == 0) return 0;
+        var repair_attempted = false;
 
         while (true) {
             const r = self.header.close_read_index.load(.monotonic);
@@ -1610,7 +1715,15 @@ pub const ShmPool = struct {
                 if (slot.sequence.load(.acquire) != pos + 1) break;
             }
 
-            if (ready_count == 0) return 0;
+            if (ready_count == 0) {
+                // F1: 停滞症状—available>0 但队首未就绪。惰性尝试定稿崩溃遗留的
+                // 死槽尾（仅一次，避免本调用内循环）；定稿成功则重试消费就绪前缀。
+                if (!repair_attempted) {
+                    repair_attempted = true;
+                    if (self.repairCloseBatchClaimant()) continue;
+                }
+                return 0;
+            }
 
             if (self.header.close_read_index.cmpxchgWeak(r, r + ready_count, .acq_rel, .acquire) == null) {
                 var i: u32 = 0;

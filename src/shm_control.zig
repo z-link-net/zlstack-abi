@@ -45,7 +45,9 @@ comptime {
     }
 }
 
-pub const SHM_MAGIC: u32 = 0x5A4C5354; // "ZLST"
+// F7: 控制环专用魔数 "ZLSC"，与 IPC 根魔数 "ZLST"（ipc.IpcHeader）区分，避免跨介质
+// 误映射时同一魔数静默通过校验。消费端均引用本符号（无硬编码字面量），改值安全。
+pub const SHM_MAGIC: u32 = 0x5A4C5343; // "ZLSC"
 pub const SHM_ABI_VERSION_1: u32 = 1; // 传统固定容量 32768
 pub const SHM_ABI_VERSION_2: u32 = 2; // 扩展动态容量 65536 / 131072
 
@@ -327,7 +329,8 @@ comptime {
     //   size = header(576) + accept(RING_CAPACITY*128) + close(RING_CAPACITY*32)
     // 任一前导字段/entry 类型变化都会使该等式失败。
     if (@sizeOf(AppControlShm) != AppControlShm.ACCEPT_PAD_HEADER_SIZE +
-        @as(usize, AppControlShm.RING_CAPACITY) * (@sizeOf(AppAcceptEntry) + @sizeOf(AppCloseEntry))) {
+        @as(usize, AppControlShm.RING_CAPACITY) * (@sizeOf(AppAcceptEntry) + @sizeOf(AppCloseEntry)))
+    {
         @compileError("AppControlShm entries anchor drifted from ACCEPT_PAD_HEADER_SIZE");
     }
     // ACCEPT_PAD_HEADER_SIZE 必须为 64 的倍数（v2 动态偏移重算依赖）

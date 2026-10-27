@@ -23,6 +23,11 @@ pub const TlsCipherType = enum(u16) {
 };
 
 /// 80 字节定长、8 字节对齐的 TLS 密钥材料注入结构体 (C-ABI 兼容)
+///
+/// F10 安全约定：本结构含**明文对称密钥材料**（key/iv/salt）。消费方（zlstack/zlcore）
+/// 在密钥生命周期结束（连接关闭、重协商、卸载回退软件路径）后 **必须**调用
+/// `secureZero()` 显式清零，不得仅依赖作用域结束（栈/堆残留可被 core dump / 内存
+/// 转储读取）。该结构不得写入日志、持久化或以任意形式复制到高寿命缓冲。
 pub const TlsCryptoInfo = extern struct {
     cipher_type: TlsCipherType,
     direction: u16, // 1=TX, 2=RX
@@ -36,6 +41,17 @@ pub const TlsCryptoInfo = extern struct {
     iv: [16]u8, // 初始向量
     salt: [4]u8, // 盐值
     reserved: [4]u8 = [_]u8{0} ** 4,
+
+    /// F10: 安全清零密钥敏感字段（volatile 写，防止编译器将“看似无后续读”的清零优化掉）。
+    /// 不动 cipher_type/direction 等元数据，仅供生命周期结束时抹除密钥材料。
+    pub fn secureZero(self: *TlsCryptoInfo) void {
+        const kp: *volatile [32]u8 = &self.key;
+        kp.* = [_]u8{0} ** 32;
+        const ip: *volatile [16]u8 = &self.iv;
+        ip.* = [_]u8{0} ** 16;
+        const sp: *volatile [4]u8 = &self.salt;
+        sp.* = [_]u8{0} ** 4;
+    }
 };
 
 comptime {

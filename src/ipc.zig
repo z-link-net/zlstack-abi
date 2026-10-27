@@ -40,6 +40,9 @@ pub const IpcMsgType = enum(u8) {
 
 /// IPC 消息头部 (extern struct, C ABI 兼容)
 pub const IpcHeader = extern struct {
+    // F7 魔数命名空间："ZLST" 为 IPC UDS 报文头的根魔数，被 zlstack io.zig /
+    // zlcore ipc.zig 以硬编码字面量校验（跨仓契约），不得单方改值。
+    // 控制环("ZLSC")/管理协议("ZLMG") 各自使用独立魔数，见 shm_control / mgmt_proto。
     magic: u32 = 0x5A4C5354, // "ZLST"
     msg_type: IpcMsgType,
     reserved: u8 = 0,

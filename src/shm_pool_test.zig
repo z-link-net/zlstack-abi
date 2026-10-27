@@ -467,6 +467,122 @@ test "repairTxBatchClaimant is no-op when claimant still alive" {
     _ = mask;
 }
 
+test "repairCloseBatchClaimant trims dead claimant's unpublished tail" {
+    // F1（与 tx 环同构）：Close 生产者 CAS 预留 2 槽后崩溃，仅发布第 0 槽，
+    // 写游标停在 +2。消费端先取就绪前缀，下一次消费时惰性定稿死槽。
+    var pool = try testPool(8);
+    defer deinitTestPool(&pool);
+
+    const dead_pid: i32 = -1;
+    try std.testing.expect(!parent.processIsAlive(dead_pid));
+
+    const mask = pool.header.lifecycle_ring_mask;
+    const w0 = pool.header.close_write_index.load(.monotonic); // 0
+    const slot0 = &pool.close_ring[w0 & mask];
+    slot0.conn_id = 999;
+    slot0.sequence.store(w0 + 1, .release);
+    pool.header.close_write_index.store(w0 + 2, .release);
+    pool.header.close_batch_claimant.store(parent.encodeLockHolder(dead_pid), .release);
+
+    var out: [4]u64 = undefined;
+    const got = pool.closePopBatch(out[0..]);
+    try std.testing.expectEqual(@as(usize, 1), got);
+    try std.testing.expectEqual(@as(u64, 999), out[0]);
+
+    // 第二次：队首未就绪且 claimant 已死 → 惰性定稿，回退写游标至读游标。
+    const got2 = pool.closePopBatch(out[0..]);
+    try std.testing.expectEqual(@as(usize, 0), got2);
+    try std.testing.expectEqual(
+        pool.header.close_read_index.load(.monotonic),
+        pool.header.close_write_index.load(.monotonic),
+    );
+    try std.testing.expectEqual(@as(u64, 0), pool.header.close_batch_claimant.load(.monotonic));
+}
+
+test "repairCloseBatchClaimant is no-op when claimant still alive" {
+    // F1: claimant = 当前存活进程 → 不可回退（正常在途发布）。
+    var pool = try testPool(8);
+    defer deinitTestPool(&pool);
+
+    const w0 = pool.header.close_write_index.load(.monotonic);
+    pool.header.close_write_index.store(w0 + 2, .release);
+    pool.header.close_batch_claimant.store(parent.encodeLockHolder(std.c.getpid()), .release);
+
+    try std.testing.expect(!pool.repairCloseBatchClaimant());
+    try std.testing.expectEqual(w0 + 2, pool.header.close_write_index.load(.monotonic));
+    try std.testing.expect(pool.header.close_batch_claimant.load(.monotonic) != 0);
+}
+
+test "releaseBuffer guards against refcount underflow on double release" {
+    // F2: 重复归还不得把 refcount 从 0 fetchSub 回绕为 0xFFFFFFFF，
+    // 也不得重复入 free 栈（否则 buffer 双重回收→数据破坏）。
+    var pool = try testPool(16);
+    defer deinitTestPool(&pool);
+
+    const buf = pool.allocBuffer().?; // refcount=1
+    pool.releaseBuffer(buf); // →0，回收
+    try std.testing.expectEqual(@as(u32, 0), pool.ref_counts[buf].load(.acquire));
+    const top_after = pool.header.free_stack_top;
+
+    // 二次归还：refcount 已为 0 → 拒绝递减，不回绕、不重复入栈。
+    pool.releaseBuffer(buf);
+    try std.testing.expectEqual(@as(u32, 0), pool.ref_counts[buf].load(.acquire));
+    try std.testing.expectEqual(top_after, pool.header.free_stack_top);
+
+    // 批量路径同防护：对同一 buf 二次批量归还也不得回绕。
+    const ids = [_]u32{buf};
+    pool.releaseBufferBatch(&ids);
+    try std.testing.expectEqual(@as(u32, 0), pool.ref_counts[buf].load(.acquire));
+}
+
+test "poolRegionOffsets is the single source of truth for mapped layout" {
+    // F3: poolRegionOffsets 必须与 createOrOpen 实际映射、calculateRequiredSize
+    // 权威输出完全同源；区域偏移单调递增且 64 对齐。
+    const buffer_count: u32 = 64;
+    const buffer_size: u32 = 2048;
+    const ring_capacity: u32 = 16;
+    const ctrl_cap = shm_control.AppControlShm.RING_CAPACITY;
+    const reg = parent.ShmPool.poolRegionOffsets(buffer_count, buffer_size, ring_capacity, ctrl_cap);
+
+    // 与 size 公式同源（同一函数派生，必须相等）。
+    try std.testing.expectEqual(
+        parent.ShmPool.calculateRequiredSizeWithControlCapacity(buffer_count, buffer_size, ring_capacity, ctrl_cap),
+        reg.total_size,
+    );
+
+    // 偏移单调递增 + 64 对齐（header 之后起）。
+    const seq = [_]usize{ reg.rx_ring, reg.tx_ring, reg.ref_counts, reg.free_stack, reg.lend_stack, reg.accept_ring, reg.close_ring, reg.udp_rx_ring, reg.buffers, reg.control_shm };
+    var prev_hdr = std.mem.alignForward(usize, @sizeOf(parent.ShmPoolHeader), 64);
+    try std.testing.expectEqual(prev_hdr, reg.rx_ring);
+    for (seq) |off| {
+        try std.testing.expectEqual(@as(usize, 0), off % 64);
+        try std.testing.expect(off >= prev_hdr);
+        prev_hdr = off;
+    }
+    try std.testing.expect(reg.control_shm + 1 <= reg.total_size);
+
+    // 与实际 createOrOpen 映射交叉校验：header→rx_ring 基址差、control_shm 偏移一致。
+    var pool = try ShmPool.createOrOpenWithControlCapacityUsingAllocator(
+        "/dev/shm/zlstack_abi_region_offsets_test",
+        buffer_count,
+        buffer_size,
+        ring_capacity,
+        ctrl_cap,
+        shm_control.SHM_ABI_VERSION_1,
+        true,
+        std.testing.allocator,
+    );
+    defer {
+        pool.unlink();
+        pool.close();
+    }
+    const base = @intFromPtr(pool.header);
+    try std.testing.expectEqual(reg.rx_ring, @intFromPtr(pool.rx_ring.ptr) - base);
+    try std.testing.expectEqual(reg.buffers, @intFromPtr(pool.buffers.ptr) - base);
+    try std.testing.expectEqual(reg.control_shm, pool.control_shm_offset);
+    try std.testing.expectEqual(reg.total_size, pool.mapped_size);
+}
+
 test "drain index anomaly recovery releases pending buffers (no leak)" {
     // P1-ABI-2026-10 t3：sub-ring 写游标异常（diff>cap）时，丢弃待处理描述符前
     // 归还其 SHM buffer，杜绝泄漏；跳过 refcount==0 陈槽防重复归还。
