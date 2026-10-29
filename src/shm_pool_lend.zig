@@ -87,7 +87,11 @@ pub fn lendReturnChunkForQueue(self: *ShmPool, queue_id: u32, chunk_idx: u64) vo
             return;
         }
         const slot = @as(usize, queue_id) * MAX_LEND_STACK_PER_QUEUE + @as(usize, @intCast(chunk_idx - q_geom.chunk_base));
-        if (slot < self.lend_stack.len) self.lend_stack[slot] = unpacked.chunk;
+        if (slot >= self.lend_stack.len) {
+            std.log.warn("ShmPool: lendReturnChunkForQueue slot out of bounds: slot={} len={}", .{ slot, self.lend_stack.len });
+            return;
+        }
+        self.lend_stack[slot] = unpacked.chunk;
         const new_head = packHead(unpacked.tag +% 1, @as(u32, @intCast(chunk_idx)));
         if (q_geom.free_head.cmpxchgWeak(head, new_head, .acq_rel, .monotonic) == null) {
             // Phase 8 / Task 12.3: 空闲计数回收
@@ -110,7 +114,11 @@ pub fn lendReturnChunk(self: *ShmPool, chunk_idx: u64) void {
             return;
         }
         const slot = @as(usize, @intCast(chunk_idx - self.header.lend_chunk_base));
-        if (slot < self.lend_stack.len) self.lend_stack[slot] = unpacked.chunk;
+        if (slot >= self.lend_stack.len) {
+            std.log.warn("ShmPool: lendReturnChunk slot out of bounds: slot={} len={}", .{ slot, self.lend_stack.len });
+            return;
+        }
+        self.lend_stack[slot] = unpacked.chunk;
         const new_head = packHead(unpacked.tag +% 1, @as(u32, @intCast(chunk_idx)));
         // cmpxchgWeak 成功返回 null → 完成；失败返回实际值 → 重试。
         if (self.header.lend_free_head.cmpxchgWeak(head, new_head, .acq_rel, .monotonic) == null) {

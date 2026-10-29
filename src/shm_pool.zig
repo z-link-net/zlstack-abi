@@ -840,13 +840,7 @@ pub const ShmPool = struct {
 
     /// 获取当前水位线级别 (Normal / Warning / Critical)
     pub fn getWatermark(self: *const Self) WatermarkLevel {
-        const total = self.header.buffer_count -| 1;
-        const free = self.header.free_stack_top;
-        const used = total -| free;
-        const ratio = if (total > 0) @as(f32, @floatFromInt(used)) / @as(f32, @floatFromInt(total)) else 0.0;
-        if (ratio >= 0.85) return .critical;
-        if (ratio >= 0.70) return .warning;
-        return .normal;
+        return self.getStats().watermark;
     }
 
     /// 支持三级水位线反压管制的 Buffer 分配
@@ -867,7 +861,10 @@ pub const ShmPool = struct {
 
         self.header.free_stack_top -= 1;
         const buf_idx = self.free_stack[self.header.free_stack_top];
-        if (buf_idx == 0) return null;
+        if (buf_idx == 0) {
+            self.header.free_stack_top += 1;
+            return null;
+        }
 
         // 初始引用计数设为 1
         self.ref_counts[buf_idx].store(1, .release);
@@ -1155,10 +1152,12 @@ pub const ShmPool = struct {
     /// RX 环占用（所有 sub-ring 占用求和），供 daemon 诊断 app 消费停滞。
     pub fn rxRingOccupancy(self: *const Self) u64 {
         var total: u64 = 0;
+        const cap = @as(u64, self.header.sub_ring_capacity);
         for (&self.header.rx_sub_rings) |*sr| {
             const w = sr.write_index.load(.monotonic);
             const r = sr.read_index.load(.monotonic);
-            total += (w -% r);
+            const diff = w -% r;
+            total += @min(diff, cap);
         }
         return total;
     }
@@ -1167,6 +1166,9 @@ pub const ShmPool = struct {
     pub fn forceReclaimRxSlot(self: *Self) ?ShmDescriptor {
         for (0..MAX_SHM_SHARDS) |s| {
             const sr = &self.header.rx_sub_rings[s];
+            if (sr.drain_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) continue;
+            defer sr.drain_lock.store(false, .release);
+
             const r = sr.read_index.load(.monotonic);
             const w = sr.write_index.load(.monotonic);
             if (r == w) continue;
@@ -1263,10 +1265,12 @@ pub const ShmPool = struct {
     /// UDP 环占用（所有 sub-ring 占用求和）
     pub fn udpRingOccupancy(self: *const Self) u64 {
         var total: u64 = 0;
+        const cap = @as(u64, self.header.udp_sub_ring_capacity);
         for (&self.header.udp_rx_sub_rings) |*sr| {
             const w = sr.write_index.load(.monotonic);
             const r = sr.read_index.load(.monotonic);
-            total += (w -% r);
+            const diff = w -% r;
+            total += @min(diff, cap);
         }
         return total;
     }

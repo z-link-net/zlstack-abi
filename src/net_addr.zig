@@ -140,10 +140,11 @@ pub const SocketAddr = extern struct {
         return null;
     }
 
-    /// 统一转为规范 IPv4-Mapped IPv6 表示
+    /// 统一转为规范 IPv4-Mapped IPv6 表示（仅 IPv4 地址转为 IPv4-Mapped IPv6，其余保持原样）
     pub fn toIpv6(self: SocketAddr) SocketAddr {
         if (self.family == .inet6) return self;
-        return fromIpv4Mapped(self.addr.v4, self.getPort());
+        if (self.family == .inet) return fromIpv4Mapped(self.addr.v4, self.getPort());
+        return self;
     }
 
     /// 比较两个 SocketAddr 是否等价（支持 IPv4 与对应 IPv4-Mapped IPv6 的跨协议等价性匹配）

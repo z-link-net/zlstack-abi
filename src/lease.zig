@@ -270,6 +270,7 @@ pub const LeaseTracker = struct {
     pub fn reclaimOrphansByPid(self: *LeaseTracker, pid: i32, out_reclaimed_slots: []u32) usize {
         var count: usize = 0;
         for (0..SHARDS) |s| {
+            if (count >= out_reclaimed_slots.len) break;
             const g = &self.guards[s];
             g.lock();
             if (self.shard_live[s] == 0) { // 空片快路径：跳过整段 256 槽线性扫描
@@ -279,11 +280,10 @@ pub const LeaseTracker = struct {
             const start = s * SLOTS_PER_SHARD;
             const end = start + SLOTS_PER_SHARD;
             for (self.entries[start..end], start..) |*entry, idx| {
+                if (count >= out_reclaimed_slots.len) break;
                 if (entry.state != @intFromEnum(LeaseState.free) and entry.borrowed_pid == pid) {
-                    if (count < out_reclaimed_slots.len) {
-                        out_reclaimed_slots[count] = @intCast(idx);
-                        count += 1;
-                    }
+                    out_reclaimed_slots[count] = @intCast(idx);
+                    count += 1;
                     entry.state = @intFromEnum(LeaseState.free);
                     entry.conn_id = 0;
                     entry.borrowed_pid = 0;
@@ -372,6 +372,29 @@ test "LeaseTracker borrow, return and reclaim flow" {
     try std.testing.expectEqual(@as(usize, 1), count);
     try std.testing.expectEqual(@as(u32, 20), reclaimed[0]);
     try std.testing.expectEqual(@as(usize, 0), tracker.active_count.load(.monotonic));
+}
+
+test "LeaseTracker reclaimOrphansByPid halts at buffer capacity without dropping slots" {
+    var tracker = LeaseTracker.init();
+    _ = tracker.markBorrowed(1, 0x1, 2000, .lent_rx, 1_000);
+    _ = tracker.markBorrowed(2, 0x2, 2000, .lent_rx, 1_000);
+    _ = tracker.markBorrowed(3, 0x3, 2000, .lent_rx, 1_000);
+    try std.testing.expectEqual(@as(usize, 3), tracker.active_count.load(.monotonic));
+
+    // Reclaim with buffer of size 2 (smaller than total orphaned slots = 3)
+    var buf: [2]u32 = undefined;
+    const batch1 = tracker.reclaimOrphansByPid(2000, &buf);
+    try std.testing.expectEqual(@as(usize, 2), batch1);
+    try std.testing.expectEqual(@as(usize, 1), tracker.active_count.load(.monotonic));
+
+    // Second batch reclaims the remaining 1 slot
+    const batch2 = tracker.reclaimOrphansByPid(2000, &buf);
+    try std.testing.expectEqual(@as(usize, 1), batch2);
+    try std.testing.expectEqual(@as(usize, 0), tracker.active_count.load(.monotonic));
+
+    // Third batch finds no more orphans
+    const batch3 = tracker.reclaimOrphansByPid(2000, &buf);
+    try std.testing.expectEqual(@as(usize, 0), batch3);
 }
 
 test "LeaseTracker shard_live skip keeps sparse reclaim/timeout correct" {

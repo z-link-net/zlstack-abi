@@ -61,6 +61,16 @@ test "SocketAddr: 纯 IPv6 构造与不可转 IPv4 判定" {
     try testing.expect(v6_addr.toIpv4() == null);
 }
 
+test "SocketAddr: toIpv6 on unspec preserves family" {
+    const unspec_addr = SocketAddr{
+        .family = .unspec,
+        .port = 0,
+        .addr = .{ .v4 = 0 },
+    };
+    const converted = unspec_addr.toIpv6();
+    try testing.expectEqual(AddressFamily.unspec, converted.family);
+}
+
 test "SocketAddr: 字符串格式化打印" {
     var buf: [128]u8 = undefined;
 
