@@ -108,12 +108,16 @@ const SlotMutex = struct {
 
     fn lock(self: *SlotMutex) void {
         var spins: usize = 0;
-        while (self.state.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+        while (true) {
+            if (!self.state.load(.monotonic)) {
+                if (self.state.cmpxchgWeak(false, true, .acquire, .monotonic) == null) return;
+            }
             if (spins < 1024) {
                 spins += 1;
                 std.atomic.spinLoopHint();
             } else {
                 std.Thread.yield() catch {};
+                spins = 0;
             }
         }
     }
