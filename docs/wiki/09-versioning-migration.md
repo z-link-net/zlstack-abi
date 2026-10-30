@@ -1,0 +1,120 @@
+# 09 · 版本演进与迁移指南
+
+> 真相源：[include/zstack_abi.h](../../include/zstack_abi.h)（ABI Versioning Policy 章节、
+> 契约规则头部）、[src/shm_pool.zig](../../src/shm_pool.zig)（`POOL_LAYOUT_VERSION`、
+> `computeLayoutHash()`、`LEGACY_HEADER_SIZE`）、
+> [src/shm_control.zig](../../src/shm_control.zig)（`SHM_ABI_VERSION_1/2`）、
+> [src/metadata.zig](../../src/metadata.zig)（semver 入口）。
+> 稳定性分级流程见 [lifecycle/abi-lifecycle.md](../lifecycle/abi-lifecycle.md)。
+
+本页给出「改了契约之后，谁会受影响、要不要同步重建、如何兼容旧二进制」的操作性指引，
+与 [06 布局防漂移](06-drift-protection.md)（机制层）互补：06 讲**怎么被机器拦住**，
+本页讲**版本号该不该动、动了怎么迁移**。
+
+## 1. 三套彼此独立的版本轴
+
+契约里同时存在三条**互不等价**的版本轴，改任何一条前必须先确认动的是哪一轴：
+
+| 版本轴 | 当前位置 | 语义 | 何时 bump |
+|--------|----------|------|-----------|
+| **ABI semver** | `0.1.0`（三处同步：`metadata.zig`、`build.zig.zon`、C 头 `ZLSTACK_ABI_VERSION_*`） | 面向 C/SDK 用户的**符号契约**稳定性 | 见 §2 规则表 |
+| **SHM 池布局版本** | `POOL_LAYOUT_VERSION = 1`（`shm_pool.zig`） | daemon↔app **共享内存二进制布局**兼容性 | 任何影响池布局的字段/常量/对齐改动 |
+| **控制环 ABI 版本** | `SHM_ABI_VERSION_1`（固定 32768）/ `SHM_ABI_VERSION_2`（动态 65536/131072）（`shm_control.zig`） | `AppControlShm` accept/close 环的**容量寻址模式** | 需要动态环容量时按能力位协商，非破坏式 |
+
+> 关键区分：**ABI semver 不变不代表 SHM 布局可随意改**。两个进程即使链接同一
+> `zstack_abi.h`，只要 `ShmPoolHeader` 布局不同就会静默错位——这正是
+> `POOL_LAYOUT_VERSION` + `layout_hash` 独立管辖的原因（见 §3）。
+
+## 2. ABI semver 判定表（C 头 ABI Versioning Policy）
+
+| 变更类型 | 版本段 | 是否破坏二进制兼容 |
+|----------|--------|--------------------|
+| 字段添加 / 重排 / 删除（非 reserved 区） | **MAJOR** | 是 |
+| 错误码重定义（改已有值） | **MAJOR** | 是 |
+| 函数签名修改（参数/返回类型） | **MAJOR** | 是 |
+| 新增不影响旧符号的 API | **MINOR**（v1.1） | 否 |
+| 文档 / 内部重构 | **PATCH**（v1.0.1） | 否 |
+
+演进四规则（append-only 纪律，[01 §5](01-architecture.md#5-abi-演进规则)）在版本判定中的落地：
+
+- **只用 reserved 区或尾部追加字段** → 可保持 MINOR/PATCH（旧字段 offset 不变，
+  布局探针与 `layout_hash` 需同步更新常量表，但 semver 不必跳 MAJOR）；
+- **枚举值只增不改不复用** → 错误码/事件类型/IPC 消息类型/MgmtHeader 的 `MsgType`
+  皆如此（`-99`、`reset=8`、`set_tls_crypto=15`、`0x05xx` 段追加均不触发 MAJOR）；
+- 一旦动了既有字段的顺序/大小或删除 → 必须 MAJOR，且需 daemon、app、SDK 全链路同批发布。
+
+## 3. SHM 池布局版本与 layout_hash 迁移
+
+`ShmPoolHeader.layout_hash` 是 FNV-1a 64 位指纹（offset basis `0xcbf29ce484222325`、
+prime `0x100000001b3`），由 `computeLayoutHash()` 折叠：`POOL_LAYOUT_VERSION`、
+全部跨进程几何常量、以及 **11 个关键类型的 size/align 及每个字段的 offset**（F4 全量折叠）：
+
+```text
+ShmPoolHeader  ShmSlot  ShmSubRing  ShmUdpDesc  ShmDescriptor
+ShmAcceptSlot  ShmCloseSlot  LendQueueGeometry
+AppControlShm  AppAcceptEntry  AppCloseEntry
+```
+
+迁移规则：
+
+1. **改了上述任一类型的字段** → 指纹自动变化，opener 会拒绝映射（fail-closed），
+   同时应把 `POOL_LAYOUT_VERSION` 显式 +1，作为「刻意破坏布局兼容」的人类可读信号。
+2. **daemon 与 app 必须同批重建**：指纹/版本任一不匹配即「启动即失败」，
+   绝不带着错位布局继续运行。
+3. **旧版 creator 未写指纹（`layout_hash == 0`）的兼容路径**：非 creator opener 检测到
+   指纹为 0 时启用 `LEGACY_HEADER_SIZE = 3712` 的历史布局推算，
+   以便新版二进制仍能挂载尚未升级的旧池（`calculateRequiredSize` 与
+   `poolRegionOffsetsWithHeaderSize` 保持同源）。新池一律写指纹，legacy 分支仅用于过渡。
+
+> 指纹与探针的分工：探针（`test-abi-c`）在**编译/CI 时**裁决「本次构建内 Zig↔C 一致」；
+> `layout_hash` 在**运行时**裁决「这两个已编译进程能否共享这块池」。两者不可互相替代。
+
+## 4. 控制环 ABI v1 → v2 的兼容演进（非破坏范例）
+
+`AppControlShm` 从 v1（固定容量 32768）演进到 v2（动态 65536/131072）是一次
+教科书式的**非破坏式** append-only 变更：
+
+- 未新增/重排字段，仅在 `abi_version` 上区分，并置能力位
+  `SHM_CAP_DYNAMIC_RING`（bit 0，与 `ipc.NEG_CAP_DYNAMIC_RING` 同一数值来源）；
+- v2 下 `getCloseEntries()` 依据运行时 `ring_capacity` 重算 close 区偏移
+  （与 `calculateTotalSize` 同源），v1 读取路径不受影响；
+- 协商发生在 `register_app`：app 上报 `min_ring_capacity` / `requested_abi_version`，
+  daemon 回 `negotiated_abi_version` / `negotiated_ring_capacity` / `negotiated_capabilities`；
+- **旧 app 遇到未知能力位必须忽略**，退化为 v1 行为——这正是 append-only 协商纪律的价值。
+
+对照 [03 §5.2](03-shm-contract.md#52-环头部与协商元数据) 与
+[04 §1.3](04-control-plane.md#13-注册与能力协商registerappreq--resp)。
+
+## 5. 符号面迁移（`zlstack_*` → `zstack_*` 历史断层）
+
+早期 C 头曾声明 `zlstack_*` 前缀的运行时入口，但无任何 provider 导出对应符号
+（契约/实现断层，台账 F07）。P1 修复后的现行事实：
+
+- 运行时 API **唯一前缀是 `zstack_*`**，由 provider 实际导出
+  （embedded `libzlstack` 或 client `libzlstack_sdk`，二选一）；
+- `zlstack_*` 仅保留为 daemon↔zlcore **内部 hooks** 契约符号，不再是用户 API；
+  面向用户的门面别名（`zlstack_send` 等）位于 `../zlstack-sdk/include/zlstack.h` 层；
+- 迁移到本版本的 C 用户：把运行时调用改到 `zstack_*`，链接期由
+  `tests/check_provider_matrix.py`（[06 §4 stage 6](06-drift-protection.md#4-l4a本地-fail-closed-门禁scriptsci_gatesh)）
+  保证声明与 provider 导出对齐。
+
+## 6. 迁移操作清单
+
+改动契约后按下表逐项确认（与 [06 §7 检查清单](06-drift-protection.md#7-修改契约时的检查清单)配合使用）：
+
+- [ ] 判定动的是哪一版本轴（ABI semver / `POOL_LAYOUT_VERSION` / 控制环 ABI 版本）；
+- [ ] 字段是否只落在 reserved 区或尾部追加（否则 MAJOR + 全链路同批发布）；
+- [ ] 枚举/错误码/消息类型是否有改值或复用（禁止；只增不改不复用）；
+- [ ] 同步更新：C 头声明与宏 ↔ `c_layout_oracle.zig` 常量表 ↔ comptime 断言 ↔ docstring；
+- [ ] 影响池布局 → `POOL_LAYOUT_VERSION` +1，`./scripts/ci_gate.sh` 六 stage 全绿；
+- [ ] 增删运行时符号 → 更新 provider 后跑 stage 6 provider 矩阵（sibling 需检出到同一父目录）；
+- [ ] 跨仓魔数（"ZLST"）若必须改动，需在 `../zlstack`、`../zlcore` 同步（硬编码字面量校验，见
+  [04 §0](04-control-plane.md#0-魔数命名空间f7)）；
+- [ ] 发布说明标注 daemon / app / SDK 的版本配对与重建要求（指纹会拒绝混配）。
+
+## 7. 相关页面
+
+- [01 架构与设计原则](01-architecture.md)（演进规则、符号命名）
+- [03 共享内存契约](03-shm-contract.md)（布局与指纹的完整定义）
+- [06 布局防漂移与 CI 门禁](06-drift-protection.md)（机器校验机制）
+- [lifecycle/abi-lifecycle.md](../lifecycle/abi-lifecycle.md)（稳定性分级与发布流程）
