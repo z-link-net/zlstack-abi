@@ -1041,29 +1041,71 @@ pub const ShmPool = struct {
         return .{ .pool = self };
     }
 
+    pub const PushResult = enum(u8) {
+        ok = 0,
+        ring_full = 1,
+        lock_contended = 2,
+    };
+
     /// 按 Shard 写入专属 RX Sub-Ring (MPSC: 多生产者原子锁互斥，单消费者无锁)
-    pub fn rxPushShard(self: *Self, shard_idx: usize, desc: ShmDescriptor) bool {
+    /// 返回三态结果：ok / ring_full / lock_contended (Z-4)
+    pub fn rxPushShardDetailed(self: *Self, shard_idx: usize, desc: ShmDescriptor) PushResult {
         const s = shard_idx % MAX_SHM_SHARDS;
         const ring = &self.header.rx_sub_rings[s];
 
         // 修复 B2: 多个写者（IO worker、UDS 冲刷、App 转发）并发写入时加锁，防止丢描述符与覆写
         // P2: 复用 SpinLock 的有界自旋 + yield 退避，持锁者崩溃时不再 100% 热旋
-        //（崩溃恢复见 breakStuckShardLocks，仅限 supervisor 调用）
         const push_guard = SpinLock{ .state = &ring.push_lock };
-        // P2-ABI-2026-10 t10：有界 tryLock——持锁者（并发写者）崩溃时不再无限热旋，
-        // 超时返回 false 转化为背压；调用方必须 releaseBuffer 归还（同 commit 失败语义）。
-        if (!push_guard.tryLockBounded(4096)) return false;
+        if (!push_guard.tryLockBounded(4096)) return .lock_contended;
         defer push_guard.unlock();
 
         const w = ring.write_index.load(.monotonic);
         const r = ring.read_index.load(.acquire);
         const cap = self.header.sub_ring_capacity;
-        if (w -% r >= cap) return false; // Sub-Ring 满
+        if (w -% r >= cap) return .ring_full; // Sub-Ring 满
 
         const slot_idx = s * cap + (w & self.header.sub_ring_mask);
         self.rx_ring[slot_idx].desc = desc;
         ring.write_index.store(w + 1, .release);
-        return true;
+        return .ok;
+    }
+
+    /// 兼容现有布尔接口：按 Shard 写入专属 RX Sub-Ring
+    pub fn rxPushShard(self: *Self, shard_idx: usize, desc: ShmDescriptor) bool {
+        return self.rxPushShardDetailed(shard_idx, desc) == .ok;
+    }
+
+    /// 批量写入专属 RX Sub-Ring (Z-1 / O1): 单次持锁写入整批，摊销自旋锁开销
+    pub fn rxPushShardBatch(self: *Self, shard_idx: usize, descs: []const ShmDescriptor) struct { pushed: usize, status: PushResult } {
+        if (descs.len == 0) return .{ .pushed = 0, .status = .ok };
+        const s = shard_idx % MAX_SHM_SHARDS;
+        const ring = &self.header.rx_sub_rings[s];
+
+        const push_guard = SpinLock{ .state = &ring.push_lock };
+        if (!push_guard.tryLockBounded(4096)) return .{ .pushed = 0, .status = .lock_contended };
+        defer push_guard.unlock();
+
+        const w = ring.write_index.load(.monotonic);
+        const r = ring.read_index.load(.acquire);
+        const cap = self.header.sub_ring_capacity;
+        const used = w -% r;
+        if (used >= cap) return .{ .pushed = 0, .status = .ring_full };
+
+        const avail = cap - used;
+        const to_push = @min(descs.len, avail);
+        const mask = self.header.sub_ring_mask;
+        const base_slot = s * cap;
+
+        var k: usize = 0;
+        while (k < to_push) : (k += 1) {
+            const slot_idx = base_slot + ((w +% k) & mask);
+            self.rx_ring[slot_idx].desc = descs[k];
+        }
+        ring.write_index.store(w +% to_push, .release);
+        return .{
+            .pushed = to_push,
+            .status = if (to_push < descs.len) .ring_full else .ok,
+        };
     }
 
     /// 兼容全局 rxPush：按 conn_id 自动投影到专属 Shard Sub-Ring
