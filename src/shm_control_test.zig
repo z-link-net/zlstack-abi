@@ -63,6 +63,32 @@ test "AppControlShm wrap-around mask arithmetic" {
     try testing.expectEqual(@as(u64, 42), index_overflow & mask);
 }
 
+test "AppControlShm listener pop preserves FIFO and leaves the next listener at head" {
+    var ctrl: AppControlShm = undefined;
+    ctrl.init();
+    var entries: [4]AppAcceptEntry = undefined;
+    for (&entries, 0..) |*entry, i| {
+        entry.* = std.mem.zeroes(AppAcceptEntry);
+        entry.conn_id = i + 1;
+        entry.listener_id = if (i < 2 or i == 3) 10 else 20;
+    }
+    try testing.expectEqual(@as(usize, 4), ctrl.pushAcceptBatch(&entries));
+
+    var out: [4]AppAcceptEntry = undefined;
+    try testing.expectEqual(@as(usize, 0), ctrl.popAcceptBatchForListener(20, &out));
+    try testing.expectEqual(@as(u64, 4), ctrl.getAcceptDepth());
+    try testing.expectEqual(@as(usize, 2), ctrl.popAcceptBatchForListener(10, &out));
+    try testing.expectEqual(@as(u64, 1), out[0].conn_id);
+    try testing.expectEqual(@as(u64, 2), out[1].conn_id);
+    try testing.expectEqual(@as(u64, 20), ctrl.peekAcceptListenerId().?);
+    try testing.expectEqual(@as(usize, 1), ctrl.popAcceptBatchForListener(20, &out));
+    try testing.expectEqual(@as(u64, 3), out[0].conn_id);
+    try testing.expectEqual(@as(u64, 10), ctrl.peekAcceptListenerId().?);
+    try testing.expectEqual(@as(usize, 1), ctrl.popAcceptBatchForListener(10, &out));
+    try testing.expectEqual(@as(u64, 4), out[0].conn_id);
+    try testing.expectEqual(@as(u64, 0), ctrl.getAcceptDepth());
+}
+
 test "AppControlShm ABI layout stability and zero drift" {
     // 验证既有字段偏移严格不变 (零漂移)
     try testing.expectEqual(@as(usize, 0), @offsetOf(AppControlShm, "accept_write_index"));

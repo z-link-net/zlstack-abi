@@ -251,6 +251,28 @@ pub const AppControlShm = extern struct {
         return to_pop;
     }
 
+    /// Pop only the FIFO prefix owned by `listener_id`. Entries for another
+    /// listener stay at the head for its routed accept notification.
+    pub fn popAcceptBatchForListener(self: *AppControlShm, listener_id: u64, out: []AppAcceptEntry) usize {
+        if (out.len == 0) return 0;
+        const mask = self.getRingMask();
+        const accept_slice = self.getAcceptEntries();
+        const r = self.accept_read_index.load(.monotonic);
+        const w = self.accept_write_index.load(.acquire);
+        if (r == w) return 0;
+
+        const available = w -% r;
+        const limit = @min(out.len, available);
+        var count: usize = 0;
+        while (count < limit) : (count += 1) {
+            const entry = accept_slice[@as(usize, @intCast((r + count) & mask))];
+            if (entry.listener_id != listener_id) break;
+            out[count] = entry;
+        }
+        if (count > 0) self.accept_read_index.store(r + count, .release);
+        return count;
+    }
+
     /// Close 环批量推入 (App 侧独占单生产者)
     pub fn pushCloseBatch(self: *AppControlShm, entries: []const AppCloseEntry) usize {
         if (entries.len == 0) return 0;
