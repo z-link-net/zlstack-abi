@@ -39,14 +39,14 @@ pub const Config = extern struct {
     reserved: [4]u64 = .{ 0, 0, 0, 0 },
 };
 
-test "Config total size is 56 bytes" {
+test "config: Config total size is 56 bytes" {
     // 2+2+4+4+4+4+4 = 24, then 32 bytes reserved = 56
     // 实际 Zig extern struct 会按 max align 对齐
     // 让我们直接用 @sizeOf 验证（必须 == 56）
     try testing.expectEqual(@as(usize, 56), @sizeOf(Config));
 }
 
-test "Config default values match v1 spec" {
+test "config: Config default values match v1 spec" {
     const c: Config = .{};
     try testing.expectEqual(@as(u16, 1), c.workers);
     try testing.expectEqual(@as(u16, 0), c.port);
@@ -57,7 +57,7 @@ test "Config default values match v1 spec" {
     try testing.expectEqual(@as(u32, 10_000), c.close_timeout_ms);
 }
 
-test "Config field offsets match C ABI order" {
+test "config: Config field offsets match C ABI order" {
     // 验证字段顺序（与 C 头一致）
     try testing.expectEqual(@as(usize, 0), @offsetOf(Config, "workers"));
     try testing.expectEqual(@as(usize, 2), @offsetOf(Config, "port"));

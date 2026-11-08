@@ -10,7 +10,7 @@ const AppControlShm = shm_control.AppControlShm;
 const net_addr = @import("net_addr.zig");
 const SocketAddr = net_addr.SocketAddr;
 
-test "AppAcceptEntry and AppCloseEntry sizes and alignments" {
+test "shm_control: AppAcceptEntry and AppCloseEntry sizes and alignments" {
     // 验证严格尺寸
     try testing.expectEqual(@as(usize, 128), @sizeOf(AppAcceptEntry));
     try testing.expectEqual(@as(usize, 32), @sizeOf(AppCloseEntry));
@@ -20,7 +20,7 @@ test "AppAcceptEntry and AppCloseEntry sizes and alignments" {
     try testing.expectEqual(@as(usize, 0), 64 % @sizeOf(AppCloseEntry));
 }
 
-test "AppControlShm initialization and cursor alignment" {
+test "shm_control: AppControlShm initialization and cursor alignment" {
     var ctrl: AppControlShm = undefined;
     ctrl.init();
 
@@ -51,7 +51,7 @@ test "AppControlShm initialization and cursor alignment" {
     try testing.expect(cr_offset >= cw_offset + 64);
 }
 
-test "AppControlShm wrap-around mask arithmetic" {
+test "shm_control: AppControlShm wrap-around mask arithmetic" {
     const mask = AppControlShm.RING_MASK;
     const cap = AppControlShm.RING_CAPACITY;
 
@@ -63,7 +63,7 @@ test "AppControlShm wrap-around mask arithmetic" {
     try testing.expectEqual(@as(u64, 42), index_overflow & mask);
 }
 
-test "AppControlShm listener pop preserves FIFO and leaves the next listener at head" {
+test "shm_control: AppControlShm listener pop preserves FIFO and leaves the next listener at head" {
     var ctrl: AppControlShm = undefined;
     ctrl.init();
     var entries: [4]AppAcceptEntry = undefined;
@@ -89,7 +89,7 @@ test "AppControlShm listener pop preserves FIFO and leaves the next listener at 
     try testing.expectEqual(@as(u64, 0), ctrl.getAcceptDepth());
 }
 
-test "AppControlShm ABI layout stability and zero drift" {
+test "shm_control: AppControlShm ABI layout stability and zero drift" {
     // 验证既有字段偏移严格不变 (零漂移)
     try testing.expectEqual(@as(usize, 0), @offsetOf(AppControlShm, "accept_write_index"));
     try testing.expectEqual(@as(usize, 64), @offsetOf(AppControlShm, "accept_read_index"));
@@ -117,7 +117,7 @@ test "AppControlShm ABI layout stability and zero drift" {
     try testing.expectEqual(@sizeOf(AppControlShm), AppControlShm.calculateTotalSize(32768));
 }
 
-test "AppControlShm version negotiation and dynamic capacity fallback" {
+test "shm_control: AppControlShm version negotiation and dynamic capacity fallback" {
     var ctrl: AppControlShm = undefined;
 
     // 1. 默认 init() 走 v1 传统模式
@@ -157,7 +157,7 @@ test "AppControlShm version negotiation and dynamic capacity fallback" {
     try testing.expect(ctrl.isAcceptWatermarkHigh(85));
 }
 
-test "AppControlShm v2 getCloseEntries dynamic offset addressing" {
+test "shm_control: AppControlShm v2 getCloseEntries dynamic offset addressing" {
     // Task 5.1: 验证 v2 模式下 getCloseEntries() 的动态偏移寻址正确性。
     // 当 ring_capacity != RING_CAPACITY (32768) 时，close_entries 的起始偏移
     // 必须按实际 capacity 动态计算，而非依赖编译期固定偏移。

@@ -61,6 +61,8 @@ zlstack-abi 是 Z-Link-Net 生态的 **v1 ABI 契约层**，处于「守护进�
 
 ## 4. 符号命名规范（zstack_* vs zlstack_*）
 
+> 通用 Zig 标识符命名（类型/函数/常量/error）见跨仓基线 [docs/coding-conventions.md](../../../docs/coding-conventions.md)；本节只约束 C ABI 符号，ABI 的 snake_case 与宏大小写属于基线 §6 例外。
+
 历史上 C 头曾声明 `zlstack_*` 前缀的运行时 API，但**没有任何 provider 导出这些符号**
 （契约/实现断层，整改台账 F07）。P1 修复后的现行规范：
 

@@ -67,7 +67,7 @@ pub const TlsOffloadState = enum(u32) {
     fallback_software = 3, // 硬件失败降级回退为软件模式
 };
 
-test "tls crypto info size and alignment" {
+test "tls_offload: tls crypto info size and alignment" {
     try std.testing.expectEqual(@as(usize, 80), @sizeOf(TlsCryptoInfo));
     try std.testing.expectEqual(@as(usize, 8), @alignOf(TlsCryptoInfo));
 

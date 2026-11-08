@@ -85,7 +85,7 @@ pub const LeaseId = lease.LeaseId;
 pub const ZlstackBuf = lease.ZlstackBuf;
 pub const LeaseTracker = lease.LeaseTracker;
 
-test "lib re-exports all v1 types" {
+test "lib: lib re-exports all v1 types" {
     _ = Handle;
     _ = Type;
     _ = Error;

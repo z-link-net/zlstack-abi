@@ -279,7 +279,7 @@ pub fn expectedRequestLen(msg_type: IpcMsgType) ?usize {
     };
 }
 
-test "negotiated capability registry is consistent" {
+test "ipc: negotiated capability registry is consistent" {
     // 动态环位与 shm_control 契约同源
     try std.testing.expectEqual(@as(u64, 1), NEG_CAP_DYNAMIC_RING);
     try std.testing.expectEqual(shm_control.SHM_CAP_DYNAMIC_RING, NEG_CAP_DYNAMIC_RING);

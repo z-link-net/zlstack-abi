@@ -8,6 +8,7 @@ pub const ShmDescriptor = ipc.ShmDescriptor;
 
 // Task 7.2: 子模块 re-export
 const __shm_pool_lend = @import("shm_pool_lend.zig");
+const swallowed = @import("swallowed.zig");
 comptime {
     _ = @import("shm_pool_test.zig");
 }
@@ -382,7 +383,9 @@ pub const ShmPool = struct {
                 if (spins < 1024) {
                     std.atomic.spinLoopHint();
                 } else {
-                    std.Thread.yield() catch {};
+                    std.Thread.yield() catch {
+                        swallowed.note(.thread_yield);
+                    };
                     spins = 0;
                 }
             }
@@ -403,7 +406,9 @@ pub const ShmPool = struct {
                 if (spins < 1024) {
                     std.atomic.spinLoopHint();
                 } else {
-                    std.Thread.yield() catch {};
+                    std.Thread.yield() catch {
+                        swallowed.note(.thread_yield);
+                    };
                 }
             }
             return self.state.cmpxchgWeak(false, true, .acquire, .monotonic) == null;
@@ -1417,7 +1422,9 @@ pub const ShmPool = struct {
             {
                 var spins: usize = 0;
                 while (spins < 1024) : (spins += 1) std.atomic.spinLoopHint();
-                std.Thread.yield() catch {};
+                std.Thread.yield() catch {
+                    swallowed.note(.thread_yield);
+                };
             }
         }
     }
@@ -1464,7 +1471,9 @@ pub const ShmPool = struct {
                             spins += 1;
                             std.atomic.spinLoopHint();
                         } else {
-                            std.Thread.yield() catch {};
+                            std.Thread.yield() catch {
+                                swallowed.note(.thread_yield);
+                            };
                         }
                     }
                     slot.desc = descs[i];
@@ -1737,7 +1746,9 @@ pub const ShmPool = struct {
                             spins += 1;
                             std.atomic.spinLoopHint();
                         } else {
-                            std.Thread.yield() catch {};
+                            std.Thread.yield() catch {
+                                swallowed.note(.thread_yield);
+                            };
                         }
                     }
                     slot.conn_id = conn_ids[i];

@@ -2,6 +2,7 @@
 //! 跨模块租约 (Lease ID) 规范、零拷贝缓冲区切片与租约生命周期跟踪表
 
 const std = @import("std");
+const swallowed = @import("swallowed.zig");
 
 /// 无效租约哨兵值
 pub const INVALID_LEASE_ID: u64 = 0;
@@ -116,7 +117,9 @@ const SlotMutex = struct {
                 spins += 1;
                 std.atomic.spinLoopHint();
             } else {
-                std.Thread.yield() catch {};
+                std.Thread.yield() catch {
+                    swallowed.note(.thread_yield);
+                };
                 spins = 0;
             }
         }
@@ -334,7 +337,7 @@ pub const LeaseTracker = struct {
 // 单元测试
 // ============================================================================
 
-test "LeaseId encode and decode roundtrip" {
+test "lease: LeaseId encode and decode roundtrip" {
     const gen: u16 = 3;
     const worker: u16 = 7;
     const slot: u32 = 12345;
@@ -346,7 +349,7 @@ test "LeaseId encode and decode roundtrip" {
     try std.testing.expectEqual(slot, LeaseId.getSlotIndex(id));
 }
 
-test "LeaseId zero protection" {
+test "lease: LeaseId zero protection" {
     const id = LeaseId.encode(0, 0, 0);
     try std.testing.expect(LeaseId.isValid(id));
     try std.testing.expectEqual(@as(u16, 0), LeaseId.getGeneration(id));
@@ -354,7 +357,7 @@ test "LeaseId zero protection" {
     try std.testing.expectEqual(@as(u32, 0), LeaseId.getSlotIndex(id));
 }
 
-test "LeaseTracker borrow, return and reclaim flow" {
+test "lease: LeaseTracker borrow, return and reclaim flow" {
     var tracker = LeaseTracker.init();
     try std.testing.expectEqual(@as(usize, 0), tracker.active_count.load(.monotonic));
 
@@ -378,7 +381,7 @@ test "LeaseTracker borrow, return and reclaim flow" {
     try std.testing.expectEqual(@as(usize, 0), tracker.active_count.load(.monotonic));
 }
 
-test "LeaseTracker reclaimOrphansByPid halts at buffer capacity without dropping slots" {
+test "lease: LeaseTracker reclaimOrphansByPid halts at buffer capacity without dropping slots" {
     var tracker = LeaseTracker.init();
     _ = tracker.markBorrowed(1, 0x1, 2000, .lent_rx, 1_000);
     _ = tracker.markBorrowed(2, 0x2, 2000, .lent_rx, 1_000);
@@ -401,7 +404,7 @@ test "LeaseTracker reclaimOrphansByPid halts at buffer capacity without dropping
     try std.testing.expectEqual(@as(usize, 0), batch3);
 }
 
-test "LeaseTracker shard_live skip keeps sparse reclaim/timeout correct" {
+test "lease: LeaseTracker shard_live skip keeps sparse reclaim/timeout correct" {
     // t9：跨分片稀疏租约下，空片跳过不得漏扫。两个不同分片的租约，
     // 回收其中一个 PID 后另一 PID 仍能被超时扫描完整发现。
     var tracker = LeaseTracker.init();
@@ -436,7 +439,7 @@ const BorrowCtx = struct {
     }
 };
 
-test "LeaseTracker markReturnedFor enforces conn ownership and generation" {
+test "lease: LeaseTracker markReturnedFor enforces conn ownership and generation" {
     var tracker = LeaseTracker.init();
     const gen1 = tracker.markBorrowed(31, 0x1111, 300, .lent_tx, 1_000_000).?;
 
@@ -456,7 +459,7 @@ test "LeaseTracker markReturnedFor enforces conn ownership and generation" {
     try std.testing.expect(!tracker.markReturnedFor(32, 0x1111, 1));
 }
 
-test "LeaseTracker generation rejects stale release after slot reuse" {
+test "lease: LeaseTracker generation rejects stale release after slot reuse" {
     var tracker = LeaseTracker.init();
     const gen1 = tracker.markBorrowed(41, 0xAAAA, 400, .lent_rx, 1_000_000).?;
     try std.testing.expect(tracker.markReturnedG(41, gen1));
@@ -476,7 +479,7 @@ test "LeaseTracker generation rejects stale release after slot reuse" {
     try std.testing.expect(!tracker.markReturnedG(41, gen2));
 }
 
-test "LeaseTracker concurrent borrow on one slot is exclusive" {
+test "lease: LeaseTracker concurrent borrow on one slot is exclusive" {
     var tracker = LeaseTracker.init();
     var ctx = BorrowCtx{ .tracker = &tracker, .slot = 7, .pid = 100 };
 
@@ -544,7 +547,7 @@ const AbaDriver = struct {
     }
 };
 
-test "LeaseTracker threaded stale-generation replay never consumes live leases" {
+test "lease: LeaseTracker threaded stale-generation replay never consumes live leases" {
     var tracker = LeaseTracker.init();
     const rounds: usize = 512;
     var raw_history: [rounds]std.atomic.Value(u16) =
@@ -564,7 +567,7 @@ test "LeaseTracker threaded stale-generation replay never consumes live leases" 
     try std.testing.expect(!tracker.markReturnedG(51, 1));
 }
 
-test "LeaseTracker return vs reclaim race terminates exactly once" {
+test "lease: LeaseTracker return vs reclaim race terminates exactly once" {
     var tracker = LeaseTracker.init();
     try std.testing.expect(tracker.markBorrowed(9, 0xBB00, 200, .lent_tx, 1_000_000) != null);
 

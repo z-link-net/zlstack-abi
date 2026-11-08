@@ -68,19 +68,19 @@ pub const Error = enum(c_int) {
 /// C 兼容类型别名
 pub const code_t = c_int;
 
-test "SUCCESS is 0 (matches ZLSTACK_SUCCESS macro)" {
+test "error: SUCCESS is 0 (matches ZLSTACK_SUCCESS macro)" {
     try testing.expectEqual(@as(c_int, 0), @intFromEnum(Error.SUCCESS));
 }
 
-test "WOULD_BLOCK is -1 (matches ZLSTACK_ERROR_WOULD_BLOCK)" {
+test "error: WOULD_BLOCK is -1 (matches ZLSTACK_ERROR_WOULD_BLOCK)" {
     try testing.expectEqual(@as(c_int, -1), @intFromEnum(Error.WOULD_BLOCK));
 }
 
-test "BAD_FD is -2 (matches ZLSTACK_ERROR_BAD_FD)" {
+test "error: BAD_FD is -2 (matches ZLSTACK_ERROR_BAD_FD)" {
     try testing.expectEqual(@as(c_int, -2), @intFromEnum(Error.BAD_FD));
 }
 
-test "all v1 error codes match C ABI values" {
+test "error: all v1 error codes match C ABI values" {
     const cases = .{
         .{ Error.SUCCESS, @as(c_int, 0) },
         .{ Error.WOULD_BLOCK, @as(c_int, -1) },
@@ -102,6 +102,6 @@ test "all v1 error codes match C ABI values" {
     }
 }
 
-test "Error is c_int sized (matches C enum)" {
+test "error: Error is c_int sized (matches C enum)" {
     try testing.expectEqual(@as(usize, @sizeOf(c_int)), @sizeOf(Error));
 }

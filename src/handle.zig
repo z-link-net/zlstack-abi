@@ -69,15 +69,15 @@ pub const Handle = struct {
 // TDD 红灯：先写测试，看它失败
 // ============================================================================
 
-test "Handle.INVALID is 0 (matches C ABI)" {
+test "handle: Handle.INVALID is 0 (matches C ABI)" {
     try testing.expectEqual(@as(u64, 0), Handle.INVALID);
 }
 
-test "Handle is 8 bytes (matches C uint64_t)" {
+test "handle: Handle is 8 bytes (matches C uint64_t)" {
     try testing.expectEqual(@as(usize, 8), @sizeOf(u64));
 }
 
-test "encode conn handle round-trips" {
+test "handle: encode conn handle round-trips" {
     const h = Handle.encode(.conn, 0x12345, 0xABCD);
     try testing.expectEqual(Type.conn, Handle.decodeType(h));
     try testing.expectEqual(@as(u16, 0xABCD), Handle.decodeShard(h));
@@ -85,7 +85,7 @@ test "encode conn handle round-trips" {
     try testing.expect(Handle.isValid(h));
 }
 
-test "encode listener handle round-trips" {
+test "handle: encode listener handle round-trips" {
     const h = Handle.encode(.listener, 0x42, 0x0001);
     try testing.expectEqual(Type.listener, Handle.decodeType(h));
     try testing.expectEqual(@as(u16, 0x0001), Handle.decodeShard(h));
@@ -93,12 +93,12 @@ test "encode listener handle round-trips" {
     try testing.expect(Handle.isValid(h));
 }
 
-test "INVALID handle is not valid" {
+test "handle: INVALID handle is not valid" {
     try testing.expect(!Handle.isValid(Handle.INVALID));
     try testing.expect(!Handle.isValid(0));
 }
 
-test "local_id = 0 still produces valid handle" {
+test "handle: local_id = 0 still produces valid handle" {
     // 注意：v1 约定 local_id 从 1 开始，0 是 INVALID 哨兵
     // 但 shard 0 + local 0 仍应能编码（虽然 decodeLocalId 会返回 0）
     const h = Handle.encode(.conn, 0, 0);

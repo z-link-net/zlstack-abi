@@ -117,7 +117,7 @@ fn runQuietChild(comptime Child: anytype, path: []const u8) !void {
     try std.testing.expectEqual(@as(u8, 0), std.os.linux.W.EXITSTATUS(status));
 }
 
-test "open rejects a short backing file before mmap" {
+test "shm_pool: open rejects a short backing file before mmap" {
     const path = "/dev/shm/zlstack_abi_short_pool_test";
     const path_z = path ++ "\x00";
     _ = std.os.linux.unlink(path_z);
@@ -139,7 +139,7 @@ test "open rejects a short backing file before mmap" {
     try std.testing.expectEqual(before, procResources(path));
 }
 
-test "header mismatch releases fd and mapping resources" {
+test "shm_pool: header mismatch releases fd and mapping resources" {
     const path = "/dev/shm/zlstack_abi_cleanup_mismatch_test";
     const path_z = path ++ "\x00";
     _ = std.os.linux.unlink(path_z);
@@ -167,7 +167,7 @@ test "header mismatch releases fd and mapping resources" {
     try std.testing.expectEqual(@as(u8, 0), std.os.linux.W.EXITSTATUS(status));
 }
 
-test "version mismatch releases fd and mapping resources" {
+test "shm_pool: version mismatch releases fd and mapping resources" {
     const path = "/dev/shm/zlstack_abi_version_mismatch_test";
     const path_z = path ++ "\x00";
     _ = std.os.linux.unlink(path_z);
@@ -180,7 +180,7 @@ test "version mismatch releases fd and mapping resources" {
     try runQuietChild(versionMismatchCleanupChild, path);
 }
 
-test "path allocation failure after mmap releases fd and mapping" {
+test "shm_pool: path allocation failure after mmap releases fd and mapping" {
     const path = "/dev/shm/zlstack_abi_alloc_failure_test";
     const path_z = path ++ "\x00";
     _ = std.os.linux.unlink(path_z);
@@ -207,7 +207,7 @@ test "path allocation failure after mmap releases fd and mapping" {
     try std.testing.expectEqual(before, procResources(path));
 }
 
-test "open accepts oversized backing file but maps declared pool length" {
+test "shm_pool: open accepts oversized backing file but maps declared pool length" {
     const path = "/dev/shm/zlstack_abi_oversized_pool_test";
     const path_z = path ++ "\x00";
     _ = std.os.linux.unlink(path_z);
@@ -228,7 +228,7 @@ test "open accepts oversized backing file but maps declared pool length" {
     try std.testing.expectEqual(required, opened.mapped_size);
 }
 
-test "aggregate RX ring capacity covers every shard" {
+test "shm_pool: aggregate RX ring capacity covers every shard" {
     for ([_]u32{ 0, 1, 2, 3, 6 }) |capacity| {
         try std.testing.expectError(error.InvalidRingCapacity, ShmPool.createOrOpen("/dev/null", 4, 64, capacity, false));
     }
@@ -254,7 +254,7 @@ test "aggregate RX ring capacity covers every shard" {
     }
 }
 
-test "P0-TASK15 lent chunk ring acquire and return lifecycle" {
+test "shm_pool: P0-TASK15 lent chunk ring acquire and return lifecycle" {
     var pool = try testPool(8);
     defer deinitTestPool(&pool);
 
@@ -288,7 +288,7 @@ test "P0-TASK15 lent chunk ring acquire and return lifecycle" {
     try std.testing.expectEqual(@as(usize, 4), reclaimed);
 }
 
-test "lend stack rejects double-return instead of self-looping" {
+test "shm_pool: lend stack rejects double-return instead of self-looping" {
     // P2-ABI-2026-10 t11：重复归还不得使 Treiber 栈自环（否则 acquire 无限
     // 重复弹出同一块）；防护后栈仍恰好回满可用。
     var pool = try testPool(8);
@@ -327,7 +327,7 @@ test "lend stack rejects double-return instead of self-looping" {
     try std.testing.expectEqual(@as(u32, 0), q.free_count.load(.acquire));
 }
 
-test "rx reservation does not publish before commit" {
+test "shm_pool: rx reservation does not publish before commit" {
     var pool = try testPool(4);
     defer deinitTestPool(&pool);
 
@@ -341,7 +341,7 @@ test "rx reservation does not publish before commit" {
     try std.testing.expectEqual(@as(u64, 7), out.conn_id);
 }
 
-test "rx reservation cancel leaves slot available" {
+test "shm_pool: rx reservation cancel leaves slot available" {
     var pool = try testPool(4);
     defer deinitTestPool(&pool);
 
@@ -356,7 +356,7 @@ test "rx reservation cancel leaves slot available" {
     try std.testing.expectEqual(@as(u64, 11), out.conn_id);
 }
 
-test "rx reservation returns null when ring is full" {
+test "shm_pool: rx reservation returns null when ring is full" {
     var pool = try testPool(4);
     defer deinitTestPool(&pool);
 
@@ -368,7 +368,7 @@ test "rx reservation returns null when ring is full" {
     try std.testing.expect(pool.rxReserve() == null);
 }
 
-test "commit reports false when target sub-ring is full and can be retried" {
+test "shm_pool: commit reports false when target sub-ring is full and can be retried" {
     // P2 回归：rxReserve 只保证聚合环未满；目标 shard 满时 commit 必须
     // 返回 false（描述符未入环），调用方据此归还缓冲区引用。
     var pool = try testPool(4); // sub_ring_capacity = 4/4 = 1
@@ -390,7 +390,7 @@ test "commit reports false when target sub-ring is full and can be retried" {
     try std.testing.expectEqual(@as(u64, 2), out.conn_id);
 }
 
-test "breakStuck lock helpers clear cross-process lock words" {
+test "shm_pool: breakStuck lock helpers clear cross-process lock words" {
     // P2 崩溃恢复逃生门：仅限 supervisor + quiescence（见函数文档），
     // 本测试只验证锁位清零语义。
     var pool = try testPool(4);
@@ -411,7 +411,7 @@ test "breakStuck lock helpers clear cross-process lock words" {
     try std.testing.expect(!pool.header.udp_rx_sub_rings[0].push_lock.load(.acquire));
 }
 
-test "repairTxBatchClaimant trims dead claimant's unpublished tail" {
+test "shm_pool: repairTxBatchClaimant trims dead claimant's unpublished tail" {
     // P1-ABI-2026-10 崩溃冻结窗口：生产者 CAS 预留 2 槽后崩溃，
     // 仅发布第 0 槽，写游标停在 +2。消费端应先拿到就绪前缀，
     // 再在下一次消费时惰性定稿死槽（回退写游标至读游标、清零 claimant）。
@@ -449,7 +449,7 @@ test "repairTxBatchClaimant trims dead claimant's unpublished tail" {
     try std.testing.expectEqual(@as(u64, 0), pool.header.tx_batch_claimant.load(.monotonic));
 }
 
-test "repairTxBatchClaimant is no-op when claimant still alive" {
+test "shm_pool: repairTxBatchClaimant is no-op when claimant still alive" {
     // claimant = 当前存活进程 → 不可回退（正常在途发布）。
     var pool = try testPool(8);
     defer deinitTestPool(&pool);
@@ -467,7 +467,7 @@ test "repairTxBatchClaimant is no-op when claimant still alive" {
     _ = mask;
 }
 
-test "repairCloseBatchClaimant trims dead claimant's unpublished tail" {
+test "shm_pool: repairCloseBatchClaimant trims dead claimant's unpublished tail" {
     // F1（与 tx 环同构）：Close 生产者 CAS 预留 2 槽后崩溃，仅发布第 0 槽，
     // 写游标停在 +2。消费端先取就绪前缀，下一次消费时惰性定稿死槽。
     var pool = try testPool(8);
@@ -499,7 +499,7 @@ test "repairCloseBatchClaimant trims dead claimant's unpublished tail" {
     try std.testing.expectEqual(@as(u64, 0), pool.header.close_batch_claimant.load(.monotonic));
 }
 
-test "repairCloseBatchClaimant is no-op when claimant still alive" {
+test "shm_pool: repairCloseBatchClaimant is no-op when claimant still alive" {
     // F1: claimant = 当前存活进程 → 不可回退（正常在途发布）。
     var pool = try testPool(8);
     defer deinitTestPool(&pool);
@@ -513,7 +513,7 @@ test "repairCloseBatchClaimant is no-op when claimant still alive" {
     try std.testing.expect(pool.header.close_batch_claimant.load(.monotonic) != 0);
 }
 
-test "releaseBuffer guards against refcount underflow on double release" {
+test "shm_pool: releaseBuffer guards against refcount underflow on double release" {
     // F2: 重复归还不得把 refcount 从 0 fetchSub 回绕为 0xFFFFFFFF，
     // 也不得重复入 free 栈（否则 buffer 双重回收→数据破坏）。
     var pool = try testPool(16);
@@ -535,7 +535,7 @@ test "releaseBuffer guards against refcount underflow on double release" {
     try std.testing.expectEqual(@as(u32, 0), pool.ref_counts[buf].load(.acquire));
 }
 
-test "poolRegionOffsets is the single source of truth for mapped layout" {
+test "shm_pool: poolRegionOffsets is the single source of truth for mapped layout" {
     // F3: poolRegionOffsets 必须与 createOrOpen 实际映射、calculateRequiredSize
     // 权威输出完全同源；区域偏移单调递增且 64 对齐。
     const buffer_count: u32 = 64;
@@ -583,7 +583,7 @@ test "poolRegionOffsets is the single source of truth for mapped layout" {
     try std.testing.expectEqual(reg.total_size, pool.mapped_size);
 }
 
-test "drain index anomaly recovery releases pending buffers (no leak)" {
+test "shm_pool: drain index anomaly recovery releases pending buffers (no leak)" {
     // P1-ABI-2026-10 t3：sub-ring 写游标异常（diff>cap）时，丢弃待处理描述符前
     // 归还其 SHM buffer，杜绝泄漏；跳过 refcount==0 陈槽防重复归还。
     var pool = try testPool(8);
@@ -614,7 +614,7 @@ test "drain index anomaly recovery releases pending buffers (no leak)" {
     try std.testing.expectEqual(sub.write_index.load(.monotonic), sub.read_index.load(.monotonic));
 }
 
-test "SlabClass sizing and alloc / slice / release lifecycle" {
+test "shm_pool: SlabClass sizing and alloc / slice / release lifecycle" {
     var pool = try testPool(8);
     defer deinitTestPool(&pool);
 
@@ -637,7 +637,7 @@ test "SlabClass sizing and alloc / slice / release lifecycle" {
     pool.releaseSlab(.slab_512b, buf_idx);
 }
 
-test "ShmPool allocBufferBatch and releaseBufferBatch" {
+test "shm_pool: ShmPool allocBufferBatch and releaseBufferBatch" {
     var pool = try testPool(16);
     defer deinitTestPool(&pool);
 
@@ -653,7 +653,7 @@ test "ShmPool allocBufferBatch and releaseBufferBatch" {
     try std.testing.expectEqual(@as(u32, 15), pool.header.free_stack_top);
 }
 
-test "ShmPool txPushBatch and txPopBatch" {
+test "shm_pool: ShmPool txPushBatch and txPopBatch" {
     var pool = try testPool(8);
     defer deinitTestPool(&pool);
 
@@ -677,7 +677,7 @@ test "ShmPool txPushBatch and txPopBatch" {
     try std.testing.expectEqual(@as(u64, 104), out_descs[3].conn_id);
 }
 
-test "P0-TASK17 lifecycle accept and close rings" {
+test "shm_pool: P0-TASK17 lifecycle accept and close rings" {
     var pool = try testPool(8);
     defer deinitTestPool(&pool);
 
@@ -709,7 +709,7 @@ test "P0-TASK17 lifecycle accept and close rings" {
     try std.testing.expectEqual(@as(u64, 1003), popped_close[2]);
 }
 
-test "ShmPool rxPushShard and drainRxRingForWorker SPSC sub-rings" {
+test "shm_pool: ShmPool rxPushShard and drainRxRingForWorker SPSC sub-rings" {
     var pool = try testPool(16); // 16 capacity -> sub_cap = 4 per shard
     defer deinitTestPool(&pool);
 
@@ -737,7 +737,7 @@ test "ShmPool rxPushShard and drainRxRingForWorker SPSC sub-rings" {
     try std.testing.expectEqual(@as(u64, 0), pool.rxRingOccupancy());
 }
 
-test "ShmPool AppControlShm mapping and initialization" {
+test "shm_pool: ShmPool AppControlShm mapping and initialization" {
     var pool = try testPool(8);
     defer deinitTestPool(&pool);
 
@@ -748,7 +748,7 @@ test "ShmPool AppControlShm mapping and initialization" {
     try std.testing.expectEqual(@as(u64, 0), pool.control_shm.close_read_index.load(.monotonic));
 }
 
-test "custom path allocator is used consistently on successful close" {
+test "shm_pool: custom path allocator is used consistently on successful close" {
     const path = "/dev/shm/zlstack_abi_path_allocator_test";
     var pool = try ShmPool.createOrOpenWithControlCapacityUsingAllocator(path, 4, 64, 4, shm_control.AppControlShm.RING_CAPACITY, shm_control.SHM_ABI_VERSION_1, true, std.testing.allocator);
     defer {

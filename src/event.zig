@@ -45,7 +45,7 @@ pub const Event = extern struct {
     reserved: [8]u32 = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
 };
 
-test "Event listener routing field contract" {
+test "event: Event listener routing field contract" {
     var ev = Event{ .event_type = .accept_ready, .conn_id = 5, .data_len = 0, .data = null };
     try testing.expectEqual(@as(u32, 0), ev.listener_id_lo32);
     ev.listener_id_lo32 = 0x1234_5678;
@@ -55,7 +55,7 @@ test "Event listener routing field contract" {
     try testing.expectEqual(@as(usize, 64), @sizeOf(Event));
 }
 
-test "Event is extern struct (C ABI compatible)" {
+test "event: Event is extern struct (C ABI compatible)" {
     // Zig 0.16 的 extern struct 遵循 C 对齐规则（size = align of largest field）
     // 验证方式：extern struct 的字段顺序与 C 声明一致
     // 这一点通过 @offsetOf 在下面的 test 中验证
@@ -76,12 +76,12 @@ test "Event is extern struct (C ABI compatible)" {
     _ = Ext;
 }
 
-test "Event total size is 64 bytes" {
+test "event: Event total size is 64 bytes" {
     // 8 (type + pad) + 8 (conn) + 8 (len) + 8 (data) + 32 (reserved) = 64
     try testing.expectEqual(@as(usize, 64), @sizeOf(Event));
 }
 
-test "Event fields are in ABI-defined order" {
+test "event: Event fields are in ABI-defined order" {
     // 用 offsetof 验证字段顺序
     try testing.expectEqual(@as(usize, 0), @offsetOf(Event, "event_type"));
     try testing.expectEqual(@as(usize, 8), @offsetOf(Event, "conn_id"));
@@ -90,7 +90,7 @@ test "Event fields are in ABI-defined order" {
     try testing.expectEqual(@as(usize, 32), @offsetOf(Event, "reserved"));
 }
 
-test "EventType enum values match C ABI" {
+test "event: EventType enum values match C ABI" {
     // Zig 端 lower_case；C 端 UPPER_CASE（值 1..7 一致）
     try testing.expectEqual(@as(c_int, 1), @intFromEnum(EventType.accept_ready));
     try testing.expectEqual(@as(c_int, 2), @intFromEnum(EventType.recv_ready));
@@ -102,7 +102,7 @@ test "EventType enum values match C ABI" {
     try testing.expectEqual(@as(c_int, 8), @intFromEnum(EventType.reset));
 }
 
-test "Event zero-init produces ACCEPT_READY(0) but we set explicit type" {
+test "event: Event zero-init produces ACCEPT_READY(0) but we set explicit type" {
     // 即使 zero-init 也不应该是有效事件（type=0 不是任何 enum 值）
     const e: Event = .{ .event_type = .recv_ready, .conn_id = 42, .data_len = 100, .data = null };
     try testing.expectEqual(EventType.recv_ready, e.event_type);
