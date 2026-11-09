@@ -376,7 +376,11 @@ pub const ShmPool = struct {
 
         pub fn lock(self: SpinLock) void {
             var spins: usize = 0;
-            while (self.state.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+            while (true) {
+                // TTAS: 优先在本地缓存行上只读自旋，避免无谓触发跨核总线独占风暴
+                if (!self.state.load(.monotonic)) {
+                    if (self.state.cmpxchgWeak(false, true, .acquire, .monotonic) == null) return;
+                }
                 spins += 1;
                 // F8: 合并冗余退避分支（原 <128 / <1024 两段行为相同）：短旋 pause 提示，
                 // 超过阈值让出 CPU，避免持锁者被调度走时长时间烧核。
@@ -392,6 +396,7 @@ pub const ShmPool = struct {
         }
 
         pub fn tryLock(self: SpinLock) bool {
+            if (self.state.load(.monotonic)) return false;
             return self.state.cmpxchgWeak(false, true, .acquire, .monotonic) == null;
         }
 
@@ -402,7 +407,10 @@ pub const ShmPool = struct {
         pub fn tryLockBounded(self: SpinLock, max_spins: usize) bool {
             var spins: usize = 0;
             while (spins < max_spins) : (spins += 1) {
-                if (self.state.cmpxchgWeak(false, true, .acquire, .monotonic) == null) return true;
+                // TTAS: 优先读本地缓存行
+                if (!self.state.load(.monotonic)) {
+                    if (self.state.cmpxchgWeak(false, true, .acquire, .monotonic) == null) return true;
+                }
                 if (spins < 1024) {
                     std.atomic.spinLoopHint();
                 } else {
@@ -411,7 +419,10 @@ pub const ShmPool = struct {
                     };
                 }
             }
-            return self.state.cmpxchgWeak(false, true, .acquire, .monotonic) == null;
+            if (!self.state.load(.monotonic)) {
+                return self.state.cmpxchgWeak(false, true, .acquire, .monotonic) == null;
+            }
+            return false;
         }
 
         pub fn unlock(self: SpinLock) void {
