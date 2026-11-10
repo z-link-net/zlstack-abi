@@ -75,4 +75,20 @@ test "P1 ShmPool: 专属 UDP SPSC Sub-Ring 批量读写" {
     const drain_count = pool.drainUdpSubRingForWorker(null, &out_batch);
     try testing.expectEqual(batch_count, drain_count);
     try testing.expectEqual(@as(u64, 0), pool.udpRingOccupancy());
+
+    // 测试 udpPushShardBatch 单次批量写入
+    var batch_in: [8]ShmUdpDesc = undefined;
+    for (0..8) |i| {
+        var d = test_desc;
+        d.slot_id = @intCast(i + 200);
+        batch_in[i] = d;
+    }
+    const batch_res = pool.udpPushShardBatch(0, &batch_in);
+    try testing.expectEqual(@as(usize, 8), batch_res.pushed);
+    try testing.expectEqual(shm_pool.ShmPool.PushResult.ok, batch_res.status);
+    try testing.expectEqual(@as(u64, 8), pool.udpRingOccupancy());
+
+    const drain_count2 = pool.drainUdpSubRingForWorker(0, &out_batch);
+    try testing.expectEqual(@as(usize, 8), drain_count2);
+    try testing.expectEqual(@as(u64, 0), pool.udpRingOccupancy());
 }

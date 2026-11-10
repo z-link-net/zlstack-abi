@@ -1242,6 +1242,39 @@ pub const ShmPool = struct {
     // P1: 专属 UDP RX SPSC 环操作 (Daemon -> App Workers)
     // =========================================================================
 
+    /// 批量写入专属 UDP RX Sub-Ring: 单次持锁写入整批，摊销自旋锁开销
+    pub fn udpPushShardBatch(self: *Self, shard_idx: usize, descs: []const ShmUdpDesc) struct { pushed: usize, status: PushResult } {
+        if (descs.len == 0) return .{ .pushed = 0, .status = .ok };
+        const s = shard_idx % MAX_SHM_SHARDS;
+        const ring = &self.header.udp_rx_sub_rings[s];
+
+        const push_guard = SpinLock{ .state = &ring.push_lock };
+        if (!push_guard.tryLockBounded(4096)) return .{ .pushed = 0, .status = .lock_contended };
+        defer push_guard.unlock();
+
+        const w = ring.write_index.load(.monotonic);
+        const r = ring.read_index.load(.acquire);
+        const cap = self.header.udp_sub_ring_capacity;
+        const used = w -% r;
+        if (used >= cap) return .{ .pushed = 0, .status = .ring_full };
+
+        const avail = cap - used;
+        const to_push = @min(descs.len, avail);
+        const mask = self.header.udp_sub_ring_mask;
+        const base_slot = s * cap;
+
+        var k: usize = 0;
+        while (k < to_push) : (k += 1) {
+            const slot_idx = base_slot + ((w +% k) & mask);
+            self.udp_rx_ring[slot_idx] = descs[k];
+        }
+        ring.write_index.store(w +% to_push, .release);
+        return .{
+            .pushed = to_push,
+            .status = if (to_push < descs.len) .ring_full else .ok,
+        };
+    }
+
     /// 按 Shard 写入专属 UDP RX Sub-Ring (MPSC: 多生产者原子锁互斥，单消费者无锁)
     pub fn udpPushShard(self: *Self, shard_idx: usize, desc: ShmUdpDesc) bool {
         const s = shard_idx % MAX_SHM_SHARDS;
