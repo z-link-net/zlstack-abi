@@ -168,7 +168,8 @@ pub const ShmPoolHeader = extern struct {
     /// P0-ABI-2026-10: 池布局指纹（append-only ABI）。creator 初始化时写入，
     /// opener 不匹配即拒绝映射——旧版/新版二进制对关键几何常量
     /// （分片数/环容量/entry 布局）的漂移在此 fail-closed，消灭静默错位。
-    /// 计算见 computeLayoutHash；0（旧版 creator 未写）同样拒绝（fail-closed）。
+    /// 计算见 computeLayoutHash；0（旧版 creator 未写）走 LEGACY_HEADER_SIZE
+    /// 兼容偏移，仍校验 magic/version/size/容量，但无法验证布局指纹。
     layout_hash: u64 align(64),
     /// P1-ABI-2026-10: alloc_lock 持锁者身份（encodeLockHolder(pid, seq)；
     /// 锁空闲时为 0）。supervisor 可据此判别持锁进程是否存活，定向救援。
@@ -249,7 +250,7 @@ pub fn processIsAlive(pid: i32) bool {
 /// P0-ABI-2026-10: 池布局指纹（FNV-1a 64）。
 /// 折叠所有跨进程几何常量与关键类型布局；任何影响共享内存布局的
 /// 改动（含刻意 bump）必须同步 bump POOL_LAYOUT_VERSION。
-/// creator 写入 header.layout_hash，opener 拒绝不一致的池。
+/// creator 写入 header.layout_hash；opener 拒绝非零不匹配值，0 走旧池兼容路径。
 pub const POOL_LAYOUT_VERSION: u64 = 1;
 
 fn hashFold(acc: *u64, val: u64) void {
@@ -633,7 +634,8 @@ pub const ShmPool = struct {
         const header: *ShmPoolHeader = @ptrCast(@alignCast(mmap_ptr.ptr));
         const base_addr = @intFromPtr(mmap_ptr.ptr);
 
-        // 计算偏移量：从 poolRegionOffsets 单一权威源取（不再在此手拼走位）。
+        // 计算偏移量：零 hash 仅作为旧池兼容标记；此路径没有指纹保护，
+        // 仍需在下方校验 header 的 magic/version/size/容量。
         const active_reg = if (!is_creator and header.layout_hash == 0)
             poolRegionOffsetsWithHeaderSize(buffer_count, buffer_size, ring_capacity, control_capacity, LEGACY_HEADER_SIZE)
         else
@@ -770,8 +772,7 @@ pub const ShmPool = struct {
                 std.log.err("ShmPool: version mismatch {} (expected 1)", .{header.version});
                 return error.InvalidVersion;
             }
-            // 布局指纹 fail-closed：新旧二进制对几何常量/entry 布局的任何漂移
-            // 在此拒绝（旧版 creator 未写指纹 = 0 的池启用 LEGACY_HEADER_SIZE 兼容）。
+            // 非零布局指纹不匹配时拒绝；旧池零 hash 保留兼容，无法证明布局一致。
             if (header.layout_hash != 0 and header.layout_hash != comptime computeLayoutHash()) {
                 std.log.err("ShmPool: layout hash mismatch 0x{x} (expected 0x{x}) — daemon/app 二进制 ABI 几何不一致，请同步重建", .{ header.layout_hash, comptime computeLayoutHash() });
                 return error.LayoutMismatch;

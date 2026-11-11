@@ -54,8 +54,9 @@
 FNV-1a 64 位，折叠 `POOL_LAYOUT_VERSION`、全部几何常量、11 个关键类型的
 size/align **及每个字段的 offset**（F4：全量折叠而非抽样）。规则：
 
-- creator 初始化时写入指纹；opener 映射后发现不匹配（或指纹为 0，即旧版未写）
-  **一律拒绝**——把 daemon/app 二进制之间的布局漂移从「静默错位」变为「启动即失败」；
+- creator 初始化时写入非零指纹；opener 对非零不匹配值**拒绝映射**；
+  零指纹旧池走 `LEGACY_HEADER_SIZE` 偏移兼容，仍校验 magic、version、pool_size
+  与 buffer/ring 参数，但没有布局指纹保护；
 - 任何影响共享内存布局的改动必须同步 bump `POOL_LAYOUT_VERSION`。
 
 ## 2. ShmPoolHeader 字段分组
@@ -268,13 +269,14 @@ creator (daemon)                          opener (app)
   |  ---- hugepage_path 经 IPC 下发 ---->      |
   |                                           |  open + mmap 同一 path
   |                                           |  校验 magic=="ZLSP"
-  |                                           |  校验 layout_hash == comptime 值
+  |                                           |  校验 layout_hash
   |                                           |     ├─ 匹配 -> poolRegionOffsets 定位区域
-  |                                           |     └─ 不匹配/为 0 -> 拒绝映射（fail-closed）
+  |                                           |     ├─ 0 -> LEGACY_HEADER_SIZE 偏移兼容
+  |                                           |     └─ 非零不匹配 -> 拒绝映射
 ```
 
-关键约束：两侧都用**同一个** `poolRegionOffsets()` 推算偏移，creator 写什么、
-opener 读什么，不存在手工复刻导致的路径分叉（F3）。
+关键约束：新池使用 `poolRegionOffsets()`；零指纹旧池的 opener 使用同源的
+`poolRegionOffsetsWithHeaderSize(..., LEGACY_HEADER_SIZE)`。零指纹不证明布局一致。
 
 ## 9. 数据面报文生命周期走查（端到端）
 

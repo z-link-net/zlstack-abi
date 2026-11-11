@@ -59,12 +59,14 @@ AppControlShm  AppAcceptEntry  AppCloseEntry
 
 1. **改了上述任一类型的字段** → 指纹自动变化，opener 会拒绝映射（fail-closed），
    同时应把 `POOL_LAYOUT_VERSION` 显式 +1，作为「刻意破坏布局兼容」的人类可读信号。
-2. **daemon 与 app 必须同批重建**：指纹/版本任一不匹配即「启动即失败」，
-   绝不带着错位布局继续运行。
+2. **非零指纹池的 daemon 与 app 必须同批重建**：指纹/版本任一不匹配即
+   「启动即失败」。零指纹旧池例外见下条。
 3. **旧版 creator 未写指纹（`layout_hash == 0`）的兼容路径**：非 creator opener 检测到
    指纹为 0 时启用 `LEGACY_HEADER_SIZE = 3712` 的历史布局推算，
    以便新版二进制仍能挂载尚未升级的旧池（`calculateRequiredSize` 与
-   `poolRegionOffsetsWithHeaderSize` 保持同源）。新池一律写指纹，legacy 分支仅用于过渡。
+   `poolRegionOffsetsWithHeaderSize` 保持同源）。此路径仍校验 magic、version、
+   pool_size 与 buffer/ring 参数，但不校验布局指纹；因此只适用于已知旧池布局。
+   新池一律写指纹，legacy 分支仅用于过渡。
 
 > 指纹与探针的分工：探针（`test-abi-c`）在**编译/CI 时**裁决「本次构建内 Zig↔C 一致」；
 > `layout_hash` 在**运行时**裁决「这两个已编译进程能否共享这块池」。两者不可互相替代。

@@ -108,7 +108,8 @@ CI 只能裁决「同一次构建」；daemon/app **二进制错配**运行时�
 共享内存层（见 [03 §1 布局指纹](03-shm-contract.md#2-shmpoolheader-字段分组)）：
 
 - `ShmPoolHeader.layout_hash`：opener 校验 FNV-1a 指纹（折叠版本、几何常量、
-  11 个类型全部字段 offset），不匹配或为 0 → 拒绝映射（fail-closed）；
+  11 个类型全部字段 offset），非零不匹配 → 拒绝映射；零指纹旧池走
+  `LEGACY_HEADER_SIZE` 偏移兼容，无法由指纹证明布局一致（见 09 §3）；
 - `AppControlShm.magic` / `MgmtHeader.isValid()` / `IpcHeader` 魔数：跨介质、
   跨版本脏数据在解析前被拒绝；
 - ABI 版本与能力协商（`RegisterAppResp.negotiated_*`）：旧版对未知位必须忽略。
