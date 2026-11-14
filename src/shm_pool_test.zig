@@ -461,6 +461,131 @@ test "shm_pool: breakStuck lock helpers clear cross-process lock words" {
     try std.testing.expect(!pool.header.udp_rx_sub_rings[0].push_lock.load(.acquire));
 }
 
+test "shm_pool: rxPushShardDetailed distinguishes ok/ring_full/lock_contended (B0)" {
+    // B0 计数契约基础：lock_contended（push_lock 争用）须与 ring_full（背压）可区分，
+    // 上层 recordDeliveryPushFailure 据此分离计数。持锁判定先于环满判定。
+    var pool = try testPool(64);
+    defer deinitTestPool(&pool);
+    const cap = pool.header.sub_ring_capacity;
+    try std.testing.expect(cap > 0);
+    // ok：空环首写
+    try std.testing.expectEqual(ShmPool.PushResult.ok, pool.rxPushShardDetailed(0, testDescriptor(1)));
+    // 填满 shard 0 sub-ring（已写 1，再写 cap-1 个）
+    var i: usize = 1;
+    while (i < cap) : (i += 1) {
+        try std.testing.expectEqual(ShmPool.PushResult.ok, pool.rxPushShardDetailed(0, testDescriptor(100 + i)));
+    }
+    // ring_full：环满后再写
+    try std.testing.expectEqual(ShmPool.PushResult.ring_full, pool.rxPushShardDetailed(0, testDescriptor(999)));
+    // lock_contended：持锁时 tryLockBounded 失败（即使环满也先判锁）
+    pool.header.rx_sub_rings[0].push_lock.store(true, .release);
+    try std.testing.expectEqual(ShmPool.PushResult.lock_contended, pool.rxPushShardDetailed(0, testDescriptor(1000)));
+    pool.header.rx_sub_rings[0].push_lock.store(false, .release);
+}
+
+test "shm_pool: rxPushShardBatch empty batch is a no-op (B1)" {
+    // B1 批量发布契约：空批不持锁、不推进写游标，返回 ok。
+    var pool = try testPool(64);
+    defer deinitTestPool(&pool);
+    const empty: []const ShmDescriptor = &.{};
+    const res = pool.rxPushShardBatch(0, empty);
+    try std.testing.expectEqual(@as(usize, 0), res.pushed);
+    try std.testing.expectEqual(ShmPool.PushResult.ok, res.status);
+    try std.testing.expectEqual(@as(u64, 0), pool.header.rx_sub_rings[0].write_index.load(.monotonic));
+}
+
+test "shm_pool: rxPushShardBatch full push preserves order and advances write_index (B1)" {
+    // 全推：空环一次持锁写整批，描述符按数组序入环，消费端顺序不变。
+    var pool = try testPool(64);
+    defer deinitTestPool(&pool);
+    var descs: [8]ShmDescriptor = undefined;
+    for (&descs, 0..) |*d, i| d.* = testDescriptor(1000 + i);
+    const res = pool.rxPushShardBatch(0, &descs);
+    try std.testing.expectEqual(@as(usize, 8), res.pushed);
+    try std.testing.expectEqual(ShmPool.PushResult.ok, res.status);
+    try std.testing.expectEqual(@as(u64, 8), pool.header.rx_sub_rings[0].write_index.load(.monotonic));
+    var out: [8]ShmDescriptor = undefined;
+    const n = pool.drainRxRingForWorker(null, &out);
+    try std.testing.expectEqual(@as(usize, 8), n);
+    for (out[0..n], 0..) |d, i| try std.testing.expectEqual(@as(u64, 1000 + i), d.conn_id);
+}
+
+test "shm_pool: rxPushShardBatch partial push reports ring_full with committed prefix (B1)" {
+    // 部分成功：avail=2 时推 5 个→pushed=2/status=ring_full，仅前缀入环（顺序）。
+    // 上层据此只对已发布前缀 committed/通知/记账，其余回退。
+    var pool = try testPool(64);
+    defer deinitTestPool(&pool);
+    const cap = pool.header.sub_ring_capacity;
+    try std.testing.expect(cap >= 4);
+    var i: usize = 0;
+    while (i < cap - 2) : (i += 1) {
+        try std.testing.expectEqual(ShmPool.PushResult.ok, pool.rxPushShardDetailed(0, testDescriptor(i)));
+    }
+    var descs: [5]ShmDescriptor = undefined;
+    for (&descs, 0..) |*d, k| d.* = testDescriptor(2000 + k);
+    const res = pool.rxPushShardBatch(0, &descs);
+    try std.testing.expectEqual(@as(usize, 2), res.pushed);
+    try std.testing.expectEqual(ShmPool.PushResult.ring_full, res.status);
+    try std.testing.expectEqual(@as(u64, cap), pool.header.rx_sub_rings[0].write_index.load(.monotonic));
+    var out: [32]ShmDescriptor = undefined;
+    const n = pool.drainRxRingForWorker(null, &out);
+    try std.testing.expectEqual(@as(usize, cap), n);
+    try std.testing.expectEqual(@as(u64, 2000), out[cap - 2].conn_id);
+    try std.testing.expectEqual(@as(u64, 2001), out[cap - 1].conn_id);
+}
+
+test "shm_pool: rxPushShardBatch on full ring pushes nothing (B1)" {
+    // 满环：avail=0→pushed=0/status=ring_full，写游标不动。
+    var pool = try testPool(64);
+    defer deinitTestPool(&pool);
+    const cap = pool.header.sub_ring_capacity;
+    var i: usize = 0;
+    while (i < cap) : (i += 1) {
+        try std.testing.expectEqual(ShmPool.PushResult.ok, pool.rxPushShardDetailed(0, testDescriptor(i)));
+    }
+    var descs: [3]ShmDescriptor = undefined;
+    for (&descs, 0..) |*d, k| d.* = testDescriptor(3000 + k);
+    const res = pool.rxPushShardBatch(0, &descs);
+    try std.testing.expectEqual(@as(usize, 0), res.pushed);
+    try std.testing.expectEqual(ShmPool.PushResult.ring_full, res.status);
+    try std.testing.expectEqual(@as(u64, cap), pool.header.rx_sub_rings[0].write_index.load(.monotonic));
+}
+
+test "shm_pool: rxPushShardBatch lock_contended precedes ring_full (B1)" {
+    // 锁争用优先：持锁时即使空环也返回 lock_contended（与 rxPushShardDetailed 同序）。
+    var pool = try testPool(64);
+    defer deinitTestPool(&pool);
+    var descs: [3]ShmDescriptor = undefined;
+    for (&descs, 0..) |*d, k| d.* = testDescriptor(4000 + k);
+    pool.header.rx_sub_rings[0].push_lock.store(true, .release);
+    const res = pool.rxPushShardBatch(0, &descs);
+    try std.testing.expectEqual(@as(usize, 0), res.pushed);
+    try std.testing.expectEqual(ShmPool.PushResult.lock_contended, res.status);
+    pool.header.rx_sub_rings[0].push_lock.store(false, .release);
+    const res2 = pool.rxPushShardBatch(0, &descs);
+    try std.testing.expectEqual(@as(usize, 3), res2.pushed);
+    try std.testing.expectEqual(ShmPool.PushResult.ok, res2.status);
+}
+
+test "shm_pool: rxPushShardBatch maps shard_idx modulo MAX_SHM_SHARDS (B1)" {
+    // 分片映射：shard_idx % MAX_SHM_SHARDS(=4)，shard 0/4 同落 sub-ring 0，shard 1 落 sub-ring 1。
+    // 证实 flushAppDelivery 批量分组键须为 projectedShard % MAX_SHM_SHARDS。
+    var pool = try testPool(64);
+    defer deinitTestPool(&pool);
+    var d0: [2]ShmDescriptor = .{ testDescriptor(5000), testDescriptor(5001) };
+    var d4: [2]ShmDescriptor = .{ testDescriptor(5002), testDescriptor(5003) };
+    const r0 = pool.rxPushShardBatch(0, &d0);
+    const r4 = pool.rxPushShardBatch(4, &d4);
+    try std.testing.expectEqual(@as(usize, 2), r0.pushed);
+    try std.testing.expectEqual(@as(usize, 2), r4.pushed);
+    try std.testing.expectEqual(@as(u64, 4), pool.header.rx_sub_rings[0].write_index.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), pool.header.rx_sub_rings[1].write_index.load(.monotonic));
+    var d1: [1]ShmDescriptor = .{testDescriptor(5004)};
+    const r1 = pool.rxPushShardBatch(1, &d1);
+    try std.testing.expectEqual(@as(usize, 1), r1.pushed);
+    try std.testing.expectEqual(@as(u64, 1), pool.header.rx_sub_rings[1].write_index.load(.monotonic));
+}
+
 test "shm_pool: repairTxBatchClaimant trims dead claimant's unpublished tail" {
     // P1-ABI-2026-10 崩溃冻结窗口：生产者 CAS 预留 2 槽后崩溃，
     // 仅发布第 0 槽，写游标停在 +2。消费端应先拿到就绪前缀，
