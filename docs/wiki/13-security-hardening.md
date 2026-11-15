@@ -161,14 +161,13 @@ daemon (creator)                           app (opener)
                                              校验 magic == "ZLSP"
                                              检查 layout_hash
                                                ├─ 匹配 → 正常映射
-                                               ├─ 0 → legacy 偏移兼容（无指纹保护）
-                                               └─ 非零不匹配 → 拒绝映射
+                                               └─ 不匹配（含 0） → 拒绝映射
 ```
 
 - 指纹折叠 `POOL_LAYOUT_VERSION`、全部几何常量、11 个关键类型的
   size/align 及每个字段 offset（F4 全量折叠）；
-- 非零指纹池的 daemon/app 二进制不同批 → 指纹不匹配 → **启动即失败**；
-  零指纹旧池是未受该指纹保护的兼容例外（见 09 §3）。
+- 上述判断适用于 ABI `ShmPool` opener；`zlcore` 独立 IPC 映射路径不使用该检查，
+  仍保留旧偏移分支。部署时必须同批升级并重建池（见 09 §3）。
 
 ### 6.2 能力位协商安全
 

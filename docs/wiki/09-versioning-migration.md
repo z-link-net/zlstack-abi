@@ -59,17 +59,18 @@ AppControlShm  AppAcceptEntry  AppCloseEntry
 
 1. **改了上述任一类型的字段** → 指纹自动变化，opener 会拒绝映射（fail-closed），
    同时应把 `POOL_LAYOUT_VERSION` 显式 +1，作为「刻意破坏布局兼容」的人类可读信号。
-2. **非零指纹池的 daemon 与 app 必须同批重建**：指纹/版本任一不匹配即
-   「启动即失败」。零指纹旧池例外见下条。
-3. **旧版 creator 未写指纹（`layout_hash == 0`）的兼容路径**：非 creator opener 检测到
-   指纹为 0 时启用 `LEGACY_HEADER_SIZE = 3712` 的历史布局推算，
-   以便新版二进制仍能挂载尚未升级的旧池（`calculateRequiredSize` 与
-   `poolRegionOffsetsWithHeaderSize` 保持同源）。此路径仍校验 magic、version、
-   pool_size 与 buffer/ring 参数，但不校验布局指纹；因此只适用于已知旧池布局。
-   新池一律写指纹，legacy 分支仅用于过渡。
+2. **ABI `ShmPool` opener** 对所有不匹配指纹（包括零）返回 `LayoutMismatch`。
+   零指纹旧池不再受此 opener 支持；这是破坏兼容的变更。
+3. **迁移顺序**：先停止写入并排空连接、租约和在途数据，确认所有进程已解绑旧池；
+   按部署的所有权规则备份并移除旧池，再以同批构建启动 daemon 创建新池，随后启动
+   同批 app/SDK。确认握手、流量和资源回收后再恢复负载。回滚也需停止并排空，再由
+   对应版本重建池；不要把不同版本进程接到同一池，也不要覆盖仍被使用的池。
+4. **路径差异**：当前 `zlcore` 的 IPC 映射代码仍按零指纹选择旧偏移，且该路径未
+   使用 `ShmPool` opener 的指纹检查；不能假定它会拒绝旧池或其他指纹不匹配。
+   在消除此差异并完成端到端验证前，不支持将它视为统一的跨进程 fail-closed 防线。
 
 > 指纹与探针的分工：探针（`test-abi-c`）在**编译/CI 时**裁决「本次构建内 Zig↔C 一致」；
-> `layout_hash` 在**运行时**裁决「这两个已编译进程能否共享这块池」。两者不可互相替代。
+> `layout_hash` 由 ABI `ShmPool` opener 在运行时检查；`zlcore` 独立映射路径目前不执行此检查。
 
 ## 4. 控制环 ABI v1 → v2 的兼容演进（非破坏范例）
 
@@ -112,7 +113,7 @@ AppControlShm  AppAcceptEntry  AppCloseEntry
 - [ ] 增删运行时符号 → 更新 provider 后跑 stage 6 provider 矩阵（sibling 需检出到同一父目录）；
 - [ ] 跨仓魔数（"ZLST"）若必须改动，需在 `../zlstack`、`../zlcore` 同步（硬编码字面量校验，见
   [04 §0](04-control-plane.md#0-魔数命名空间f7)）；
-- [ ] 发布说明标注 daemon / app / SDK 的版本配对与重建要求（指纹会拒绝混配）。
+- [ ] 发布说明标注 daemon / app / SDK 的版本配对与重建要求；不可依赖所有映射路径自动拒绝混配。
 
 ## 7. 相关页面
 

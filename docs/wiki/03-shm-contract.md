@@ -46,7 +46,7 @@
 | `ACCEPT_PAD_HEADER_SIZE` | 576 | `ZLSTACK_ACCEPT_PAD_HEADER_SIZE` |
 | `INVALID_LEASE_ID` | 0 | `ZLSTACK_INVALID_LEASE_ID` |
 
-兼容旧版布局的 `LEGACY_HEADER_SIZE = 3712` 保留（header 缩小/增大时 creator 可显式指定）。
+`LEGACY_HEADER_SIZE = 3712` 仍供旧布局计算使用；ABI `ShmPool` opener 已不接受零指纹旧池。
 
 ### 布局指纹（fail-closed 的跨进程版本守卫）
 
@@ -54,9 +54,8 @@
 FNV-1a 64 位，折叠 `POOL_LAYOUT_VERSION`、全部几何常量、11 个关键类型的
 size/align **及每个字段的 offset**（F4：全量折叠而非抽样）。规则：
 
-- creator 初始化时写入非零指纹；opener 对非零不匹配值**拒绝映射**；
-  零指纹旧池走 `LEGACY_HEADER_SIZE` 偏移兼容，仍校验 magic、version、pool_size
-  与 buffer/ring 参数，但没有布局指纹保护；
+- creator 初始化时写入指纹；ABI `ShmPool` opener 对任何不匹配值（包括零）**拒绝映射**；
+  `zlcore` 独立 IPC 映射路径仍有零指纹旧偏移分支，不能视为同一校验路径；
 - 任何影响共享内存布局的改动必须同步 bump `POOL_LAYOUT_VERSION`。
 
 ## 2. ShmPoolHeader 字段分组
@@ -271,12 +270,11 @@ creator (daemon)                          opener (app)
   |                                           |  校验 magic=="ZLSP"
   |                                           |  校验 layout_hash
   |                                           |     ├─ 匹配 -> poolRegionOffsets 定位区域
-  |                                           |     ├─ 0 -> LEGACY_HEADER_SIZE 偏移兼容
-  |                                           |     └─ 非零不匹配 -> 拒绝映射
+  |                                           |     └─ 不匹配（含 0） -> 拒绝映射
 ```
 
-关键约束：新池使用 `poolRegionOffsets()`；零指纹旧池的 opener 使用同源的
-`poolRegionOffsetsWithHeaderSize(..., LEGACY_HEADER_SIZE)`。零指纹不证明布局一致。
+关键约束：ABI `ShmPool` opener 使用 `poolRegionOffsets()` 并拒绝零指纹；
+`zlcore` IPC 自行映射的路径仍保留旧偏移分支，迁移限制见 [09 §3](09-versioning-migration.md)。
 
 ## 9. 数据面报文生命周期走查（端到端）
 

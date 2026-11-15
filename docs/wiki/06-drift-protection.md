@@ -76,7 +76,7 @@ P3 C ABI Metadata test passed
 | L1 C 头 | `zlstack_event_size_check` 负数组技巧（`sizeof==64`） | 消费方 C 编译期失败 |
 | L2 Zig test / drift | `event.zig` `expectEqual(64, @sizeOf(Event))` + `offsetOf("data_len")==16`；lib.zig drift 断言 offset 序列 | `zig build test` 失败 |
 | L3 探针 | oracle(Event offsets) ≠ C `offsetof` | `test-abi-c` 退出码 1 |
-| L4 运行时 | `computeLayoutHash` 变（折叠了 offset），daemon/app 二进制不同批 | opener 校验 `layout_hash` 不匹配 → **拒绝映射** |
+| L4 运行时 | `computeLayoutHash` 变（折叠了 offset），daemon/app 二进制不同批 | ABI `ShmPool` opener 拒绝不匹配；`zlcore` 独立 IPC 映射未实施该检查 |
 
 结论：同一处漂移会在**编译 → CI → 生产启动**三个时点各被拦一次，绝无「静默错位」漏网。
 
@@ -108,8 +108,8 @@ CI 只能裁决「同一次构建」；daemon/app **二进制错配**运行时�
 共享内存层（见 [03 §1 布局指纹](03-shm-contract.md#2-shmpoolheader-字段分组)）：
 
 - `ShmPoolHeader.layout_hash`：opener 校验 FNV-1a 指纹（折叠版本、几何常量、
-  11 个类型全部字段 offset），非零不匹配 → 拒绝映射；零指纹旧池走
-  `LEGACY_HEADER_SIZE` 偏移兼容，无法由指纹证明布局一致（见 09 §3）；
+  11 个类型全部字段 offset），ABI `ShmPool` opener 对不匹配（含零）拒绝映射；
+  `zlcore` 独立 IPC 映射路径尚未实施该检查（见 09 §3）；
 - `AppControlShm.magic` / `MgmtHeader.isValid()` / `IpcHeader` 魔数：跨介质、
   跨版本脏数据在解析前被拒绝；
 - ABI 版本与能力协商（`RegisterAppResp.negotiated_*`）：旧版对未知位必须忽略。
@@ -120,7 +120,7 @@ CI 只能裁决「同一次构建」；daemon/app **二进制错配**运行时�
 2. 同步四处：Zig 类型 ↔ C 头声明/宏 ↔ oracle 常量表 ↔ 探针（探针自动覆盖
    oracle 表内条目，遗漏新常量即无校验）。
 3. 若改动影响**共享内存布局**：bump `POOL_LAYOUT_VERSION`，并确保 daemon/app
-   同批发布（指纹会拒绝混配）。
+   同批发布（不能依赖所有映射路径通过指纹拒绝混配）。
 4. 若增删运行时 API 符号：更新 provider（zlstack/zlstack-sdk）后跑 stage 6 矩阵。
 5. 本地全绿标准：`./scripts/ci_gate.sh` 六 stage 全 PASS。
 6. 稳定性等级与版本段判定：见 [lifecycle/abi-lifecycle.md](../lifecycle/abi-lifecycle.md)。
