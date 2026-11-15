@@ -98,14 +98,14 @@ fn versionMismatchCleanupChild(path: []const u8) noreturn {
     std.os.linux.exit_group(if (std.meta.eql(before, after)) 0 else 23);
 }
 
-fn zeroHashParamMismatchChild(path: []const u8) noreturn {
+fn zeroHashMismatchChild(path: []const u8) noreturn {
     const result = ShmPool.createOrOpen(path, 8, 64, 8, false);
     if (result) |pool| {
         var opened = pool;
         opened.close();
         std.os.linux.exit_group(31);
     } else |err| {
-        std.os.linux.exit_group(if (err == error.ParamMismatch) 0 else 32);
+        std.os.linux.exit_group(if (err == error.LayoutMismatch) 0 else 32);
     }
 }
 
@@ -250,30 +250,23 @@ test "shm_pool: open accepts oversized backing file but maps declared pool lengt
     try std.testing.expectEqual(required, opened.mapped_size);
 }
 
-test "shm_pool: opener distinguishes current, legacy zero-hash, and invalid headers" {
+test "shm_pool: opener distinguishes current and rejects zero-hash or mismatched layout headers" {
     const path = "/dev/shm/zlstack_abi_hash_matrix_test";
     _ = std.os.linux.unlink(path ++ "\x00");
     var creator = try ShmPool.createOrOpen(path, 8, 64, 8, true);
     defer deinitTestPool(&creator);
     const current = ShmPool.poolRegionOffsets(8, 64, 8, shm_control.AppControlShm.RING_CAPACITY);
-    const legacy = ShmPool.poolRegionOffsetsWithHeaderSize(8, 64, 8, shm_control.AppControlShm.RING_CAPACITY, ShmPool.LEGACY_HEADER_SIZE);
-    const base = @intFromPtr(creator.header);
     try std.testing.expectEqual(parent.computeLayoutHash(), creator.header.layout_hash);
 
     var opened = try ShmPool.createOrOpen(path, 8, 64, 8, false);
     try std.testing.expectEqual(current.rx_ring, @intFromPtr(opened.rx_ring.ptr) - @intFromPtr(opened.header));
     opened.close();
 
+    // 开源 1.0 正式废弃零 hash 回退，opener 必须拒绝零 hash 头部并返回 LayoutMismatch
     creator.header.layout_hash = 0;
-    @as(*u8, @ptrFromInt(base + legacy.buffers)).* = 0xA5;
-    opened = try ShmPool.createOrOpen(path, 8, 64, 8, false);
-    try std.testing.expectEqual(legacy.rx_ring, @intFromPtr(opened.rx_ring.ptr) - @intFromPtr(opened.header));
-    try std.testing.expectEqual(@as(u8, 0xA5), opened.buffers[0]);
-    opened.close();
+    try runQuietChild(zeroHashMismatchChild, path);
 
-    creator.header.buffer_count = 9;
-    try runQuietChild(zeroHashParamMismatchChild, path);
-    creator.header.buffer_count = 8;
+    // 非零但指纹不匹配时同样拒绝
     creator.header.layout_hash = parent.computeLayoutHash() ^ 1;
     try runQuietChild(nonzeroHashMismatchChild, path);
 }
