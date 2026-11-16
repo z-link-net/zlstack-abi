@@ -37,6 +37,8 @@ pub const Error = enum(c_int) {
     CLOSED = -11,
     /// 缓冲区空间不足 (ENOBUFS/EMSGSIZE)
     BUFFER_TOO_SMALL = -12,
+    /// DNS servers have not been configured by the daemon.
+    DNS_NOT_CONFIGURED = -13,
     /// 未知错误（兜底）
     UNKNOWN = -99,
 
@@ -95,6 +97,7 @@ test "error: all v1 error codes match C ABI values" {
         .{ Error.ADDR_IN_USE, @as(c_int, -10) },
         .{ Error.CLOSED, @as(c_int, -11) },
         .{ Error.BUFFER_TOO_SMALL, @as(c_int, -12) },
+        .{ Error.DNS_NOT_CONFIGURED, @as(c_int, -13) },
         .{ Error.UNKNOWN, @as(c_int, -99) },
     };
     inline for (cases) |c| {

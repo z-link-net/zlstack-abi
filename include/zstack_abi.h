@@ -98,6 +98,7 @@ typedef int zlstack_error_t;
 #define ZLSTACK_ERROR_NO_MEMORY        -3
 #define ZLSTACK_ERROR_INVALID          -4
 #define ZLSTACK_ERROR_NOT_SUPPORTED    -5
+#define ZLSTACK_ERROR_DNS_NOT_CONFIGURED -13
 #define ZLSTACK_ERROR_BACKEND_UNAVAILABLE -6
 #define ZLSTACK_ERROR_CONN_RESET       -7
 #define ZLSTACK_ERROR_TIMED_OUT        -8
@@ -464,6 +465,35 @@ typedef char zlstack_app_close_entry_size_check[sizeof(zlstack_app_close_entry_t
  * ============================================================================ */
 
 /* ---------- 1. Lifecycle ---------- [embedded + client provider] */
+
+/* SDK native IPC provider: explicit IPv4 A queries. No system resolver fallback.
+ * start copies name[0..name_len], may perform control-plane I/O, and requires
+ * an initialized engine. timeout_ms is the overall deadline (1..60000).
+ * Current daemons do not expose safe automatic UDP ports; start then returns
+ * NOT_SUPPORTED. An absent DNS configuration returns DNS_NOT_CONFIGURED.
+ * Each query is owned by one caller: serialize all operations, close it once
+ * before destroying the engine, and never use its pointer after close succeeds.
+ * If close fails, the query remains owned by the caller and can be retried.
+ * poll advances at most one network step and returns a status below. out_count
+ * is the number of addresses required; BUFFER_TOO_SMALL copies no addresses.
+ * Addresses are four bytes in network order. Terminal results remain readable.
+ * cancel is idempotent and does not overwrite a terminal result.
+ */
+#define ZSTACK_DNS_PENDING        0u
+#define ZSTACK_DNS_SUCCEEDED      1u
+#define ZSTACK_DNS_NAME_NOT_FOUND 2u
+#define ZSTACK_DNS_NO_DATA        3u
+#define ZSTACK_DNS_TIMED_OUT      4u
+#define ZSTACK_DNS_TRUNCATED      5u
+#define ZSTACK_DNS_SERVER_FAILURE 6u
+#define ZSTACK_DNS_FAILED         7u
+#define ZSTACK_DNS_CANCELLED      8u
+zlstack_error_t zstack_dns_resolve_start(const uint8_t* name, size_t name_len,
+                                        uint32_t timeout_ms, void** out_query);
+zlstack_error_t zstack_dns_resolve_poll(void* query, uint8_t (*addresses)[4],
+                                       size_t capacity, size_t* out_count, uint32_t* out_status);
+zlstack_error_t zstack_dns_resolve_cancel(void* query);
+zlstack_error_t zstack_dns_resolve_close(void* query);
 
 /// 创建并初始化 zlstack 引擎（v1：进程内只能创建 1 个）
 /// 内部会分配运行时数据结构，但不会启动事件循环

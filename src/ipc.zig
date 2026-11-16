@@ -13,6 +13,9 @@ const shm_control = @import("shm_control.zig");
 /// 旧版 daemon/app 对未知位必须忽略（append-only 协商纪律）。
 /// 控制环动态容量能力位（镜像 shm_control.SHM_CAP_DYNAMIC_RING，同一数值）
 pub const NEG_CAP_DYNAMIC_RING: u64 = shm_control.SHM_CAP_DYNAMIC_RING;
+/// Capability in the registration response, separate from SHM capabilities.
+pub const NEG_CAP_DNS_CONFIG: u64 = 1 << 32;
+pub const NEG_CAP_UDP_AUTO: u64 = 1 << 33;
 
 /// 由 metadata.Capability 位枚举推导语义能力掩码（保持与 C 头同步的唯一路径）
 pub inline fn semanticCapMask(cap: metadata.Capability) u64 {
@@ -36,6 +39,8 @@ pub const IpcMsgType = enum(u8) {
     close_conn_batch = 13, // 批量 close：单条 IPC 携带至多 CLOSE_BATCH_MAX 个连接，根除 FIN 洪峰下的 UDS 拥塞
     share_umem = 14, // P0-TASK15：daemon 共享 UMEM memfd 给 app（直接 UMEM 借出零拷贝 TX）
     set_tls_crypto = 15, // 阶段三：下发对称密钥开启网卡硬件 Inline TLS 卸载
+    get_dns_config = 16,
+    bind_udp_auto = 17,
 };
 
 /// IPC 消息头部 (extern struct, C ABI 兼容)
@@ -145,6 +150,30 @@ pub const ShareUmemResp = extern struct {
     umem_size: u64, // UMEM 字节数
     umem_chunk_size: u32, // 单 chunk 字节数（4KB）
     queue_id: u32 = 0,
+};
+
+pub const GetDnsConfigReq = extern struct { version: u32 = 1 };
+pub const DnsServerV1 = extern struct {
+    ipv4: [4]u8 = .{ 0, 0, 0, 0 },
+    port: u16 = 0,
+    reserved: u16 = 0,
+};
+pub const GetDnsConfigResp = extern struct {
+    status: i32 = 0,
+    version: u32 = 1,
+    servers: [2]DnsServerV1 = .{ .{}, .{} },
+    server_count: u32 = 0,
+    timeout_ms: u32 = 0,
+    attempts: u32 = 0,
+};
+
+/// Versioned request; the daemon chooses an exclusive ephemeral UDP port.
+pub const BindUdpAutoReq = extern struct { version: u32 = 1 };
+pub const BindUdpAutoResp = extern struct {
+    status: i32 = 0,
+    port: u16 = 0,
+    reserved: u16 = 0,
+    listener_id: u64 = 0,
 };
 
 pub const BindPortReq = extern struct {
@@ -265,6 +294,8 @@ pub const SetTlsCryptoResp = extern struct {
 pub fn expectedRequestLen(msg_type: IpcMsgType) ?usize {
     return switch (msg_type) {
         .register_app => @sizeOf(RegisterAppReq),
+        .get_dns_config => @sizeOf(GetDnsConfigReq),
+        .bind_udp_auto => @sizeOf(BindUdpAutoReq),
         .bind_port, .bind_port_all, .bind_udp_port => @sizeOf(BindPortReq),
         .connect_req => @sizeOf(ConnectReq),
         .accept_conn => @sizeOf(AcceptConnReq),
@@ -290,4 +321,22 @@ test "ipc: negotiated capability registry is consistent" {
     // RegisterAppResp 默认值 = 空能力集（旧版对新版安全：未知位忽略）
     const resp: RegisterAppResp = .{ .status = 0, .hugepage_path = .{0} ** 128, .pool_size = 0, .rx_ring_offset = 0, .tx_ring_offset = 0 };
     try std.testing.expectEqual(@as(u64, 0), resp.negotiated_capabilities);
+}
+
+test "ipc: DNS configuration message has stable layout and distinct capability" {
+    try std.testing.expectEqual(@as(usize, 4), @sizeOf(GetDnsConfigReq));
+    try std.testing.expectEqual(@as(usize, 8), @sizeOf(DnsServerV1));
+    try std.testing.expectEqual(@as(usize, 36), @sizeOf(GetDnsConfigResp));
+    try std.testing.expectEqual(@as(usize, 24), @offsetOf(GetDnsConfigResp, "server_count"));
+    try std.testing.expectEqual(@as(u64, 0), NEG_CAP_DNS_CONFIG & NEG_CAP_DYNAMIC_RING);
+    try std.testing.expectEqual(@as(?usize, 4), expectedRequestLen(.get_dns_config));
+}
+
+
+test "ipc: automatic UDP bind layout and capability" {
+    try std.testing.expectEqual(@as(usize, 4), @sizeOf(BindUdpAutoReq));
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(BindUdpAutoResp));
+    try std.testing.expectEqual(@as(usize, 8), @offsetOf(BindUdpAutoResp, "listener_id"));
+    try std.testing.expectEqual(@as(u64, 0), NEG_CAP_UDP_AUTO & (NEG_CAP_DNS_CONFIG | NEG_CAP_DYNAMIC_RING));
+    try std.testing.expectEqual(@as(?usize, 4), expectedRequestLen(.bind_udp_auto));
 }
