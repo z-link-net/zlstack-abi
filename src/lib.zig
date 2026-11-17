@@ -42,6 +42,8 @@ pub const shm_pool = @import("shm_pool.zig");
 pub const backend_desc = @import("backend_desc.zig");
 pub const mgmt_proto = @import("mgmt_proto.zig");
 pub const lease = @import("lease.zig");
+/// Ownership-table infrastructure; no daemon currently negotiates it.
+pub const udp_ownership = @import("udp_ownership.zig");
 pub const tls_offload = @import("tls_offload.zig");
 pub const net_addr = @import("net_addr.zig");
 pub const shm_control = @import("shm_control.zig");
@@ -101,6 +103,7 @@ test "lib: lib re-exports all v1 types" {
     _ = @import("shm_pool.zig");
     _ = @import("ipc.zig");
     _ = @import("shm_udp_test.zig");
+    _ = udp_ownership;
     _ = @import("mgmt_proto.zig");
     _ = @import("backend_desc_test.zig");
     _ = @import("lease.zig");

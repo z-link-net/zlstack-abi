@@ -453,45 +453,75 @@ pub const ShmPool = struct {
         total_size: usize,
     };
 
+    pub const PoolValidationError = error{
+        InvalidMagic,
+        InvalidVersion,
+        LayoutMismatch,
+        SizeMismatch,
+        ParamMismatch,
+        RingParamMismatch,
+        InvalidRingCapacity,
+        InvalidBufferParams,
+        ShmTooSmall,
+        InvalidAlignment,
+        InvalidControlHeader,
+        Overflow,
+    };
+
     pub const LEGACY_HEADER_SIZE: usize = 3712;
 
-    /// 计算大页池各 region 偏移与总大小（单一真相源）。
-    /// 必须与 createOrOpen 内的映射指针、calculateRequiredSizeWithControlCapacity 完全同源。
+    /// 兼容旧的无错误返回接口：仅供已知合法的几何使用，不接受未校验的映射字段。
+    /// 新建/打开池及外部映射校验必须使用 checked 接口，错误不能转为 panic。
     pub fn poolRegionOffsets(buffer_count: u32, buffer_size: u32, ring_capacity: u32, control_capacity: u32) PoolRegionOffsets {
-        return poolRegionOffsetsWithHeaderSize(buffer_count, buffer_size, ring_capacity, control_capacity, @sizeOf(ShmPoolHeader));
+        return checkedPoolRegionOffsets(buffer_count, buffer_size, ring_capacity, control_capacity) catch @panic("invalid shared pool geometry");
     }
 
+    /// 保留历史头尺寸计算入口；只作兼容 wrapper，不维护另一套偏移公式。
     pub fn poolRegionOffsetsWithHeaderSize(buffer_count: u32, buffer_size: u32, ring_capacity: u32, control_capacity: u32, header_size: usize) PoolRegionOffsets {
-        const max_lend_entries = @max(buffer_count, @as(u32, @intCast(MAX_AF_XDP_QUEUES * MAX_LEND_STACK_PER_QUEUE)));
-        var off: usize = std.mem.alignForward(usize, header_size, 64);
-        const rx_ring = off;
-        off += @sizeOf(ShmSlot) * @as(usize, ring_capacity);
-        off = std.mem.alignForward(usize, off, 64);
-        const tx_ring = off;
-        off += @sizeOf(ShmSlot) * @as(usize, ring_capacity);
-        off = std.mem.alignForward(usize, off, 64);
-        const ref_counts = off;
-        off += @sizeOf(std.atomic.Value(u32)) * @as(usize, buffer_count);
-        off = std.mem.alignForward(usize, off, 64);
-        const free_stack = off;
-        off += @sizeOf(u32) * @as(usize, buffer_count);
-        off = std.mem.alignForward(usize, off, 64);
-        const lend_stack = off;
-        off += @sizeOf(u64) * @as(usize, max_lend_entries);
-        off = std.mem.alignForward(usize, off, 64);
-        const accept_ring = off;
-        off += @sizeOf(ShmAcceptSlot) * @as(usize, LIFECYCLE_RING_CAPACITY);
-        off = std.mem.alignForward(usize, off, 64);
-        const close_ring = off;
-        off += @sizeOf(ShmCloseSlot) * @as(usize, LIFECYCLE_RING_CAPACITY);
-        off = std.mem.alignForward(usize, off, 64);
-        const udp_rx_ring = off;
-        off += @sizeOf(ShmUdpDesc) * @as(usize, DEFAULT_UDP_SUB_RING_CAPACITY * MAX_SHM_SHARDS);
-        off = std.mem.alignForward(usize, off, 64);
-        const buffers = off;
-        off += std.mem.alignForward(usize, @as(usize, buffer_count) * @as(usize, buffer_size), 64);
+        return checkedPoolRegionOffsetsWithHeaderSize(buffer_count, buffer_size, ring_capacity, control_capacity, header_size) catch @panic("invalid shared pool geometry");
+    }
+
+    /// 校验几何参数并计算区域偏移；非法容量或算术溢出返回明确错误。
+    pub fn checkedPoolRegionOffsets(buffer_count: u32, buffer_size: u32, ring_capacity: u32, control_capacity: u32) PoolValidationError!PoolRegionOffsets {
+        return checkedPoolRegionOffsetsWithHeaderSize(buffer_count, buffer_size, ring_capacity, control_capacity, @sizeOf(ShmPoolHeader));
+    }
+
+    fn checkedAlignForward(value: usize, alignment: usize) PoolValidationError!usize {
+        return (try std.math.add(usize, value, alignment - 1)) & ~(alignment - 1);
+    }
+
+    /// 所有区域从已对齐偏移开始；乘法、累加及尾部对齐均检查溢出。
+    fn appendPoolRegion(off: *usize, entry_size: usize, count: usize) PoolValidationError!usize {
+        const start = off.*;
+        const size = try std.math.mul(usize, entry_size, count);
+        off.* = try checkedAlignForward(try std.math.add(usize, start, size), 64);
+        return start;
+    }
+
+    fn checkedPoolRegionOffsetsWithHeaderSize(buffer_count: u32, buffer_size: u32, ring_capacity: u32, control_capacity: u32, header_size: usize) PoolValidationError!PoolRegionOffsets {
+        if (buffer_count < 2 or buffer_size == 0) return error.InvalidBufferParams;
+        if (ring_capacity < MAX_SHM_SHARDS or (ring_capacity & (ring_capacity - 1)) != 0) return error.InvalidRingCapacity;
+        if (control_capacity == 0 or (control_capacity & (control_capacity - 1)) != 0) return error.InvalidRingCapacity;
+
+        const max_lend_entries = @max(buffer_count, try std.math.mul(u32, MAX_AF_XDP_QUEUES, MAX_LEND_STACK_PER_QUEUE));
+        var off = try checkedAlignForward(header_size, 64);
+        const rx_ring = try appendPoolRegion(&off, @sizeOf(ShmSlot), ring_capacity);
+        const tx_ring = try appendPoolRegion(&off, @sizeOf(ShmSlot), ring_capacity);
+        const ref_counts = try appendPoolRegion(&off, @sizeOf(std.atomic.Value(u32)), buffer_count);
+        const free_stack = try appendPoolRegion(&off, @sizeOf(u32), buffer_count);
+        const lend_stack = try appendPoolRegion(&off, @sizeOf(u64), max_lend_entries);
+        const accept_ring = try appendPoolRegion(&off, @sizeOf(ShmAcceptSlot), LIFECYCLE_RING_CAPACITY);
+        const close_ring = try appendPoolRegion(&off, @sizeOf(ShmCloseSlot), LIFECYCLE_RING_CAPACITY);
+        const udp_count = try std.math.mul(usize, DEFAULT_UDP_SUB_RING_CAPACITY, MAX_SHM_SHARDS);
+        const udp_rx_ring = try appendPoolRegion(&off, @sizeOf(ShmUdpDesc), udp_count);
+        const buffers = try appendPoolRegion(&off, buffer_size, buffer_count);
         const control_shm = off;
-        off += shm_control.AppControlShm.calculateTotalSize(control_capacity);
+        // 控制区沿用 AppControlShm 的固定头与 entry 布局，但不能调用未检查溢出的 size 接口。
+        const control_accept_size = try std.math.mul(usize, control_capacity, @sizeOf(shm_control.AppAcceptEntry));
+        const control_close_size = try std.math.mul(usize, control_capacity, @sizeOf(shm_control.AppCloseEntry));
+        const control_accept_end = try std.math.add(usize, shm_control.AppControlShm.ACCEPT_PAD_HEADER_SIZE, control_accept_size);
+        const control_size = try checkedAlignForward(try std.math.add(usize, control_accept_end, control_close_size), 64);
+        off = try std.math.add(usize, off, control_size);
         return .{
             .rx_ring = rx_ring,
             .tx_ring = tx_ring,
@@ -504,8 +534,58 @@ pub const ShmPool = struct {
             .buffers = buffers,
             .control_shm = control_shm,
             .max_lend_entries = max_lend_entries,
-            .total_size = std.mem.alignForward(usize, off, 2 * 1024 * 1024), // 2MB 大页对齐
+            .total_size = try checkedAlignForward(off, 2 * 1024 * 1024), // 2MB 大页对齐
         };
+    }
+
+    fn validateControlParams(control_capacity: u32, control_version: u32) PoolValidationError!void {
+        if (control_version != shm_control.SHM_ABI_VERSION_1 and control_version != shm_control.SHM_ABI_VERSION_2) return error.InvalidControlHeader;
+        // A zero mask invokes the legacy default-mask fallback, so a
+        // single-entry control ring cannot safely be created or opened.
+        if (control_capacity == 1) return error.InvalidControlHeader;
+        // v1 的 getCloseEntries 使用静态偏移，容量必须保持默认值。
+        if (control_version == shm_control.SHM_ABI_VERSION_1 and control_capacity != shm_control.AppControlShm.RING_CAPACITY) return error.InvalidControlHeader;
+    }
+
+    /// 只读校验映射的不可变几何快照，先验证范围再读取控制元数据。
+    /// 要求对端遵守发布后几何不变的约定，不防御恶意对端并发改写；失败不写头、不记录 log.err。
+    pub fn validateMappedPool(mapping: []u8, control_capacity: u32, control_version: u32) PoolValidationError!PoolRegionOffsets {
+        if (mapping.len < @sizeOf(ShmPoolHeader)) return error.ShmTooSmall;
+        if (@intFromPtr(mapping.ptr) % @alignOf(ShmPoolHeader) != 0) return error.InvalidAlignment;
+        const header: *const ShmPoolHeader = @ptrCast(@alignCast(mapping.ptr));
+        if (header.magic != 0x5A4C5350) return error.InvalidMagic;
+        if (header.version != 1) return error.InvalidVersion;
+        if (header.layout_hash == 0 or header.layout_hash != comptime computeLayoutHash()) return error.LayoutMismatch;
+        if (header.pool_size != mapping.len) return error.SizeMismatch;
+
+        const buffer_count = header.buffer_count;
+        const buffer_size = header.buffer_size;
+        const ring_capacity = header.ring_capacity;
+        const reg = try checkedPoolRegionOffsets(buffer_count, buffer_size, ring_capacity, control_capacity);
+        if (reg.total_size != mapping.len) return error.SizeMismatch;
+        const sub_capacity = ring_capacity / @as(u32, @intCast(MAX_SHM_SHARDS));
+        if (header.ring_mask != ring_capacity - 1 or
+            header.sub_ring_capacity != sub_capacity or header.sub_ring_mask != sub_capacity - 1 or
+            header.lifecycle_ring_capacity != LIFECYCLE_RING_CAPACITY or header.lifecycle_ring_mask != LIFECYCLE_RING_CAPACITY - 1 or
+            header.udp_sub_ring_capacity != DEFAULT_UDP_SUB_RING_CAPACITY or header.udp_sub_ring_mask != DEFAULT_UDP_SUB_RING_CAPACITY - 1)
+        {
+            return error.RingParamMismatch;
+        }
+
+        try validateControlParams(control_capacity, control_version);
+        // checked 布局已确认完整控制区位于 mapping 内，且偏移保持 64 字节对齐。
+        const control: *const shm_control.AppControlShm = @ptrCast(@alignCast(mapping[reg.control_shm..].ptr));
+        if (control.magic != shm_control.SHM_MAGIC or control.abi_version != control_version or
+            control.ring_capacity != control_capacity or control.ring_mask != control_capacity - 1)
+        {
+            return error.InvalidControlHeader;
+        }
+        if (control_version == shm_control.SHM_ABI_VERSION_2 and
+            (control.capabilities & shm_control.SHM_CAP_DYNAMIC_RING) == 0)
+        {
+            return error.InvalidControlHeader;
+        }
+        return reg;
     }
 
     /// 计算大页池所需总大小
@@ -557,17 +637,35 @@ pub const ShmPool = struct {
         is_creator: bool,
         allocator: std.mem.Allocator,
     ) !Self {
-        // ring_capacity is the aggregate across all RX shards; every shard
-        // needs at least one slot, and the aggregate must remain a power of 2.
-        if (ring_capacity < MAX_SHM_SHARDS or (ring_capacity & (ring_capacity - 1)) != 0) {
-            return error.InvalidRingCapacity;
-        }
-        if (control_capacity == 0 or (control_capacity & (control_capacity - 1)) != 0) {
-            return error.InvalidRingCapacity;
-        }
+        return openWithOptions(path, buffer_count, buffer_size, ring_capacity, control_capacity, control_version, is_creator, false, allocator);
+    }
 
-        // F3: 一次算出各 region 偏移（单一权威源），mapped_size 同源于此。
-        const reg = poolRegionOffsets(buffer_count, buffer_size, ring_capacity, control_capacity);
+    /// Create a new pool without opening or truncating an existing path.
+    pub fn createExclusiveWithControlCapacity(
+        path: []const u8,
+        buffer_count: u32,
+        buffer_size: u32,
+        ring_capacity: u32,
+        control_capacity: u32,
+        control_version: u32,
+    ) !Self {
+        return openWithOptions(path, buffer_count, buffer_size, ring_capacity, control_capacity, control_version, true, true, std.heap.c_allocator);
+    }
+
+    fn openWithOptions(
+        path: []const u8,
+        buffer_count: u32,
+        buffer_size: u32,
+        ring_capacity: u32,
+        control_capacity: u32,
+        control_version: u32,
+        is_creator: bool,
+        exclusive: bool,
+        allocator: std.mem.Allocator,
+    ) !Self {
+        // 创建参数与外部映射使用同一 checked 布局源，异常几何必须返回错误。
+        var reg = try checkedPoolRegionOffsets(buffer_count, buffer_size, ring_capacity, control_capacity);
+        try validateControlParams(control_capacity, control_version);
         const mapped_size = reg.total_size;
         const max_lend_entries = reg.max_lend_entries;
 
@@ -576,15 +674,18 @@ pub const ShmPool = struct {
 
         const O_RDWR: u32 = 2;
         const O_CREAT: u32 = 64;
+        const O_EXCL: u32 = 128;
         var flags: u32 = O_RDWR;
         if (is_creator) {
             flags |= O_CREAT;
+            if (exclusive) flags |= O_EXCL;
         }
 
         const mode: u16 = 0o600;
         const fd_raw = std.os.linux.open(path_z.ptr, @bitCast(flags), mode);
         const errno = std.os.linux.errno(fd_raw);
         if (errno != .SUCCESS) {
+            if (exclusive and errno == .EXIST) return error.AlreadyExists;
             std.log.err("HugePage pool open failed for {s}, errno: {any}", .{ path, errno });
             return error.OpenFailed;
         }
@@ -631,7 +732,13 @@ pub const ShmPool = struct {
         const hugepage_path = try allocator.dupe(u8, path);
         errdefer allocator.free(hugepage_path);
 
+        // 非创建者先校验整个映射，再构造区域指针或访问控制区。
+        if (!is_creator) reg = try validateMappedPool(mmap_ptr, control_capacity, control_version);
         const header: *ShmPoolHeader = @ptrCast(@alignCast(mmap_ptr.ptr));
+        if (!is_creator) {
+            if (header.buffer_count != buffer_count or header.buffer_size != buffer_size) return error.ParamMismatch;
+            if (header.ring_capacity != ring_capacity) return error.RingParamMismatch;
+        }
         const base_addr = @intFromPtr(mmap_ptr.ptr);
 
         // 计算偏移量：开源 1.0 正式废弃零 hash 旧池回退兼容，
@@ -757,33 +864,6 @@ pub const ShmPool = struct {
             }
             for (self.close_ring, 0..) |*slot, idx| {
                 slot.sequence = std.atomic.Value(u64).init(idx);
-            }
-        } else {
-            // 非创建者：验证 header 完整性，防止恶意/损坏的共享内存
-            if (header.magic != 0x5A4C5350) {
-                std.log.err("ShmPool: magic mismatch 0x{x} (expected 0x5A4C5350)", .{header.magic});
-                return error.InvalidMagic;
-            }
-            if (header.version != 1) {
-                std.log.err("ShmPool: version mismatch {} (expected 1)", .{header.version});
-                return error.InvalidVersion;
-            }
-            // 布局指纹必须精确匹配；正式废弃零 hash 旧池兼容分支，杜绝跨版本静默错位。
-            if (header.layout_hash != comptime computeLayoutHash()) {
-                std.log.err("ShmPool: layout hash mismatch 0x{x} (expected 0x{x}) — daemon/app 二进制 ABI 几何不一致或零 hash 已废弃，请同步重建", .{ header.layout_hash, comptime computeLayoutHash() });
-                return error.LayoutMismatch;
-            }
-            if (header.pool_size != mapped_size) {
-                std.log.err("ShmPool: pool_size mismatch {} (expected {})", .{ header.pool_size, mapped_size });
-                return error.SizeMismatch;
-            }
-            if (header.buffer_count != buffer_count or header.buffer_size != buffer_size) {
-                std.log.err("ShmPool: buffer params mismatch count={}/{} size={}/{}", .{ header.buffer_count, buffer_count, header.buffer_size, buffer_size });
-                return error.ParamMismatch;
-            }
-            if (header.ring_capacity != ring_capacity or header.ring_mask != ring_capacity - 1) {
-                std.log.err("ShmPool: ring params mismatch cap={}/{} mask={}/{}", .{ header.ring_capacity, ring_capacity, header.ring_mask, ring_capacity - 1 });
-                return error.RingParamMismatch;
             }
         }
 

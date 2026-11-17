@@ -43,7 +43,7 @@ pub fn build(b: *std.Build) void {
     const run_lib_tests = b.addRunArtifact(lib_tests);
     const test_step = b.step("test", "Run library tests");
 
-    const style_check = b.addSystemCommand(&.{ "python3", "scripts/check_style.py", "--project", "zlstack-abi" });
+    const style_check = b.addSystemCommand(&.{ "python3", "zlstack-abi/tools/workspace/check_style.py", "--workspace-root", ".", "--project", "zlstack-abi" });
     style_check.setCwd(b.path(".."));
     test_step.dependOn(&style_check.step);
     test_step.dependOn(&run_lib_tests.step);

@@ -16,6 +16,8 @@ pub const NEG_CAP_DYNAMIC_RING: u64 = shm_control.SHM_CAP_DYNAMIC_RING;
 /// Capability in the registration response, separate from SHM capabilities.
 pub const NEG_CAP_DNS_CONFIG: u64 = 1 << 32;
 pub const NEG_CAP_UDP_AUTO: u64 = 1 << 33;
+/// Only permits the prepare command; this does not enable UDP ownership.
+pub const NEG_CAP_UDP_OWNERSHIP_PREPARE: u64 = 1 << 34;
 
 /// 由 metadata.Capability 位枚举推导语义能力掩码（保持与 C 头同步的唯一路径）
 pub inline fn semanticCapMask(cap: metadata.Capability) u64 {
@@ -41,6 +43,7 @@ pub const IpcMsgType = enum(u8) {
     set_tls_crypto = 15, // 阶段三：下发对称密钥开启网卡硬件 Inline TLS 卸载
     get_dns_config = 16,
     bind_udp_auto = 17,
+    prepare_udp_ownership = 18,
 };
 
 /// IPC 消息头部 (extern struct, C ABI 兼容)
@@ -134,6 +137,21 @@ pub const RegisterAppResp = extern struct {
     /// 协商生效的能力位掩码：语义位 = metadata.Capability（与 C 头 ZL_ABI_CAP_* 同序），
     /// 另含 NEG_CAP_DYNAMIC_RING。未知位必须忽略。
     negotiated_capabilities: u64 = 0,
+};
+
+/// Explicit opt-in to obtain an inert sidecar, not permission to use it for UDP.
+pub const PrepareUdpOwnershipReq = extern struct {
+    version: u32 = 1,
+    reserved: u32 = 0,
+};
+
+pub const PrepareUdpOwnershipResp = extern struct {
+    status: i32 = 0,
+    version: u32 = 1,
+    entry_count: u32 = 0,
+    reserved: u32 = 0,
+    mapped_bytes: u64 = 0,
+    incarnation: [16]u8 = [_]u8{0} ** 16,
 };
 
 /// P0-TASK15: 共享 UMEM 借出请求（指定 queue_id，默认 0）。
@@ -296,6 +314,7 @@ pub fn expectedRequestLen(msg_type: IpcMsgType) ?usize {
         .register_app => @sizeOf(RegisterAppReq),
         .get_dns_config => @sizeOf(GetDnsConfigReq),
         .bind_udp_auto => @sizeOf(BindUdpAutoReq),
+        .prepare_udp_ownership => @sizeOf(PrepareUdpOwnershipReq),
         .bind_port, .bind_port_all, .bind_udp_port => @sizeOf(BindPortReq),
         .connect_req => @sizeOf(ConnectReq),
         .accept_conn => @sizeOf(AcceptConnReq),
@@ -308,6 +327,54 @@ pub fn expectedRequestLen(msg_type: IpcMsgType) ?usize {
         .set_tls_crypto => @sizeOf(SetTlsCryptoReq),
         .async_event, .register_async => null,
     };
+}
+
+/// 返回消息的响应载荷字节数；register_async 无响应，返回 null。
+pub fn expectedResponseLen(msg_type: IpcMsgType) ?usize {
+    return switch (msg_type) {
+        .register_app => @sizeOf(RegisterAppResp),
+        .get_dns_config => @sizeOf(GetDnsConfigResp),
+        .bind_udp_auto => @sizeOf(BindUdpAutoResp),
+        .prepare_udp_ownership => @sizeOf(PrepareUdpOwnershipResp),
+        .bind_port, .bind_port_all, .bind_udp_port => @sizeOf(BindPortResp),
+        .connect_req => @sizeOf(ConnectResp),
+        .accept_conn => @sizeOf(AcceptConnResp),
+        .accept_conn_batch => @sizeOf(AcceptBatchResp),
+        .close_conn => @sizeOf(CloseConnResp),
+        .close_conn_batch => @sizeOf(CloseBatchResp),
+        .register_worker => @sizeOf(RegisterWorkerResp),
+        .handoff_takeover => @sizeOf(HandoffTakeoverResp),
+        .share_umem => @sizeOf(ShareUmemResp),
+        .set_tls_crypto => @sizeOf(SetTlsCryptoResp),
+        .async_event => @sizeOf(AsyncEvent),
+        .register_async => null,
+    };
+}
+
+test "ipc: every message has the expected response payload size" {
+    inline for (std.meta.tags(IpcMsgType)) |msg_type| {
+        const expected_len: ?usize = switch (msg_type) {
+            .register_app => @sizeOf(RegisterAppResp),
+            .bind_port => @sizeOf(BindPortResp),
+            .connect_req => @sizeOf(ConnectResp),
+            .accept_conn => @sizeOf(AcceptConnResp),
+            .close_conn => @sizeOf(CloseConnResp),
+            .async_event => @sizeOf(AsyncEvent),
+            .register_async => null,
+            .bind_port_all => @sizeOf(BindPortResp),
+            .register_worker => @sizeOf(RegisterWorkerResp),
+            .bind_udp_port => @sizeOf(BindPortResp), // UDP 端口绑定沿用 BindPortResp。
+            .handoff_takeover => @sizeOf(HandoffTakeoverResp),
+            .accept_conn_batch => @sizeOf(AcceptBatchResp),
+            .close_conn_batch => @sizeOf(CloseBatchResp),
+            .share_umem => @sizeOf(ShareUmemResp),
+            .set_tls_crypto => @sizeOf(SetTlsCryptoResp),
+            .get_dns_config => @sizeOf(GetDnsConfigResp),
+            .bind_udp_auto => @sizeOf(BindUdpAutoResp),
+            .prepare_udp_ownership => @sizeOf(PrepareUdpOwnershipResp),
+        };
+        try std.testing.expectEqual(expected_len, expectedResponseLen(msg_type));
+    }
 }
 
 test "ipc: negotiated capability registry is consistent" {
@@ -332,11 +399,21 @@ test "ipc: DNS configuration message has stable layout and distinct capability" 
     try std.testing.expectEqual(@as(?usize, 4), expectedRequestLen(.get_dns_config));
 }
 
-
 test "ipc: automatic UDP bind layout and capability" {
     try std.testing.expectEqual(@as(usize, 4), @sizeOf(BindUdpAutoReq));
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(BindUdpAutoResp));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(BindUdpAutoResp, "listener_id"));
     try std.testing.expectEqual(@as(u64, 0), NEG_CAP_UDP_AUTO & (NEG_CAP_DNS_CONFIG | NEG_CAP_DYNAMIC_RING));
     try std.testing.expectEqual(@as(?usize, 4), expectedRequestLen(.bind_udp_auto));
+}
+
+test "ipc: ownership prepare layout and capability remain distinct" {
+    try std.testing.expectEqual(@as(u8, 18), @intFromEnum(IpcMsgType.prepare_udp_ownership));
+    try std.testing.expectEqual(@as(usize, 8), @sizeOf(PrepareUdpOwnershipReq));
+    try std.testing.expectEqual(@as(usize, 40), @sizeOf(PrepareUdpOwnershipResp));
+    try std.testing.expectEqual(@as(usize, 16), @offsetOf(PrepareUdpOwnershipResp, "mapped_bytes"));
+    try std.testing.expectEqual(@as(usize, 24), @offsetOf(PrepareUdpOwnershipResp, "incarnation"));
+    try std.testing.expectEqual(@as(u64, 0), NEG_CAP_UDP_OWNERSHIP_PREPARE & (NEG_CAP_DYNAMIC_RING | NEG_CAP_DNS_CONFIG | NEG_CAP_UDP_AUTO));
+    try std.testing.expectEqual(@as(?usize, 8), expectedRequestLen(.prepare_udp_ownership));
+    try std.testing.expectEqual(@as(?usize, 40), expectedResponseLen(.prepare_udp_ownership));
 }

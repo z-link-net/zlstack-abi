@@ -20,6 +20,14 @@ fn deinitTestPool(pool: *ShmPool) void {
     pool.close();
 }
 
+fn poolMapping(pool: *const ShmPool) []u8 {
+    return @as([*]u8, @ptrCast(pool.header))[0..pool.mapped_size];
+}
+
+fn testMapping(size: usize) ![]align(std.heap.page_size_min) u8 {
+    return std.posix.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+}
+
 fn testDescriptor(conn_id: u64) ShmDescriptor {
     return .{
         .conn_id = conn_id,
@@ -137,6 +145,193 @@ fn runQuietChild(comptime Child: anytype, path: []const u8) !void {
     if (std.os.linux.errno(wait_result) != .SUCCESS) return error.TestWaitFailed;
     try std.testing.expect(std.os.linux.W.IFEXITED(status));
     try std.testing.expectEqual(@as(u8, 0), std.os.linux.W.EXITSTATUS(status));
+}
+
+test "shm_pool: checked geometry rejects invalid parameters and overflow" {
+    const control_capacity = shm_control.AppControlShm.RING_CAPACITY;
+    for ([_]u32{ 0, 1 }) |count| {
+        try std.testing.expectError(error.InvalidBufferParams, ShmPool.checkedPoolRegionOffsets(count, 64, 4, control_capacity));
+        try std.testing.expectError(error.InvalidBufferParams, ShmPool.createOrOpen("/dev/null", count, 64, 4, true));
+    }
+    try std.testing.expectError(error.InvalidBufferParams, ShmPool.checkedPoolRegionOffsets(4, 0, 4, control_capacity));
+    try std.testing.expectError(error.InvalidBufferParams, ShmPool.createOrOpen("/dev/null", 4, 0, 4, true));
+    for ([_]u32{ 0, 1, 2, 3, 6, std.math.maxInt(u32) }) |capacity| {
+        try std.testing.expectError(error.InvalidRingCapacity, ShmPool.checkedPoolRegionOffsets(4, 64, capacity, control_capacity));
+    }
+    for ([_]u32{ 0, 3, std.math.maxInt(u32) }) |capacity| {
+        try std.testing.expectError(error.InvalidRingCapacity, ShmPool.checkedPoolRegionOffsets(4, 64, 4, capacity));
+    }
+    try std.testing.expectError(error.Overflow, ShmPool.checkedPoolRegionOffsets(std.math.maxInt(u32), std.math.maxInt(u32), 4, control_capacity));
+    try std.testing.expectError(error.Overflow, ShmPool.createOrOpen("/dev/null", std.math.maxInt(u32), std.math.maxInt(u32), 4, true));
+
+    // 不分配巨型映射，只验证动态控制区尺寸与既有 ABI 算法及兼容 wrapper 一致。
+    for ([_]u32{ 1, 4, control_capacity, 65536, 131072, 1 << 31 }) |capacity| {
+        const reg = try ShmPool.checkedPoolRegionOffsets(4, 65, 4, capacity);
+        try std.testing.expectEqual(ShmPool.poolRegionOffsets(4, 65, 4, capacity), reg);
+        try std.testing.expectEqual(ShmPool.poolRegionOffsetsWithHeaderSize(4, 65, 4, capacity, @sizeOf(parent.ShmPoolHeader)), reg);
+        const control_end = reg.control_shm + shm_control.AppControlShm.calculateTotalSize(capacity);
+        try std.testing.expectEqual(std.mem.alignForward(usize, control_end, 2 * 1024 * 1024), reg.total_size);
+    }
+}
+
+test "shm_pool: mapped validation accepts current v1 without modifying metadata" {
+    var pool = try testPool(8);
+    defer deinitTestPool(&pool);
+    const header_before = std.mem.asBytes(pool.header).*;
+    const control_before = std.mem.asBytes(pool.control_shm)[0..shm_control.AppControlShm.ACCEPT_PAD_HEADER_SIZE].*;
+    const reg = try ShmPool.validateMappedPool(poolMapping(&pool), shm_control.AppControlShm.RING_CAPACITY, shm_control.SHM_ABI_VERSION_1);
+    try std.testing.expectEqual(ShmPool.poolRegionOffsets(8, 64, 8, shm_control.AppControlShm.RING_CAPACITY), reg);
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&header_before), std.mem.asBytes(pool.header));
+    try std.testing.expectEqualSlices(u8, &control_before, std.mem.asBytes(pool.control_shm)[0..control_before.len]);
+}
+
+test "shm_pool: mapped validation rejects control zero-mask fallback" {
+    const path = "/dev/shm/zlstack_abi_control_mask_validation_test";
+    var pool = try ShmPool.createOrOpenWithControlCapacity(path, 4, 64, 4, 2, shm_control.SHM_ABI_VERSION_2, true);
+    defer deinitTestPool(&pool);
+    pool.control_shm.ring_capacity = 1;
+    pool.control_shm.ring_mask = 0;
+    // mask=0 会触发旧读取器的默认大环掩码，不能把单槽控制环判为可用。
+    try std.testing.expectEqual(shm_control.AppControlShm.RING_MASK, pool.control_shm.getRingMask());
+    try std.testing.expectError(error.InvalidControlHeader, ShmPool.validateMappedPool(poolMapping(&pool), 1, shm_control.SHM_ABI_VERSION_2));
+    try std.testing.expectError(error.InvalidControlHeader, ShmPool.createOrOpenWithControlCapacity("/dev/null", 4, 64, 4, 1, shm_control.SHM_ABI_VERSION_2, true));
+}
+
+test "shm_pool: mapped validation and opener accept current v2 dynamic capacities" {
+    const path = "/dev/shm/zlstack_abi_v2_validation_test";
+    for ([_]u32{ 2, 65536 }) |capacity| {
+        var pool = try ShmPool.createOrOpenWithControlCapacity(path, 4, 64, 4, capacity, shm_control.SHM_ABI_VERSION_2, true);
+        defer deinitTestPool(&pool);
+        const reg = try ShmPool.validateMappedPool(poolMapping(&pool), capacity, shm_control.SHM_ABI_VERSION_2);
+        try std.testing.expectEqual(pool.mapped_size, reg.total_size);
+        try std.testing.expectEqual(pool.control_shm_offset, reg.control_shm);
+        var opened = try ShmPool.createOrOpenWithControlCapacity(path, 4, 64, 4, capacity, shm_control.SHM_ABI_VERSION_2, false);
+        defer opened.close();
+        try std.testing.expectEqual(@intFromPtr(opened.control_shm) + shm_control.AppControlShm.ACCEPT_PAD_HEADER_SIZE + @as(usize, capacity) * @sizeOf(shm_control.AppAcceptEntry), @intFromPtr(opened.control_shm.getCloseEntries()));
+
+        pool.control_shm.capabilities = 0;
+        try std.testing.expectError(error.InvalidControlHeader, ShmPool.validateMappedPool(poolMapping(&pool), capacity, shm_control.SHM_ABI_VERSION_2));
+        pool.control_shm.capabilities = shm_control.SHM_CAP_DYNAMIC_RING | (@as(u64, 1) << 63);
+        _ = try ShmPool.validateMappedPool(poolMapping(&pool), capacity, shm_control.SHM_ABI_VERSION_2);
+        if (capacity == 1) {
+            // 即使头部自称 v1，非默认容量也不能使用静态 close_entries 偏移。
+            pool.control_shm.abi_version = shm_control.SHM_ABI_VERSION_1;
+            try std.testing.expectError(error.InvalidControlHeader, ShmPool.validateMappedPool(poolMapping(&pool), capacity, shm_control.SHM_ABI_VERSION_1));
+        }
+    }
+}
+
+test "shm_pool: mapped validation rejects short and misaligned mappings before header reads" {
+    const mapping = try testMapping(@sizeOf(parent.ShmPoolHeader) + 64);
+    defer std.posix.munmap(mapping);
+    const capacity = shm_control.AppControlShm.RING_CAPACITY;
+    for ([_]usize{ 0, 1, @sizeOf(parent.ShmPoolHeader) - 1 }) |size| {
+        try std.testing.expectError(error.ShmTooSmall, ShmPool.validateMappedPool(mapping[0..size], capacity, 1));
+    }
+    try std.testing.expectError(error.InvalidAlignment, ShmPool.validateMappedPool(mapping[1..], capacity, 1));
+    try std.testing.expectError(error.InvalidMagic, ShmPool.validateMappedPool(mapping, capacity, 1));
+}
+
+test "shm_pool: mapped validation rejects invalid header geometry without writes" {
+    var pool = try testPool(8);
+    defer deinitTestPool(&pool);
+    const capacity = shm_control.AppControlShm.RING_CAPACITY;
+    const Case = struct { field: []const u8, value: u64, expected: ShmPool.PoolValidationError };
+    inline for (comptime [_]Case{
+        .{ .field = "magic", .value = 0, .expected = error.InvalidMagic },
+        .{ .field = "version", .value = 0, .expected = error.InvalidVersion },
+        .{ .field = "version", .value = 2, .expected = error.InvalidVersion },
+        .{ .field = "layout_hash", .value = 0, .expected = error.LayoutMismatch },
+        .{ .field = "layout_hash", .value = parent.computeLayoutHash() ^ 1, .expected = error.LayoutMismatch },
+        .{ .field = "buffer_count", .value = 0, .expected = error.InvalidBufferParams },
+        .{ .field = "buffer_count", .value = 1, .expected = error.InvalidBufferParams },
+        .{ .field = "buffer_size", .value = 0, .expected = error.InvalidBufferParams },
+        .{ .field = "buffer_count", .value = std.math.maxInt(u32), .expected = error.SizeMismatch },
+        .{ .field = "buffer_size", .value = std.math.maxInt(u32), .expected = error.SizeMismatch },
+        .{ .field = "ring_capacity", .value = 0, .expected = error.InvalidRingCapacity },
+        .{ .field = "ring_capacity", .value = 2, .expected = error.InvalidRingCapacity },
+        .{ .field = "ring_capacity", .value = 6, .expected = error.InvalidRingCapacity },
+        .{ .field = "ring_mask", .value = 0, .expected = error.RingParamMismatch },
+        .{ .field = "sub_ring_capacity", .value = 0, .expected = error.RingParamMismatch },
+        .{ .field = "sub_ring_mask", .value = 0, .expected = error.RingParamMismatch },
+        .{ .field = "lifecycle_ring_capacity", .value = 0, .expected = error.RingParamMismatch },
+        .{ .field = "lifecycle_ring_mask", .value = 0, .expected = error.RingParamMismatch },
+        .{ .field = "udp_sub_ring_capacity", .value = 0, .expected = error.RingParamMismatch },
+        .{ .field = "udp_sub_ring_mask", .value = 0, .expected = error.RingParamMismatch },
+    }) |case| {
+        const original = @field(pool.header, case.field);
+        @field(pool.header, case.field) = @intCast(case.value);
+        defer @field(pool.header, case.field) = original;
+        const before = std.mem.asBytes(pool.header).*;
+        try std.testing.expectError(case.expected, ShmPool.validateMappedPool(poolMapping(&pool), capacity, 1));
+        try std.testing.expectEqualSlices(u8, &before, std.mem.asBytes(pool.header));
+    }
+    pool.header.buffer_count = std.math.maxInt(u32);
+    pool.header.buffer_size = std.math.maxInt(u32);
+    try std.testing.expectError(error.Overflow, ShmPool.validateMappedPool(poolMapping(&pool), capacity, 1));
+}
+
+test "shm_pool: mapped validation checks declared and computed sizes before control access" {
+    var pool = try testPool(8);
+    defer deinitTestPool(&pool);
+    const capacity = shm_control.AppControlShm.RING_CAPACITY;
+    pool.header.pool_size -= 64;
+    try std.testing.expectError(error.SizeMismatch, ShmPool.validateMappedPool(poolMapping(&pool), capacity, 1));
+    // 声明长度虽等于切片，checked 布局的完整大小仍不匹配。
+    try std.testing.expectError(error.SizeMismatch, ShmPool.validateMappedPool(poolMapping(&pool)[0 .. pool.mapped_size - 64], capacity, 1));
+    const mapping = try testMapping(@sizeOf(parent.ShmPoolHeader));
+    defer std.posix.munmap(mapping);
+    @memcpy(mapping, std.mem.asBytes(pool.header));
+    const header: *parent.ShmPoolHeader = @ptrCast(@alignCast(mapping.ptr));
+    header.pool_size = mapping.len;
+    try std.testing.expectError(error.SizeMismatch, ShmPool.validateMappedPool(mapping, capacity, 1));
+}
+
+test "shm_pool: mapped validation rejects malformed control metadata and negotiation" {
+    var pool = try testPool(8);
+    defer deinitTestPool(&pool);
+    const capacity = shm_control.AppControlShm.RING_CAPACITY;
+    const Case = struct { field: []const u8, value: u32 };
+    inline for (comptime [_]Case{
+        .{ .field = "magic", .value = 0 },
+        .{ .field = "abi_version", .value = 0 },
+        .{ .field = "abi_version", .value = 2 },
+        .{ .field = "abi_version", .value = 3 },
+        .{ .field = "ring_capacity", .value = 0 },
+        .{ .field = "ring_capacity", .value = 3 },
+        .{ .field = "ring_capacity", .value = capacity / 2 },
+        .{ .field = "ring_mask", .value = 0 },
+    }) |case| {
+        const original = @field(pool.control_shm, case.field);
+        @field(pool.control_shm, case.field) = case.value;
+        defer @field(pool.control_shm, case.field) = original;
+        const before = std.mem.asBytes(pool.control_shm)[0..shm_control.AppControlShm.ACCEPT_PAD_HEADER_SIZE].*;
+        try std.testing.expectError(error.InvalidControlHeader, ShmPool.validateMappedPool(poolMapping(&pool), capacity, 1));
+        try std.testing.expectEqualSlices(u8, &before, std.mem.asBytes(pool.control_shm)[0..before.len]);
+    }
+    for ([_]u32{ 0, 3, std.math.maxInt(u32) }) |version| {
+        pool.control_shm.abi_version = version;
+        try std.testing.expectError(error.InvalidControlHeader, ShmPool.validateMappedPool(poolMapping(&pool), capacity, version));
+        try std.testing.expectError(error.InvalidControlHeader, ShmPool.createOrOpenWithControlCapacity("/dev/null", 4, 64, 4, capacity, version, true));
+    }
+    pool.control_shm.init();
+    for ([_]u32{ 0, 3 }) |invalid_capacity| {
+        try std.testing.expectError(error.InvalidRingCapacity, ShmPool.validateMappedPool(poolMapping(&pool), invalid_capacity, 1));
+    }
+    try std.testing.expectError(error.SizeMismatch, ShmPool.validateMappedPool(poolMapping(&pool), 65536, 2));
+    try std.testing.expectError(error.InvalidControlHeader, ShmPool.createOrOpenWithControlCapacity("/dev/null", 4, 64, 4, 4, 1, true));
+}
+
+test "shm_pool: opener preserves caller parameter matching and control failure cleanup" {
+    var pool = try testPool(8);
+    defer deinitTestPool(&pool);
+    const before = procResources(pool.hugepage_path);
+    try std.testing.expectError(error.ParamMismatch, ShmPool.createOrOpen(pool.hugepage_path, 4, 64, 8, false));
+    try std.testing.expectError(error.ParamMismatch, ShmPool.createOrOpen(pool.hugepage_path, 8, 32, 8, false));
+    try std.testing.expectError(error.RingParamMismatch, ShmPool.createOrOpen(pool.hugepage_path, 8, 64, 4, false));
+    pool.control_shm.magic = 0;
+    try std.testing.expectError(error.InvalidControlHeader, ShmPool.createOrOpen(pool.hugepage_path, 8, 64, 8, false));
+    try std.testing.expectEqual(before, procResources(pool.hugepage_path));
 }
 
 test "shm_pool: open rejects a short backing file before mmap" {
@@ -924,4 +1119,14 @@ test "shm_pool: custom path allocator is used consistently on successful close" 
         pool.close();
     }
     try std.testing.expectEqualStrings(path, pool.hugepage_path);
+}
+
+test "shm_pool: exclusive creator refuses to replace a live pool" {
+    var path_buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "/dev/shm/zlstack_abi_exclusive_{d}", .{std.os.linux.getpid()});
+    var first = try ShmPool.createExclusiveWithControlCapacity(path, 4, 64, 4, shm_control.AppControlShm.RING_CAPACITY, shm_control.SHM_ABI_VERSION_1);
+    defer deinitTestPool(&first);
+    first.header.free_stack_top = 2;
+    try std.testing.expectError(error.AlreadyExists, ShmPool.createExclusiveWithControlCapacity(path, 4, 64, 4, shm_control.AppControlShm.RING_CAPACITY, shm_control.SHM_ABI_VERSION_1));
+    try std.testing.expectEqual(@as(u32, 2), first.header.free_stack_top);
 }
