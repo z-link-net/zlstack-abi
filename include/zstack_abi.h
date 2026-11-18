@@ -492,8 +492,15 @@ zlstack_error_t zstack_dns_resolve_start(const uint8_t* name, size_t name_len,
                                         uint32_t timeout_ms, void** out_query);
 zlstack_error_t zstack_dns_resolve_poll(void* query, uint8_t (*addresses)[4],
                                        size_t capacity, size_t* out_count, uint32_t* out_status);
+zlstack_error_t zstack_dns_resolve_aaaa_start(const uint8_t* name, size_t name_len,
+                                             uint32_t timeout_ms, void** out_query);
+zlstack_error_t zstack_dns_resolve_aaaa_poll(void* query, uint8_t (*addresses)[16],
+                                            size_t capacity, size_t* out_count, uint32_t* out_status);
 zlstack_error_t zstack_dns_resolve_cancel(void* query);
 zlstack_error_t zstack_dns_resolve_close(void* query);
+
+int32_t zstack_udp_sendto6(zlstack_udp_t handle, const uint8_t dst_ip6[16], uint16_t dst_port, const void* data, size_t len);
+int32_t zstack_udp_recvfrom6(zlstack_udp_t handle, void* buf, size_t max_len, size_t* out_len, uint8_t out_src_ip6[16], uint16_t* out_src_port);
 
 /// 创建并初始化 zlstack 引擎（v1：进程内只能创建 1 个）
 /// 内部会分配运行时数据结构，但不会启动事件循环
