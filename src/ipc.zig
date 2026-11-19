@@ -18,6 +18,8 @@ pub const NEG_CAP_DNS_CONFIG: u64 = 1 << 32;
 pub const NEG_CAP_UDP_AUTO: u64 = 1 << 33;
 /// Only permits the prepare command; this does not enable UDP ownership.
 pub const NEG_CAP_UDP_OWNERSHIP_PREPARE: u64 = 1 << 34;
+/// Permits the activate command; distinct from prepare capability.
+pub const NEG_CAP_UDP_OWNERSHIP_ACTIVATE: u64 = 1 << 35;
 
 /// 由 metadata.Capability 位枚举推导语义能力掩码（保持与 C 头同步的唯一路径）
 pub inline fn semanticCapMask(cap: metadata.Capability) u64 {
@@ -44,6 +46,7 @@ pub const IpcMsgType = enum(u8) {
     get_dns_config = 16,
     bind_udp_auto = 17,
     prepare_udp_ownership = 18,
+    activate_udp_ownership = 19,
 };
 
 /// IPC 消息头部 (extern struct, C ABI 兼容)
@@ -151,6 +154,19 @@ pub const PrepareUdpOwnershipResp = extern struct {
     entry_count: u32 = 0,
     reserved: u32 = 0,
     mapped_bytes: u64 = 0,
+    incarnation: [16]u8 = [_]u8{0} ** 16,
+};
+
+pub const ActivateUdpOwnershipReq = extern struct {
+    version: u32 = 1,
+    reserved: u32 = 0,
+    incarnation: [16]u8 = [_]u8{0} ** 16,
+};
+
+pub const ActivateUdpOwnershipResp = extern struct {
+    status: i32 = 0,
+    version: u32 = 1,
+    reserved: u32 = 0,
     incarnation: [16]u8 = [_]u8{0} ** 16,
 };
 
@@ -315,6 +331,7 @@ pub fn expectedRequestLen(msg_type: IpcMsgType) ?usize {
         .get_dns_config => @sizeOf(GetDnsConfigReq),
         .bind_udp_auto => @sizeOf(BindUdpAutoReq),
         .prepare_udp_ownership => @sizeOf(PrepareUdpOwnershipReq),
+        .activate_udp_ownership => @sizeOf(ActivateUdpOwnershipReq),
         .bind_port, .bind_port_all, .bind_udp_port => @sizeOf(BindPortReq),
         .connect_req => @sizeOf(ConnectReq),
         .accept_conn => @sizeOf(AcceptConnReq),
@@ -336,6 +353,7 @@ pub fn expectedResponseLen(msg_type: IpcMsgType) ?usize {
         .get_dns_config => @sizeOf(GetDnsConfigResp),
         .bind_udp_auto => @sizeOf(BindUdpAutoResp),
         .prepare_udp_ownership => @sizeOf(PrepareUdpOwnershipResp),
+        .activate_udp_ownership => @sizeOf(ActivateUdpOwnershipResp),
         .bind_port, .bind_port_all, .bind_udp_port => @sizeOf(BindPortResp),
         .connect_req => @sizeOf(ConnectResp),
         .accept_conn => @sizeOf(AcceptConnResp),
@@ -372,6 +390,7 @@ test "ipc: every message has the expected response payload size" {
             .get_dns_config => @sizeOf(GetDnsConfigResp),
             .bind_udp_auto => @sizeOf(BindUdpAutoResp),
             .prepare_udp_ownership => @sizeOf(PrepareUdpOwnershipResp),
+            .activate_udp_ownership => @sizeOf(ActivateUdpOwnershipResp),
         };
         try std.testing.expectEqual(expected_len, expectedResponseLen(msg_type));
     }
@@ -416,4 +435,15 @@ test "ipc: ownership prepare layout and capability remain distinct" {
     try std.testing.expectEqual(@as(u64, 0), NEG_CAP_UDP_OWNERSHIP_PREPARE & (NEG_CAP_DYNAMIC_RING | NEG_CAP_DNS_CONFIG | NEG_CAP_UDP_AUTO));
     try std.testing.expectEqual(@as(?usize, 8), expectedRequestLen(.prepare_udp_ownership));
     try std.testing.expectEqual(@as(?usize, 40), expectedResponseLen(.prepare_udp_ownership));
+}
+
+test "ipc: ownership activate layout and response remain distinct" {
+    try std.testing.expectEqual(@as(u8, 19), @intFromEnum(IpcMsgType.activate_udp_ownership));
+    try std.testing.expectEqual(@as(usize, 24), @sizeOf(ActivateUdpOwnershipReq));
+    try std.testing.expectEqual(@as(usize, 28), @sizeOf(ActivateUdpOwnershipResp));
+    try std.testing.expectEqual(@as(usize, 8), @offsetOf(ActivateUdpOwnershipReq, "incarnation"));
+    try std.testing.expectEqual(@as(usize, 12), @offsetOf(ActivateUdpOwnershipResp, "incarnation"));
+    try std.testing.expectEqual(@as(u64, 0), NEG_CAP_UDP_OWNERSHIP_ACTIVATE & (NEG_CAP_DYNAMIC_RING | NEG_CAP_DNS_CONFIG | NEG_CAP_UDP_AUTO | NEG_CAP_UDP_OWNERSHIP_PREPARE));
+    try std.testing.expectEqual(@as(?usize, 24), expectedRequestLen(.activate_udp_ownership));
+    try std.testing.expectEqual(@as(?usize, 28), expectedResponseLen(.activate_udp_ownership));
 }

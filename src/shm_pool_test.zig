@@ -565,6 +565,54 @@ test "shm_pool: lend stack rejects double-return instead of self-looping" {
     try std.testing.expectEqual(@as(u32, 0), q.free_count.load(.acquire));
 }
 
+test "shm_pool: queue-zero lend aliases share one free stack" {
+    var pool = try testPool(8);
+    defer deinitTestPool(&pool);
+    pool.header.lend_chunk_base = 100;
+    pool.header.lend_chunk_count = 2;
+    pool.header.lend_queue_count = 1;
+    const queue = &pool.header.lend_queues[0];
+    queue.chunk_base = 100;
+    queue.chunk_count = 2;
+    pool.lendInitStack();
+
+    const first = pool.lendAcquireChunkForQueue(0) orelse return error.ShouldAcquire;
+    const second = pool.lendAcquireChunk() orelse return error.ShouldAcquire;
+    try std.testing.expect(first != second);
+    try std.testing.expect(pool.lendAcquireChunk() == null);
+    pool.lendReturnChunk(first);
+    try std.testing.expectEqual(@as(u32, 1), queue.free_count.load(.acquire));
+    try std.testing.expectEqual(@as(?u64, first), pool.lendAcquireChunkForQueue(0));
+    try std.testing.expect(pool.lendAcquireChunk() == null);
+}
+
+test "shm_pool: invalid lend queue cannot borrow or return queue zero chunks" {
+    var pool = try testPool(8);
+    defer deinitTestPool(&pool);
+    pool.header.lend_chunk_base = 100;
+    pool.header.lend_chunk_count = 2;
+    pool.header.lend_queue_count = 1;
+    const queue = &pool.header.lend_queues[0];
+    queue.chunk_base = 100;
+    queue.chunk_count = 2;
+    pool.lendInitStack();
+    const chunk = pool.lendAcquireChunkForQueue(0) orelse return error.ShouldAcquire;
+    const head = queue.free_head.load(.acquire);
+    pool.lendReturnChunkForQueue(1, chunk);
+    try std.testing.expectEqual(@as(u32, 1), queue.free_count.load(.acquire));
+    try std.testing.expectEqual(head, queue.free_head.load(.acquire));
+    try std.testing.expectEqual(@as(?u64, null), pool.lendAcquireChunkForQueue(1));
+    pool.lendReturnChunkForQueue(0, chunk);
+    try std.testing.expectEqual(@as(u32, 2), queue.free_count.load(.acquire));
+
+    pool.header.lend_queue_count = 0;
+    pool.lendInitStack();
+    const legacy_head = pool.header.lend_free_head.load(.acquire);
+    try std.testing.expectEqual(@as(?u64, null), pool.lendAcquireChunkForQueue(1));
+    pool.lendReturnChunkForQueue(1, 100);
+    try std.testing.expectEqual(legacy_head, pool.header.lend_free_head.load(.acquire));
+}
+
 test "shm_pool: rx reservation does not publish before commit" {
     var pool = try testPool(4);
     defer deinitTestPool(&pool);
@@ -626,6 +674,27 @@ test "shm_pool: commit reports false when target sub-ring is full and can be ret
     try std.testing.expectEqual(@as(u64, 1), out.conn_id);
     try std.testing.expect(pool.rxPop(&out));
     try std.testing.expectEqual(@as(u64, 2), out.conn_id);
+}
+
+test "shm_pool: observed shared locks include allocator and each ring direction" {
+    var pool = try testPool(4);
+    defer deinitTestPool(&pool);
+
+    try std.testing.expect(!pool.hasObservedSharedLock());
+    const locks = [_]*std.atomic.Value(bool){
+        &pool.header.alloc_lock,
+        &pool.header.rx_sub_rings[0].push_lock,
+        &pool.header.rx_sub_rings[0].drain_lock,
+        &pool.header.udp_rx_sub_rings[0].push_lock,
+        &pool.header.udp_rx_sub_rings[0].drain_lock,
+    };
+    for (locks) |lock| {
+        lock.store(true, .release);
+        try std.testing.expect(pool.hasObservedSharedLock());
+        try std.testing.expect(lock.load(.acquire));
+        lock.store(false, .release);
+    }
+    try std.testing.expect(!pool.hasObservedSharedLock());
 }
 
 test "shm_pool: breakStuck lock helpers clear cross-process lock words" {

@@ -44,6 +44,12 @@ pub const Cell = extern struct {
         try self.move(generation, .queued, .borrowed);
     }
 
+    /// Roll back a claim only while the caller exclusively holds the ring
+    /// drain lock and has not removed the descriptor from that ring.
+    pub fn unclaim(self: *Cell, generation: u62) !void {
+        try self.move(generation, .borrowed, .queued);
+    }
+
     /// Ends the borrow before returning the slot to the physical allocator.
     /// A crash between these steps requires quiescent recovery of the slot.
     pub fn release(self: *Cell, generation: u62) !void {
@@ -53,6 +59,31 @@ pub const Cell = extern struct {
     // The caller must prove the descriptor was never published in the ring.
     pub fn cancelUnpublished(self: *Cell, generation: u62) !void {
         try self.move(generation, .queued, .idle);
+    }
+
+    /// Reset sidecar state only after an authorized supervisor proves that no
+    /// peer can access the cell. This does not reclaim its physical pool slot.
+    pub fn recoverQuiescent(self: *Cell) bool {
+        const previous = self.word.load(.acquire);
+        const state: State = @enumFromInt(@as(u2, @truncate(previous)));
+        if (state == .idle) return false;
+        const generation: u62 = @intCast(previous >> 2);
+        switch (state) {
+            .preparing => self.cancelPreparing(generation) catch |err| {
+                std.log.warn("recoverQuiescent cancelPreparing error: {any}", .{err});
+                return false;
+            },
+            .queued => self.cancelUnpublished(generation) catch |err| {
+                std.log.warn("recoverQuiescent cancelUnpublished error: {any}", .{err});
+                return false;
+            },
+            .borrowed => self.release(generation) catch |err| {
+                std.log.warn("recoverQuiescent release error: {any}", .{err});
+                return false;
+            },
+            .idle => return false,
+        }
+        return true;
     }
 };
 
@@ -118,7 +149,9 @@ pub fn publishOwnedBatch(pool: *@import("shm_pool.zig").ShmPool, table: Table, s
             return .{ .preparation_failed = true };
         };
         entry.publish(generation) catch {
-            states[i] = .quarantined;
+            entry.cancelPreparing(generation) catch {
+                states[i] = .quarantined;
+            };
             rollbackPending(table, descs, states, prepared);
             return .{ .preparation_failed = true };
         };
@@ -227,6 +260,17 @@ pub const Table = struct {
         const cells_ptr: [*]Cell = @ptrCast(@alignCast(mapping.ptr + @sizeOf(Header)));
         return .{ .header = header, .cells = cells_ptr[0..count] };
     }
+
+    /// Resets sidecar states only after all mapping users are quiescent.
+    /// The return value counts state transitions; physical pool slots are not
+    /// reclaimed by this operation and require a separate ownership proof.
+    pub fn recoverQuiescentTable(self: Table) usize {
+        var count: usize = 0;
+        for (self.cells) |*entry| {
+            if (entry.recoverQuiescent()) count += 1;
+        }
+        return count;
+    }
 };
 
 test "udp ownership: table validates geometry and pool incarnation before use" {
@@ -315,6 +359,49 @@ test "udp ownership model: cross-process claim consumes a generation once" {
     try cell.release(generation); // fixture-only simulation of an authorized supervisor
 }
 
+test "udp ownership model: killed borrower remains unavailable without recovery proof" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const mapping = try std.posix.mmap(null, std.heap.page_size_min, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED, .ANONYMOUS = true }, -1, 0);
+    defer std.posix.munmap(mapping);
+    const cell: *Cell = @ptrCast(@alignCast(mapping.ptr));
+    cell.* = .{};
+    const generation = try cell.begin();
+    try cell.publish(generation);
+    var sockets: [2]i32 = undefined;
+    if (std.os.linux.errno(std.os.linux.socketpair(std.os.linux.AF.UNIX, std.os.linux.SOCK.SEQPACKET, 0, &sockets)) != .SUCCESS) return error.TestSocketPairFailed;
+    defer _ = std.os.linux.close(sockets[0]);
+    const child = std.os.linux.fork();
+    if (std.os.linux.errno(child) != .SUCCESS) {
+        _ = std.os.linux.close(sockets[1]);
+        return error.TestForkFailed;
+    }
+    if (child == 0) {
+        _ = std.os.linux.close(sockets[0]);
+        cell.claim(generation) catch std.os.linux.exit_group(10);
+        const ready = [_]u8{1};
+        if (std.os.linux.write(sockets[1], &ready, 1) != 1) std.os.linux.exit_group(11);
+        while (true) _ = std.os.linux.pause();
+    }
+    _ = std.os.linux.close(sockets[1]);
+    const pid: i32 = @intCast(child);
+    var reaped = false;
+    defer if (!reaped) {
+        _ = std.os.linux.kill(pid, .KILL);
+        var ignored: u32 = 0;
+        _ = std.os.linux.waitpid(pid, &ignored, 0);
+    };
+    var ready = [_]u8{0};
+    try std.testing.expectEqual(@as(usize, 1), std.os.linux.read(sockets[0], &ready, 1));
+    try std.testing.expectEqual(@as(u8, 1), ready[0]);
+    try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(std.os.linux.kill(pid, .KILL)));
+    var status: u32 = 0;
+    try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(std.os.linux.waitpid(pid, &status, 0)));
+    reaped = true;
+    try std.testing.expect(std.os.linux.W.IFSIGNALED(status));
+    try std.testing.expectError(error.Busy, cell.begin());
+    try std.testing.expectError(error.InvalidTransition, cell.claim(generation));
+}
+
 test "udp ownership model: concurrent processes cannot both claim one descriptor" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     const mapping = try std.posix.mmap(null, std.heap.page_size_min, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED, .ANONYMOUS = true }, -1, 0);
@@ -378,6 +465,38 @@ test "udp ownership: independent mappings share cell transitions" {
     try (try consumer.cell(1)).claim(generation);
     try std.testing.expectError(error.InvalidTransition, (try producer.cell(1)).claim(generation));
     try (try consumer.cell(1)).release(generation);
+}
+
+test "udp ownership: quiescent recovery restores borrowed, queued, and preparing cells to idle" {
+    var cell1 = Cell{};
+    var cell2 = Cell{};
+    var cell3 = Cell{};
+    var cell4 = Cell{};
+
+    // cell1: preparing
+    _ = try cell1.begin();
+
+    // cell2: queued
+    const gen2 = try cell2.begin();
+    try cell2.publish(gen2);
+
+    // cell3: borrowed
+    const gen3 = try cell3.begin();
+    try cell3.publish(gen3);
+    try cell3.claim(gen3);
+
+    // cell4: idle
+
+    try std.testing.expect(cell1.recoverQuiescent());
+    try std.testing.expect(cell2.recoverQuiescent());
+    try std.testing.expect(cell3.recoverQuiescent());
+    try std.testing.expect(!cell4.recoverQuiescent());
+
+    // All cells can now begin new generations
+    _ = try cell1.begin();
+    _ = try cell2.begin();
+    _ = try cell3.begin();
+    _ = try cell4.begin();
 }
 
 /// Owns one sealed shared mapping and its private duplicated descriptor.

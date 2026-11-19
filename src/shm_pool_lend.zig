@@ -22,6 +22,7 @@ pub fn lendAcquireChunk(self: *ShmPool) ?u64 {
 /// B10 防护：使用 (version: u32, chunk_id: u32) 打包 Treiber 栈，免疫 ABA。
 pub fn lendAcquireChunkForQueue(self: *ShmPool, queue_id: u32) ?u64 {
     if (queue_id >= self.header.lend_queue_count or queue_id >= MAX_AF_XDP_QUEUES) {
+        if (queue_id != 0 or self.header.lend_queue_count != 0) return null;
         // 回退到 queue 0 遗留几何
         const base = self.header.lend_chunk_base;
         const count = self.header.lend_chunk_count;
@@ -66,7 +67,8 @@ pub fn lendAcquireChunkForQueue(self: *ShmPool, queue_id: u32) ?u64 {
 /// daemon 侧（或 app 归还）：把借出 chunk 归还到指定队列空闲栈。
 pub fn lendReturnChunkForQueue(self: *ShmPool, queue_id: u32, chunk_idx: u64) void {
     if (queue_id >= self.header.lend_queue_count or queue_id >= MAX_AF_XDP_QUEUES) {
-        return self.lendReturnChunk(chunk_idx);
+        if (queue_id == 0 and self.header.lend_queue_count == 0) self.lendReturnChunk(chunk_idx);
+        return;
     }
     const q_geom = &self.header.lend_queues[queue_id];
     if (chunk_idx >= q_geom.chunk_base + q_geom.chunk_count) return;
@@ -103,6 +105,10 @@ pub fn lendReturnChunkForQueue(self: *ShmPool, queue_id: u32, chunk_idx: u64) vo
 
 /// daemon 侧（或 app 归还）：把借出 chunk 归还到空闲栈（兼容遗留单队列）。
 pub fn lendReturnChunk(self: *ShmPool, chunk_idx: u64) void {
+    if (self.header.lend_queue_count > 0) {
+        self.lendReturnChunkForQueue(0, chunk_idx);
+        return;
+    }
     if (chunk_idx >= self.header.lend_chunk_base + self.header.lend_chunk_count) return;
     if (chunk_idx < self.header.lend_chunk_base) return;
     while (true) {
@@ -150,7 +156,7 @@ pub fn lendInitStackForQueue(self: *ShmPool, queue_id: u32) void {
 /// daemon 侧：初始化借出区空闲栈（启动时一次性调用，把所有 chunk 入栈）。
 pub fn lendInitStack(self: *ShmPool) void {
     const count = self.header.lend_chunk_count;
-    if (count == 0) {
+    if (count == 0 or self.header.lend_queue_count > 0) {
         self.header.lend_free_head.store(INVALID_LENT_CHUNK, .release);
     } else {
         self.header.lend_free_head.store(INVALID_LENT_CHUNK, .release);

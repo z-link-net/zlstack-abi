@@ -1035,6 +1035,19 @@ pub const ShmPool = struct {
     pub const lendInitStack = __shm_pool_lend.lendInitStack;
     pub const resetLendPool = __shm_pool_lend.resetLendPool;
 
+    /// A snapshot only: a client may acquire a lock after this returns.
+    /// This detects observed contention; it does not establish quiescence.
+    pub fn hasObservedSharedLock(self: *const Self) bool {
+        if (self.header.alloc_lock.load(.acquire)) return true;
+        for (&self.header.rx_sub_rings) |*sr| {
+            if (sr.push_lock.load(.acquire) or sr.drain_lock.load(.acquire)) return true;
+        }
+        for (&self.header.udp_rx_sub_rings) |*sr| {
+            if (sr.push_lock.load(.acquire) or sr.drain_lock.load(.acquire)) return true;
+        }
+        return false;
+    }
+
     /// P2 崩溃恢复：强制释放 buffer 分配锁。
     ///
     /// P1-ABI-2026-10 升级：alloc_lock_holder 现在记录持锁者 pid，本函数
