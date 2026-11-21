@@ -499,6 +499,9 @@ test "shm_pool: P0-TASK15 lent chunk ring acquire and return lifecycle" {
     // 配置借出区几何（base=0, count=4）并初始化空闲栈
     pool.header.lend_chunk_base = 0;
     pool.header.lend_chunk_count = 4;
+    pool.header.lend_queue_count = 1;
+    pool.header.lend_queues[0].chunk_base = 0;
+    pool.header.lend_queues[0].chunk_count = 4;
     pool.lendInitStack();
 
     // app 借出全部 4 个 chunk（LIFO：先借出高序号）
@@ -507,7 +510,7 @@ test "shm_pool: P0-TASK15 lent chunk ring acquire and return lifecycle" {
         acquired[i] = pool.lendAcquireChunk() orelse {
             return error.ShouldAcquire;
         };
-        try std.testing.expect(acquired[i] < 4);
+        try std.testing.expect(parent.LendToken.unpack(acquired[i]).chunk_idx < 4);
     }
     // 池空
     try std.testing.expect(pool.lendAcquireChunk() == null);
@@ -516,7 +519,7 @@ test "shm_pool: P0-TASK15 lent chunk ring acquire and return lifecycle" {
     pool.lendReturnChunk(acquired[0]);
     pool.lendReturnChunk(acquired[1]);
     const again = pool.lendAcquireChunk() orelse return error.ShouldAcquire;
-    try std.testing.expect(again < 4);
+    try std.testing.expect(parent.LendToken.unpack(again).chunk_idx < 4);
     // 归还剩余的，确保栈回到可用状态
     pool.lendReturnChunk(again);
     pool.lendReturnChunk(acquired[2]);
@@ -532,9 +535,12 @@ test "shm_pool: lend stack rejects double-return instead of self-looping" {
     var pool = try testPool(8);
     defer deinitTestPool(&pool);
 
-    // legacy 单队列：base=0 count=4
+    // queue 0：base=0 count=4
     pool.header.lend_chunk_base = 0;
     pool.header.lend_chunk_count = 4;
+    pool.header.lend_queue_count = 1;
+    pool.header.lend_queues[0].chunk_base = 0;
+    pool.header.lend_queues[0].chunk_count = 4;
     pool.lendInitStack();
 
     const c = pool.lendAcquireChunk().?;
@@ -578,12 +584,127 @@ test "shm_pool: queue-zero lend aliases share one free stack" {
 
     const first = pool.lendAcquireChunkForQueue(0) orelse return error.ShouldAcquire;
     const second = pool.lendAcquireChunk() orelse return error.ShouldAcquire;
-    try std.testing.expect(first != second);
+    try std.testing.expect(parent.LendToken.unpack(first).chunk_idx != parent.LendToken.unpack(second).chunk_idx);
     try std.testing.expect(pool.lendAcquireChunk() == null);
     pool.lendReturnChunk(first);
     try std.testing.expectEqual(@as(u32, 1), queue.free_count.load(.acquire));
-    try std.testing.expectEqual(@as(?u64, first), pool.lendAcquireChunkForQueue(0));
+    const reacquired = pool.lendAcquireChunkForQueue(0) orelse return error.ShouldAcquire;
+    try std.testing.expectEqual(parent.LendToken.unpack(first).chunk_idx, parent.LendToken.unpack(reacquired).chunk_idx);
+    try std.testing.expect(parent.LendToken.unpack(first).generation != parent.LendToken.unpack(reacquired).generation);
     try std.testing.expect(pool.lendAcquireChunk() == null);
+}
+
+test "shm_pool: duplicate return below stack head cannot duplicate a chunk" {
+    var pool = try testPool(8);
+    defer deinitTestPool(&pool);
+    pool.header.lend_queue_count = 1;
+    const queue = &pool.header.lend_queues[0];
+    queue.chunk_base = 100;
+    queue.chunk_count = 4;
+    pool.lendInitStack();
+    const first = pool.lendAcquireChunkForQueue(0) orelse return error.ShouldAcquire;
+    const second = pool.lendAcquireChunkForQueue(0) orelse return error.ShouldAcquire;
+    const held = pool.lendAcquireChunkForQueue(0) orelse return error.ShouldAcquire;
+    pool.lendReturnChunkForQueue(0, first);
+    pool.lendReturnChunkForQueue(0, second);
+    pool.lendReturnChunkForQueue(0, first);
+    try std.testing.expectEqual(@as(u32, 3), queue.free_count.load(.acquire));
+    var seen: [4]bool = @splat(false);
+    for (0..3) |_| {
+        const chunk = pool.lendAcquireChunkForQueue(0) orelse return error.ShouldAcquire;
+        try std.testing.expect(parent.LendToken.unpack(chunk).chunk_idx != parent.LendToken.unpack(held).chunk_idx);
+        const index: usize = @intCast(parent.LendToken.unpack(chunk).chunk_idx - 100);
+        try std.testing.expect(!seen[index]);
+        seen[index] = true;
+    }
+    try std.testing.expectEqual(@as(?u64, null), pool.lendAcquireChunkForQueue(0));
+}
+
+test "shm_pool: concurrent lend borrowers never share a chunk" {
+    var pool = try testPool(8);
+    defer deinitTestPool(&pool);
+    pool.header.lend_queue_count = 1;
+    const queue = &pool.header.lend_queues[0];
+    queue.chunk_base = 100;
+    queue.chunk_count = 4;
+    pool.lendInitStack();
+    const Context = struct {
+        pool: *ShmPool,
+        held: std.atomic.Value(u32) = .init(0),
+        conflict: std.atomic.Value(bool) = .init(false),
+        fn run(self: *@This()) void {
+            for (0..4000) |_| {
+                var chunk: ?u64 = null;
+                var spins: usize = 0;
+                while (chunk == null) {
+                    chunk = self.pool.lendAcquireChunkForQueue(0);
+                    if (chunk == null) {
+                        spins += 1;
+                        if (spins == 10_000_000) {
+                            self.conflict.store(true, .release);
+                            return;
+                        }
+                        std.atomic.spinLoopHint();
+                    }
+                }
+                const index: u5 = @intCast(parent.LendToken.unpack(chunk.?).chunk_idx - 100);
+                const mask = @as(u32, 1) << index;
+                if (self.held.fetchOr(mask, .acq_rel) & mask != 0) self.conflict.store(true, .release);
+                _ = self.held.fetchAnd(~mask, .acq_rel);
+                self.pool.lendReturnChunkForQueue(0, chunk.?);
+            }
+        }
+    };
+    var context = Context{ .pool = &pool };
+    var threads: [4]std.Thread = undefined;
+    var started: usize = 0;
+    defer for (threads[0..started]) |thread| thread.join();
+    for (&threads) |*thread| {
+        thread.* = try std.Thread.spawn(.{}, Context.run, .{&context});
+        started += 1;
+    }
+    for (threads[0..started]) |thread| thread.join();
+    started = 0;
+    try std.testing.expect(!context.conflict.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 4), queue.free_count.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), context.held.load(.acquire));
+}
+
+test "shm_pool: cross process duplicate returns keep one free node" {
+    var pool = try testPool(8);
+    defer deinitTestPool(&pool);
+    pool.header.lend_queue_count = 1;
+    const queue = &pool.header.lend_queues[0];
+    queue.chunk_base = 100;
+    queue.chunk_count = 4;
+    pool.lendInitStack();
+    const first = pool.lendAcquireChunkForQueue(0) orelse return error.ShouldAcquire;
+    const second = pool.lendAcquireChunkForQueue(0) orelse return error.ShouldAcquire;
+    const held = pool.lendAcquireChunkForQueue(0) orelse return error.ShouldAcquire;
+    const child = std.os.linux.fork();
+    if (std.os.linux.errno(child) != .SUCCESS) return error.ForkFailed;
+    if (child == 0) {
+        pool.lendReturnChunkForQueue(0, first);
+        std.os.linux.exit_group(0);
+    }
+    pool.lendReturnChunkForQueue(0, first);
+    var status: u32 = 0;
+    const result = std.os.linux.waitpid(@intCast(child), &status, 0);
+    try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(result));
+    try std.testing.expect(std.os.linux.W.IFEXITED(status));
+    try std.testing.expectEqual(@as(u8, 0), std.os.linux.W.EXITSTATUS(status));
+    pool.lendReturnChunkForQueue(0, second);
+    pool.lendReturnChunkForQueue(0, first);
+    try std.testing.expectEqual(@as(u32, 3), queue.free_count.load(.acquire));
+    var seen: [4]bool = @splat(false);
+    for (0..3) |_| {
+        const chunk = pool.lendAcquireChunkForQueue(0) orelse return error.ShouldAcquire;
+        try std.testing.expect(parent.LendToken.unpack(chunk).chunk_idx != parent.LendToken.unpack(held).chunk_idx);
+        const index: usize = @intCast(parent.LendToken.unpack(chunk).chunk_idx - 100);
+        try std.testing.expect(!seen[index]);
+        seen[index] = true;
+    }
+    try std.testing.expectEqual(@as(?u64, null), pool.lendAcquireChunkForQueue(0));
 }
 
 test "shm_pool: invalid lend queue cannot borrow or return queue zero chunks" {
@@ -599,18 +720,146 @@ test "shm_pool: invalid lend queue cannot borrow or return queue zero chunks" {
     const chunk = pool.lendAcquireChunkForQueue(0) orelse return error.ShouldAcquire;
     const head = queue.free_head.load(.acquire);
     pool.lendReturnChunkForQueue(1, chunk);
+    pool.lendReturnChunkForQueue(std.math.maxInt(u32), chunk);
     try std.testing.expectEqual(@as(u32, 1), queue.free_count.load(.acquire));
     try std.testing.expectEqual(head, queue.free_head.load(.acquire));
     try std.testing.expectEqual(@as(?u64, null), pool.lendAcquireChunkForQueue(1));
+    try std.testing.expectEqual(@as(?u64, null), pool.lendAcquireChunkForQueue(std.math.maxInt(u32)));
     pool.lendReturnChunkForQueue(0, chunk);
     try std.testing.expectEqual(@as(u32, 2), queue.free_count.load(.acquire));
 
     pool.header.lend_queue_count = 0;
     pool.lendInitStack();
-    const legacy_head = pool.header.lend_free_head.load(.acquire);
-    try std.testing.expectEqual(@as(?u64, null), pool.lendAcquireChunkForQueue(1));
-    pool.lendReturnChunkForQueue(1, 100);
-    try std.testing.expectEqual(legacy_head, pool.header.lend_free_head.load(.acquire));
+    try std.testing.expectEqual(@as(?u64, null), pool.lendAcquireChunkForQueue(0));
+    pool.lendReturnChunkForQueue(0, 100);
+    try std.testing.expectEqual(parent.INVALID_LENT_CHUNK, pool.header.lend_free_head.load(.acquire));
+}
+
+test "shm_pool: complete lend snapshot rejects missing and cyclic nodes" {
+    var pool = try testPool(8);
+    defer deinitTestPool(&pool);
+    pool.header.lend_queue_count = 1;
+    const queue = &pool.header.lend_queues[0];
+    queue.chunk_base = 100;
+    queue.chunk_count = 4;
+    pool.lendInitStack();
+    try std.testing.expect(parent.lendFreeStackSnapshotComplete(pool.header, pool.lend_stack, 0));
+    const old_head = queue.free_head.load(.acquire);
+    queue.free_head.store(parent.packHead(1, 101), .release);
+    try std.testing.expect(!parent.lendFreeStackSnapshotComplete(pool.header, pool.lend_stack, 0));
+    queue.free_head.store(old_head, .release);
+    @atomicStore(u64, &pool.lend_stack[3], 100, .release);
+    try std.testing.expect(!parent.lendFreeStackSnapshotComplete(pool.header, pool.lend_stack, 0));
+    @atomicStore(u64, &pool.lend_stack[3], parent.INVALID_CHUNK_U32, .release);
+    @atomicStore(u64, &pool.lend_stack[1], parent.NODE_BORROWED, .release);
+    try std.testing.expect(!parent.lendFreeStackSnapshotComplete(pool.header, pool.lend_stack, 0));
+}
+
+test "shm_pool: borrow generation increments and protects against stale returns" {
+    var pool = try testPool(8);
+    defer deinitTestPool(&pool);
+    pool.header.lend_queue_count = 1;
+    const queue = &pool.header.lend_queues[0];
+    queue.chunk_base = 100;
+    queue.chunk_count = 2;
+    pool.lendInitStack();
+
+    const token1 = pool.lendAcquireTokenForQueue(0) orelse return error.ShouldAcquire;
+    const chunk1 = token1.chunk_idx;
+    const gen1 = token1.generation;
+    try std.testing.expect(parent.lendTokenMatches(pool.header, pool.lend_stack, 0, chunk1, gen1));
+    try std.testing.expect(gen1 >= 1);
+    try std.testing.expectEqual(@as(u32, 100), chunk1);
+
+    try std.testing.expect(pool.lendReturnChunkForQueueWithGen(0, chunk1, gen1));
+
+    const token2 = pool.lendAcquireTokenForQueue(0) orelse return error.ShouldAcquire;
+    const chunk2 = token2.chunk_idx;
+    const gen2 = token2.generation;
+    try std.testing.expectEqual(chunk1, chunk2);
+    try std.testing.expect(gen2 > gen1);
+    try std.testing.expect(!parent.lendTokenMatches(pool.header, pool.lend_stack, 0, chunk2, gen1));
+    try std.testing.expect(!parent.lendTokenMatches(pool.header, pool.lend_stack, 0, chunk2, 0));
+    try std.testing.expect(parent.lendTokenMatches(pool.header, pool.lend_stack, 0, chunk2, gen2));
+
+    try std.testing.expect(!pool.lendReturnChunkForQueueWithGen(0, chunk2, 0));
+    try std.testing.expect(!pool.lendReturnChunkForQueueWithGen(0, chunk2, gen2 | (1 << 24)));
+    try std.testing.expect(!pool.lendReturnChunkForQueueWithGen(0, chunk2, gen1));
+    try std.testing.expectEqual(@as(u32, 1), queue.free_count.load(.acquire));
+
+    try std.testing.expect(pool.lendReturnChunkForQueueWithGen(0, chunk2, gen2));
+    try std.testing.expect(!parent.lendTokenMatches(pool.header, pool.lend_stack, 0, chunk2, gen2));
+    try std.testing.expectEqual(@as(u32, 2), queue.free_count.load(.acquire));
+}
+
+test "shm_pool: TX claim excludes borrower return until cancel or completion" {
+    var pool = try testPool(8);
+    defer deinitTestPool(&pool);
+    pool.header.lend_queue_count = 1;
+    const queue = &pool.header.lend_queues[0];
+    queue.chunk_base = 100;
+    queue.chunk_count = 1;
+    pool.lendInitStack();
+    const first = pool.lendAcquireTokenForQueue(0) orelse return error.ShouldAcquire;
+    try std.testing.expect(pool.lendClaimForTx(0, first.chunk_idx, first.generation));
+    try std.testing.expect(!pool.lendClaimForTx(0, first.chunk_idx, first.generation));
+    try std.testing.expect(!pool.lendReturnChunkForQueueWithGen(0, first.chunk_idx, first.generation));
+    try std.testing.expectEqual(@as(u32, 0), queue.free_count.load(.acquire));
+    try std.testing.expect(!pool.lendCancelTxClaim(0, first.chunk_idx, first.generation + 1));
+    try std.testing.expect(pool.lendCancelTxClaim(0, first.chunk_idx, first.generation));
+    try std.testing.expect(pool.lendReturnChunkForQueueWithGen(0, first.chunk_idx, first.generation));
+    const second = pool.lendAcquireTokenForQueue(0) orelse return error.ShouldAcquire;
+    try std.testing.expect(!pool.lendClaimForTx(0, first.chunk_idx, first.generation));
+    try std.testing.expect(pool.lendClaimForTx(0, second.chunk_idx, second.generation));
+    try std.testing.expect(!pool.lendReturnInFlightWithGen(0, first.chunk_idx, first.generation));
+    try std.testing.expect(pool.lendReturnInFlightWithGen(0, second.chunk_idx, second.generation));
+    try std.testing.expectEqual(@as(u32, 1), queue.free_count.load(.acquire));
+}
+
+test "shm_pool: exhausted lend generation does not wrap to an old token" {
+    var pool = try testPool(8);
+    defer deinitTestPool(&pool);
+    pool.header.lend_queue_count = 1;
+    const queue = &pool.header.lend_queues[0];
+    queue.chunk_base = 100;
+    queue.chunk_count = 1;
+    pool.lendInitStack();
+    @atomicStore(u64, &pool.lend_stack[0], (@as(u64, 0x00ff_ffff) << 32) | parent.INVALID_CHUNK_U32, .release);
+    const head = queue.free_head.load(.acquire);
+    try std.testing.expectEqual(@as(?parent.LendToken, null), pool.lendAcquireTokenForQueue(0));
+    try std.testing.expectEqual(head, queue.free_head.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), queue.free_count.load(.acquire));
+}
+
+test "shm_pool: disabled lend queue clears stale free count" {
+    var pool = try testPool(8);
+    defer deinitTestPool(&pool);
+    pool.header.lend_queue_count = 1;
+    const queue = &pool.header.lend_queues[0];
+    queue.chunk_count = 0;
+    queue.free_count.store(3, .release);
+    pool.lendInitStackForQueue(0);
+    try std.testing.expectEqual(@as(u32, 0), queue.free_count.load(.acquire));
+    try std.testing.expectEqual(parent.INVALID_LENT_CHUNK, queue.free_head.load(.acquire));
+}
+
+test "shm_pool: invalid lend geometry cannot cross queue or sentinel bounds" {
+    var pool = try testPool(8);
+    defer deinitTestPool(&pool);
+    pool.header.lend_queue_count = 1;
+    const queue = &pool.header.lend_queues[0];
+    queue.chunk_base = 100;
+    queue.chunk_count = parent.MAX_LEND_STACK_PER_QUEUE + 1;
+    pool.lendInitStackForQueue(0);
+    try std.testing.expectEqual(@as(u32, 0), queue.free_count.load(.acquire));
+    try std.testing.expectEqual(@as(?u64, null), pool.lendAcquireChunkForQueue(0));
+    try std.testing.expectEqual(@as(u32, 0), pool.resetLendPool());
+    queue.chunk_base = parent.INVALID_CHUNK_U32 - 1;
+    queue.chunk_count = 2;
+    pool.lendInitStackForQueue(0);
+    pool.lendReturnChunkForQueue(0, parent.INVALID_CHUNK_U32 - 1);
+    try std.testing.expectEqual(@as(u32, 0), queue.free_count.load(.acquire));
+    try std.testing.expectEqual(@as(?u64, null), pool.lendAcquireChunkForQueue(0));
 }
 
 test "shm_pool: rx reservation does not publish before commit" {

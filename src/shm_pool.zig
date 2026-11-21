@@ -8,6 +8,18 @@ pub const ShmDescriptor = ipc.ShmDescriptor;
 
 // Task 7.2: 子模块 re-export
 const __shm_pool_lend = @import("shm_pool_lend.zig");
+pub const LendToken = __shm_pool_lend.LendToken;
+pub const validLendGeometry = __shm_pool_lend.validLendGeometry;
+pub const lendAcquireFromQueue = __shm_pool_lend.lendAcquireFromQueue;
+pub const lendAcquireTokenFromQueue = __shm_pool_lend.lendAcquireTokenFromQueue;
+pub const lendReturnToQueue = __shm_pool_lend.lendReturnToQueue;
+pub const lendReturnToQueueWithGen = __shm_pool_lend.lendReturnToQueueWithGen;
+pub const lendTokenMatches = __shm_pool_lend.lendTokenMatches;
+pub const lendFreeStackSnapshotComplete = __shm_pool_lend.lendFreeStackSnapshotComplete;
+pub const NODE_BORROWED = __shm_pool_lend.NODE_BORROWED;
+pub const NODE_RETURNING = __shm_pool_lend.NODE_RETURNING;
+pub const NODE_GEN_SHIFT = __shm_pool_lend.NODE_GEN_SHIFT;
+pub const NODE_GEN_MASK = __shm_pool_lend.NODE_GEN_MASK;
 const swallowed = @import("swallowed.zig");
 comptime {
     _ = @import("shm_pool_test.zig");
@@ -251,7 +263,8 @@ pub fn processIsAlive(pid: i32) bool {
 /// 折叠所有跨进程几何常量与关键类型布局；任何影响共享内存布局的
 /// 改动（含刻意 bump）必须同步 bump POOL_LAYOUT_VERSION。
 /// creator 写入 header.layout_hash；opener 拒绝任何不匹配值（含已废弃的零 hash）。
-pub const POOL_LAYOUT_VERSION: u64 = 1;
+// Version 3 adds per-borrow generation protection against stale descriptor returns.
+pub const POOL_LAYOUT_VERSION: u64 = 4;
 
 fn hashFold(acc: *u64, val: u64) void {
     acc.* ^= val;
@@ -1029,7 +1042,12 @@ pub const ShmPool = struct {
     // ==========================================================================
     pub const lendAcquireChunk = __shm_pool_lend.lendAcquireChunk;
     pub const lendAcquireChunkForQueue = __shm_pool_lend.lendAcquireChunkForQueue;
+    pub const lendAcquireTokenForQueue = __shm_pool_lend.lendAcquireTokenForQueue;
     pub const lendReturnChunkForQueue = __shm_pool_lend.lendReturnChunkForQueue;
+    pub const lendReturnChunkForQueueWithGen = __shm_pool_lend.lendReturnChunkForQueueWithGen;
+    pub const lendReturnInFlightWithGen = __shm_pool_lend.lendReturnInFlightWithGen;
+    pub const lendClaimForTx = __shm_pool_lend.lendClaimForTx;
+    pub const lendCancelTxClaim = __shm_pool_lend.lendCancelTxClaim;
     pub const lendReturnChunk = __shm_pool_lend.lendReturnChunk;
     pub const lendInitStackForQueue = __shm_pool_lend.lendInitStackForQueue;
     pub const lendInitStack = __shm_pool_lend.lendInitStack;

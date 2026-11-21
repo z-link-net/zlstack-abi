@@ -88,6 +88,17 @@ pub const ShmDescriptor = extern struct {
     pub const FLAG_LENT: u32 = 32;
     /// UDP 数据报标志位：指示 conn_id 携带 encoded 目标 IP 与端口
     pub const FLAG_UDP: u32 = 64;
+
+    pub const FLAG_LENT_GEN_MASK: u32 = 0xFFFF_FF00;
+    pub const FLAG_LENT_GEN_SHIFT: u5 = 8;
+
+    pub inline fn packLendFlags(gen: u32) u32 {
+        return FLAG_LENT | ((gen & 0x00FF_FFFF) << FLAG_LENT_GEN_SHIFT);
+    }
+
+    pub inline fn unpackLendGeneration(flags: u32) u32 {
+        return (flags >> FLAG_LENT_GEN_SHIFT) & 0x00FF_FFFF;
+    }
 };
 
 /// UMEM chunk 载荷起始偏移（4KB chunk 内保留的头部空间）。
