@@ -16,6 +16,14 @@ pub const lendReturnToQueue = __shm_pool_lend.lendReturnToQueue;
 pub const lendReturnToQueueWithGen = __shm_pool_lend.lendReturnToQueueWithGen;
 pub const lendTokenMatches = __shm_pool_lend.lendTokenMatches;
 pub const lendFreeStackSnapshotComplete = __shm_pool_lend.lendFreeStackSnapshotComplete;
+pub const LendChunkState = __shm_pool_lend.LendChunkState;
+pub const LendChunkIdentity = __shm_pool_lend.LendChunkIdentity;
+pub const LendQueueAuditSnapshot = __shm_pool_lend.LendQueueAuditSnapshot;
+pub const transitionLendState = __shm_pool_lend.transitionLendState;
+pub const auditLendQueue = __shm_pool_lend.auditLendQueue;
+pub const packActiveNode = __shm_pool_lend.packActiveNode;
+pub const unpackNodeState = __shm_pool_lend.unpackNodeState;
+pub const unpackNodeGen = __shm_pool_lend.unpackNodeGen;
 pub const NODE_BORROWED = __shm_pool_lend.NODE_BORROWED;
 pub const NODE_RETURNING = __shm_pool_lend.NODE_RETURNING;
 pub const NODE_GEN_SHIFT = __shm_pool_lend.NODE_GEN_SHIFT;
@@ -227,6 +235,13 @@ pub const LendQueueGeometry = extern struct {
     /// 共享 header 字段原子操作，天然无漂移。Lend Arbiter 采样此值做水位判定。
     free_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     free_head: std.atomic.Value(u64),
+    epoch: std.atomic.Value(u64) = std.atomic.Value(u64).init(1),
+    duplicate_returns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    cross_gen_returns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    unknown_queue_returns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    out_of_bounds_chunks: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    late_cq_completions: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    cycles_detected: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
 };
 
 /// P1-PERF 2026-09-08: 双端 need_wakeup 标志位。
@@ -1052,6 +1067,22 @@ pub const ShmPool = struct {
     pub const lendInitStackForQueue = __shm_pool_lend.lendInitStackForQueue;
     pub const lendInitStack = __shm_pool_lend.lendInitStack;
     pub const resetLendPool = __shm_pool_lend.resetLendPool;
+    pub const auditLendQueue = __shm_pool_lend.auditLendQueue;
+    pub fn auditQueue(self: *const Self, queue_id: u32) ?LendQueueAuditSnapshot {
+        return __shm_pool_lend.auditLendQueue(self.header, self.lend_stack, queue_id);
+    }
+    pub fn transitionChunkState(
+        self: *Self,
+        queue_id: u32,
+        chunk_idx: u32,
+        expected_gen: u32,
+        from: LendChunkState,
+        to: LendChunkState,
+        app_id: u16,
+        app_gen: u16,
+    ) bool {
+        return __shm_pool_lend.transitionLendState(self.header, self.lend_stack, queue_id, chunk_idx, expected_gen, from, to, app_id, app_gen);
+    }
 
     /// A snapshot only: a client may acquire a lock after this returns.
     /// This detects observed contention; it does not establish quiescence.

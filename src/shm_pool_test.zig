@@ -831,6 +831,52 @@ test "shm_pool: exhausted lend generation does not wrap to an old token" {
     try std.testing.expectEqual(@as(u32, 1), queue.free_count.load(.acquire));
 }
 
+test "shm_pool: generation exhaustion and epoch reset restores capacity while invalidating stale tokens across multi-queue" {
+    var pool = try testPool(8);
+    defer deinitTestPool(&pool);
+    pool.header.lend_queue_count = 4;
+    for (0..4) |q| {
+        const queue = &pool.header.lend_queues[q];
+        queue.chunk_base = @as(u32, @intCast(100 + q * 100));
+        queue.chunk_count = 4;
+    }
+    pool.lendInitStack();
+
+    const token_q2 = pool.lendAcquireTokenForQueue(2) orelse return error.ShouldAcquire;
+    try std.testing.expect(pool.lendReturnChunkForQueueWithGen(2, token_q2.chunk_idx, token_q2.generation));
+
+    const q3 = &pool.header.lend_queues[3];
+    const q3_slot = 3 * parent.MAX_LEND_STACK_PER_QUEUE;
+    @atomicStore(u64, &pool.lend_stack[q3_slot], (@as(u64, 0x00ff_fffe) << 32) | parent.INVALID_CHUNK_U32, .release);
+    q3.free_head.store(parent.packHead(1, @as(u32, @intCast(q3.chunk_base))), .release);
+    q3.free_count.store(1, .release);
+
+    const last_token = pool.lendAcquireTokenForQueue(3) orelse return error.ShouldAcquire;
+    try std.testing.expectEqual(@as(u32, 0x00ff_ffff), last_token.generation);
+
+    try std.testing.expect(pool.lendReturnChunkForQueueWithGen(3, last_token.chunk_idx, last_token.generation));
+
+    try std.testing.expectEqual(@as(?parent.LendToken, null), pool.lendAcquireTokenForQueue(3));
+
+    try std.testing.expect(!pool.lendClaimForTx(3, last_token.chunk_idx, 0x00ff_fffe));
+    try std.testing.expect(!pool.lendReturnChunkForQueueWithGen(3, last_token.chunk_idx, 0x00ff_fffe));
+
+    const total_reclaimed = pool.resetLendPool();
+    try std.testing.expectEqual(@as(u32, 16), total_reclaimed);
+    try std.testing.expectEqual(@as(u64, 2), q3.epoch.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 4), q3.free_count.load(.acquire));
+
+    const fresh_token = pool.lendAcquireTokenForQueue(3) orelse return error.ShouldAcquire;
+    try std.testing.expectEqual(@as(u32, 2), fresh_token.generation);
+
+    try std.testing.expect(!pool.lendClaimForTx(3, fresh_token.chunk_idx, 0x00ff_ffff));
+    try std.testing.expect(!pool.lendReturnChunkForQueueWithGen(3, fresh_token.chunk_idx, 0x00ff_ffff));
+
+    try std.testing.expect(pool.lendClaimForTx(3, fresh_token.chunk_idx, fresh_token.generation));
+    try std.testing.expect(pool.lendReturnInFlightWithGen(3, fresh_token.chunk_idx, fresh_token.generation));
+    try std.testing.expectEqual(@as(u32, 4), q3.free_count.load(.acquire));
+}
+
 test "shm_pool: disabled lend queue clears stale free count" {
     var pool = try testPool(8);
     defer deinitTestPool(&pool);
@@ -860,6 +906,63 @@ test "shm_pool: invalid lend geometry cannot cross queue or sentinel bounds" {
     pool.lendReturnChunkForQueue(0, parent.INVALID_CHUNK_U32 - 1);
     try std.testing.expectEqual(@as(u32, 0), queue.free_count.load(.acquire));
     try std.testing.expectEqual(@as(?u64, null), pool.lendAcquireChunkForQueue(0));
+}
+
+test "shm_pool: auditLendQueue accounts for every chunk across transitions and anomalies" {
+    var pool = try testPool(8);
+    defer deinitTestPool(&pool);
+    pool.header.lend_queue_count = 1;
+    const queue = &pool.header.lend_queues[0];
+    queue.chunk_base = 50;
+    queue.chunk_count = 4;
+    pool.lendInitStackForQueue(0);
+
+    var audit = pool.auditQueue(0) orelse return error.ShouldAudit;
+    try std.testing.expectEqual(@as(u32, 4), audit.free);
+    try std.testing.expectEqual(@as(u32, 4), audit.total_accounted);
+    try std.testing.expectEqual(@as(u32, 4), audit.chunk_count);
+
+    // Acquire one chunk: becomes app_borrowed
+    const t0 = pool.lendAcquireTokenForQueue(0) orelse return error.ShouldAcquire;
+    audit = pool.auditQueue(0) orelse return error.ShouldAudit;
+    try std.testing.expectEqual(@as(u32, 3), audit.free);
+    try std.testing.expectEqual(@as(u32, 1), audit.app_borrowed);
+    try std.testing.expectEqual(@as(u32, 4), audit.total_accounted);
+
+    // Transition app_borrowed -> protocol_owned
+    try std.testing.expect(pool.transitionChunkState(0, t0.chunk_idx, t0.generation, .app_borrowed, .protocol_owned, 42, 1));
+    audit = pool.auditQueue(0) orelse return error.ShouldAudit;
+    try std.testing.expectEqual(@as(u32, 1), audit.protocol_owned);
+    try std.testing.expectEqual(@as(u32, 0), audit.app_borrowed);
+    try std.testing.expectEqual(@as(u32, 4), audit.total_accounted);
+
+    // Invalid transition: from .app_borrowed should fail (it's in protocol_owned)
+    try std.testing.expect(!pool.transitionChunkState(0, t0.chunk_idx, t0.generation, .app_borrowed, .tx_submitted, 42, 1));
+
+    // Transition protocol_owned -> tx_submitted -> cq_completed
+    try std.testing.expect(pool.transitionChunkState(0, t0.chunk_idx, t0.generation, .protocol_owned, .tx_submitted, 42, 1));
+    try std.testing.expect(pool.transitionChunkState(0, t0.chunk_idx, t0.generation, .tx_submitted, .cq_completed, 42, 1));
+
+    // Return from in-flight: completes to free
+    try std.testing.expect(pool.lendReturnInFlightWithGen(0, t0.chunk_idx, t0.generation));
+    audit = pool.auditQueue(0) orelse return error.ShouldAudit;
+    try std.testing.expectEqual(@as(u32, 4), audit.free);
+    try std.testing.expectEqual(@as(u32, 4), audit.total_accounted);
+
+    // Anomaly testing: cross-generation return rejection
+    try std.testing.expect(!pool.lendReturnChunkForQueueWithGen(0, t0.chunk_idx, t0.generation + 99));
+    audit = pool.auditQueue(0) orelse return error.ShouldAudit;
+    try std.testing.expect(audit.cross_gen_returns >= 1);
+
+    // Out-of-bounds return rejection
+    try std.testing.expect(!pool.lendReturnChunkForQueueWithGen(0, 99999, 1));
+    audit = pool.auditQueue(0) orelse return error.ShouldAudit;
+    try std.testing.expect(audit.out_of_bounds_chunks >= 1);
+
+    // Unknown queue return rejection
+    try std.testing.expect(!pool.lendReturnChunkForQueueWithGen(99, t0.chunk_idx, 1));
+    audit = pool.auditQueue(0) orelse return error.ShouldAudit;
+    try std.testing.expect(audit.unknown_queue_returns >= 1);
 }
 
 test "shm_pool: rx reservation does not publish before commit" {

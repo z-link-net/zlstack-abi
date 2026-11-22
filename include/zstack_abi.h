@@ -614,6 +614,12 @@ zlstack_error_t zstack_buf_release_slice_batch(zlstack_buf_t* bufs, size_t count
 /// 预分配网卡硬件 UMEM 借出切片（直写发送）
 zlstack_error_t zstack_alloc_tx_buf(zlstack_conn_t conn, uint32_t max_len, zlstack_buf_t* out_buf);
 
+/// 直接从指定队列的 UMEM 硬件借出池借出 chunk
+zlstack_error_t zstack_lend_acquire(uint32_t queue_id, zlstack_buf_t* out_buf);
+
+/// 归还通过 zstack_lend_acquire 借出的 UMEM chunk
+zlstack_error_t zstack_lend_return(const zlstack_buf_t* buf);
+
 /// 提交发送预分配切片（驱动硬件发送）
 zlstack_error_t zstack_send_commit(zlstack_conn_t conn, const zlstack_buf_t* buf);
 
