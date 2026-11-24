@@ -963,6 +963,14 @@ test "shm_pool: auditLendQueue accounts for every chunk across transitions and a
     try std.testing.expect(!pool.lendReturnChunkForQueueWithGen(99, t0.chunk_idx, 1));
     audit = pool.auditQueue(0) orelse return error.ShouldAudit;
     try std.testing.expect(audit.unknown_queue_returns >= 1);
+    try std.testing.expectEqual(@as(u32, 4), audit.unique_identities);
+
+    // Free chain count mismatch anomaly detection
+    const saved_head = queue.free_head.load(.acquire);
+    queue.free_head.store(parent.packHead(parent.INVALID_CHUNK_U32, 0), .release);
+    audit = pool.auditQueue(0) orelse return error.ShouldAudit;
+    try std.testing.expect(audit.cycles_detected >= 1);
+    queue.free_head.store(saved_head, .release);
 }
 
 test "shm_pool: rx reservation does not publish before commit" {

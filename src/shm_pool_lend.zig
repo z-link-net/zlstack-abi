@@ -445,7 +445,7 @@ pub fn auditLendQueue(header: *const ShmPoolHeader, stack: []const u64, queue_id
         .cq_completed = 0,
         .quarantined = 0,
         .total_accounted = 0,
-        .unique_identities = count,
+        .unique_identities = 0,
         .duplicate_returns = geom.duplicate_returns.load(.acquire),
         .cross_gen_returns = geom.cross_gen_returns.load(.acquire),
         .unknown_queue_returns = geom.unknown_queue_returns.load(.acquire),
@@ -454,6 +454,7 @@ pub fn auditLendQueue(header: *const ShmPoolHeader, stack: []const u64, queue_id
         .cycles_detected = geom.cycles_detected.load(.acquire),
     };
 
+    var unique_count: u32 = 0;
     var i: u32 = 0;
     while (i < count) : (i += 1) {
         const slot = @as(usize, queue_id) * MAX_LEND_STACK_PER_QUEUE + i;
@@ -469,11 +470,13 @@ pub fn auditLendQueue(header: *const ShmPoolHeader, stack: []const u64, queue_id
             .cq_completed => snap.cq_completed += 1,
             .quarantined => snap.quarantined += 1,
         }
+        unique_count += 1;
     }
 
     var visited = std.bit_set.StaticBitSet(MAX_LEND_STACK_PER_QUEUE).initEmpty();
     const head = geom.free_head.load(.acquire);
     var cur = unpackHead(head).chunk;
+    var chain_free_count: u32 = 0;
     while (cur != INVALID_CHUNK_U32) {
         if (cur < geom.chunk_base or cur - geom.chunk_base >= count) {
             snap.out_of_bounds_chunks += 1;
@@ -485,12 +488,21 @@ pub fn auditLendQueue(header: *const ShmPoolHeader, stack: []const u64, queue_id
             break;
         }
         visited.set(idx);
+        chain_free_count += 1;
         const slot = @as(usize, queue_id) * MAX_LEND_STACK_PER_QUEUE + idx;
         if (slot >= stack.len) break;
         const node = @atomicLoad(u64, &stack[slot], .acquire);
+        if (unpackNodeState(node) != .free) {
+            snap.cycles_detected += 1;
+        }
         cur = @as(u32, @truncate(node));
     }
 
+    if (chain_free_count != snap.free) {
+        snap.cycles_detected += 1;
+    }
+
+    snap.unique_identities = unique_count;
     snap.total_accounted = snap.free + snap.app_borrowed + snap.retry_queued + snap.protocol_owned + snap.tx_submitted + snap.cq_completed + snap.quarantined;
     return snap;
 }
