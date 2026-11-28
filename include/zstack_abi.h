@@ -466,17 +466,19 @@ typedef char zlstack_app_close_entry_size_check[sizeof(zlstack_app_close_entry_t
 
 /* ---------- 1. Lifecycle ---------- [embedded + client provider] */
 
-/* SDK native IPC provider: explicit IPv4 A queries. No system resolver fallback.
+/* SDK native IPC provider: explicit A and AAAA queries.
  * start copies name[0..name_len], may perform control-plane I/O, and requires
  * an initialized engine. timeout_ms is the overall deadline (1..60000).
- * Current daemons do not expose safe automatic UDP ports; start then returns
- * NOT_SUPPORTED. An absent DNS configuration returns DNS_NOT_CONFIGURED.
+ * A daemon without automatic UDP port capability returns NOT_SUPPORTED.
+ * An absent DNS configuration returns DNS_NOT_CONFIGURED.
  * Each query is owned by one caller: serialize all operations, close it once
  * before destroying the engine, and never use its pointer after close succeeds.
  * If close fails, the query remains owned by the caller and can be retried.
  * poll advances at most one network step and returns a status below. out_count
  * is the number of addresses required; BUFFER_TOO_SMALL copies no addresses.
- * Addresses are four bytes in network order. Terminal results remain readable.
+ * Addresses are four (A) or sixteen (AAAA) bytes in network order.
+ * Using a poll function for a different record type returns INVALID.
+ * Terminal results remain readable.
  * cancel is idempotent and does not overwrite a terminal result.
  */
 #define ZSTACK_DNS_PENDING        0u
