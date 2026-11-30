@@ -273,6 +273,28 @@ pub const LeaseTracker = struct {
         return true;
     }
 
+    /// Publish an owned TX slot before consuming the lease. A failed publish
+    /// leaves the original generation live for retry or release.
+    pub fn commitTxFor(self: *LeaseTracker, slot_index: u32, conn_id: u64, generation: u16, context: anytype, comptime publish: anytype) !bool {
+        if (slot_index >= MAX_LEASES or conn_id == 0) return false;
+        const shard = slot_index / SLOTS_PER_SHARD;
+        const guard = &self.guards[shard];
+        guard.lock();
+        defer guard.unlock();
+        const entry = &self.entries[slot_index];
+        if (entry.state != @intFromEnum(LeaseState.lent_tx) or entry.conn_id != conn_id or
+            @as(u16, @truncate(entry.reserved)) != generation) return false;
+
+        try publish(context);
+        entry.state = @intFromEnum(LeaseState.free);
+        entry.conn_id = 0;
+        entry.borrowed_pid = 0;
+        entry.borrowed_timestamp_ns = 0;
+        self.shard_live[shard] -= 1;
+        _ = self.active_count.fetchSub(1, .monotonic);
+        return true;
+    }
+
     /// 孤儿槽位回收器：根据 PID 回收所有未归还槽位（逐片加锁扫描，片间释放以提高并行度）
     pub fn reclaimOrphansByPid(self: *LeaseTracker, pid: i32, out_reclaimed_slots: []u32) usize {
         var count: usize = 0;

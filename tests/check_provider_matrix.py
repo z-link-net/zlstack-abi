@@ -15,8 +15,12 @@ provider 导出对应符号（契约/实现断层，整改台账 F07）。本脚
 sibling 仓库不存在时输出 SKIP 并返回 0（本仓独立 CI 不因外部缺失失败）。
 """
 
+import argparse
+import os
 import re
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ABI_ROOT = Path(__file__).resolve().parent.parent
@@ -69,8 +73,53 @@ def zig_exported_functions(path: Path) -> set[str]:
     return set(re.findall(r"export\s+fn\s+(zstack_[A-Za-z0-9_]+)", text))
 
 
+EMBEDDED_LIB = ABI_ROOT.parent / "zlstack" / "zig-out" / "lib" / "libzlstack.so"
+CLIENT_LIB = ABI_ROOT.parent / "zlstack-sdk" / "zig-out" / "lib" / "libzlstack_sdk.so"
+ARTIFACT_PROBE_C = ABI_ROOT / "tests" / "provider_artifact_probe.c"
+
+
+def verify_provider_artifacts(embedded_lib: Path, client_lib: Path, zig_exe: str) -> list[str]:
+    """Compile, link, and run representative C ABI calls against built shared libraries."""
+    failures: list[str] = []
+    targets = (
+        ("embedded", embedded_lib, "-DEMBEDDED_PROVIDER", "zlstack"),
+        ("client", client_lib, "-DCLIENT_PROVIDER", "zlstack_sdk"),
+    )
+    with tempfile.TemporaryDirectory(prefix="abi-provider-probe-", dir="/tmp") as scratch:
+        for role, lib_path, macro, link_name in targets:
+            if not lib_path.is_file():
+                failures.append(f"{role} artifact missing: {lib_path}")
+                continue
+            exe = Path(scratch) / f"probe_{role}"
+            cmd = [
+                zig_exe, "cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
+                macro, f"-I{ABI_ROOT / 'include'}",
+                str(ARTIFACT_PROBE_C),
+                f"-L{lib_path.parent}", f"-Wl,-rpath,{lib_path.parent}",
+                f"-l{link_name}", "-o", str(exe),
+            ]
+            comp = subprocess.run(cmd, capture_output=True, text=True)
+            if comp.returncode != 0:
+                failures.append(f"{role} link failed: {comp.stderr.strip()}")
+                continue
+            env = {**os.environ, "ZLSTACK_BACKEND": "tap", "ZLSTACK_ENABLE_AF_XDP": "0"}
+            run = subprocess.run([str(exe)], env=env, capture_output=True, text=True)
+            if run.returncode != 0:
+                failures.append(f"{role} probe exited {run.returncode}: {run.stdout.strip()} {run.stderr.strip()}")
+                continue
+            print(run.stdout.strip())
+    return failures
+
+
 def main() -> int:
-    strict = "--strict" in sys.argv[1:]
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--strict", action="store_true", help="require both sibling providers")
+    parser.add_argument("--verify-artifacts", action="store_true", help="compile, link, and run C probes against built provider .so artifacts")
+    parser.add_argument("--embedded-lib", type=Path, default=EMBEDDED_LIB)
+    parser.add_argument("--client-lib", type=Path, default=CLIENT_LIB)
+    parser.add_argument("--zig", default="zig")
+    args = parser.parse_args()
+    strict = args.strict
     header_text = HEADER.read_text(encoding="utf-8")
     declared = header_declared_functions(header_text)
     if not declared:
@@ -140,6 +189,13 @@ def main() -> int:
         f"PASS: 头文件 {len(declared)} 个运行时声明均与 provider 导出对齐"
         f"（{', '.join(scope)}）"
     )
+    if args.verify_artifacts:
+        art_failures = verify_provider_artifacts(args.embedded_lib, args.client_lib, args.zig)
+        if art_failures:
+            print("FAIL: provider 产物级 C 调用验证失败:")
+            for f in art_failures:
+                print(f"  - {f}")
+            return 1
     return 0
 
 

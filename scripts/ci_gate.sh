@@ -66,7 +66,11 @@ run_stage() {
 
 # 1. 静态差异检查
 step "1. 静态代码差异检查 (git diff --check)"
-run_stage "diff_check" git diff --check
+if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    run_stage "diff_check" git diff --check
+else
+    echo -e "${YELLOW}[!]${NC} not a git worktree; skipping git diff --check"
+fi
 
 # 2. 全量单元测试与 ABI 探针回归
 step "2. 全量单元测试与 ABI 探针回归"

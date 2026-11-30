@@ -11,7 +11,7 @@
 // 约束：
 //   - 不 @import("zlstack")（保持 ABI 层无依赖）
 //   - 不调用任何 runtime
-//   - capabilities 永远返回 0（v1 stub）
+//   - capabilities 返回冻结能力与 provider 覆盖位
 // ============================================================================
 
 const std = @import("std");
@@ -130,7 +130,7 @@ pub export fn zl_abi_version(
 /// v1 协议：返回 g_cap_override | FROZEN_CAPABILITIES
 ///   - FROZEN_CAPABILITIES 是 ABI 契约保证的部分（任何实现都必须有）
 ///   - override 由 zlstack 运行时在 init 阶段设置
-///   - 默认为 FROZEN_CAPABILITIES（保证 ABI 头声明的能力一定存在）
+///   - 默认为 FROZEN_CAPABILITIES。ZERO_COPY 表示类型契约，实际 AF_XDP 模式由运行时诊断报告。
 ///
 /// 线程安全：F5 后 g_cap_override 为 std.atomic.Value(u64)，读侧 .acquire 与写侧
 /// .release 配对，跨平台语义确定（不依赖“对齐 u64 写天然原子”的隐含假设）。

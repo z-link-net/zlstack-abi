@@ -74,7 +74,9 @@ extern "C" {
 /* 输出 ABI 版本号到 out_* 指针（任一可为 NULL） */
 void zl_abi_version(uint32_t* out_major, uint32_t* out_minor, uint32_t* out_patch);
 
-/* 返回能力位掩码（v1：返回 ZL_ABI_CAP_ZERO_COPY | zl_capabilities_set_override() 设置的位） */
+/* 返回冻结的 ABI 能力及 provider 覆盖位。
+ * ZL_ABI_CAP_ZERO_COPY 保证零拷贝类型契约。查询当前 AF_XDP 模式使用 daemon
+ * 诊断记录的 af_xdp_socket_mode 字段（来自实际 XSK 的内核选项）。 */
 uint64_t zl_capabilities(void);
 
 /* 运行时能力位覆盖（zlstack 在 init 后调用，0 表示清空）
@@ -622,7 +624,9 @@ zlstack_error_t zstack_lend_acquire(uint32_t queue_id, zlstack_buf_t* out_buf);
 /// 归还通过 zstack_lend_acquire 借出的 UMEM chunk
 zlstack_error_t zstack_lend_return(const zlstack_buf_t* buf);
 
-/// 提交发送预分配切片（驱动硬件发送）
+/// SDK client provider: success transfers the lease. A failed commit leaves
+/// it with the caller for retry or release. External buffers must fit one
+/// SHM slot. Use zstack_send for writes that may span multiple slots.
 zlstack_error_t zstack_send_commit(zlstack_conn_t conn, const zlstack_buf_t* buf);
 
 /* ---------- 4. Set_* ---------- [embedded + client provider] */

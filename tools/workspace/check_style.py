@@ -99,8 +99,8 @@ def is_test_file(path: Path) -> bool:
     return False
 
 
-def iter_zig_files(project: str):
-    base = ROOT / project
+def iter_zig_files(project: str, project_dir: Path | None = None):
+    base = project_dir.resolve() if project_dir is not None else (ROOT / project)
     if not base.is_dir():
         raise ValueError(f"project not found: {base}")
     files = [
@@ -237,13 +237,14 @@ def is_commented_out_code(line: str) -> bool:
     return body.endswith((";", "{", "}"))
 
 
-def scan_project(project: str, result: Result) -> None:
-    for path in iter_zig_files(project):
+def scan_project(project: str, result: Result, project_dir: Path | None = None) -> None:
+    base = project_dir.resolve() if project_dir is not None else (ROOT / project)
+    for path in iter_zig_files(project, base):
         raw = path.read_text(encoding="utf-8")
         no_strings = scan_source(raw, keep_comments=True)
         code = scan_source(raw, keep_comments=False)
         test_file = is_test_file(path)
-        rel = path.relative_to(ROOT)
+        rel = Path(project) / path.relative_to(base)
         no_strings_lines = no_strings.splitlines()
 
         if not test_file:
@@ -325,17 +326,31 @@ def main() -> int:
     parser.add_argument("--update-baseline", action="store_true", help="record current counts as baseline")
     parser.add_argument("--baseline", type=Path, default=BASELINE, help="baseline JSON path")
     parser.add_argument("--project", action="append", choices=PROJECTS, help="limit scan to one project (repeatable)")
+    parser.add_argument("--project-dir", type=Path, help="explicit directory for a single --project (standalone release support)")
     parser.add_argument("--verbose", action="store_true", help="print every finding")
     parser.add_argument("--force", action="store_true", help="compatibility flag for structural changes; never permits violations")
     args = parser.parse_args()
     ROOT = args.workspace_root.resolve()
     projects = args.project or PROJECTS
 
+    if args.project_dir is not None and len(projects) != 1:
+        print("--project-dir requires exactly one --project", file=sys.stderr)
+        return 2
+
+    def resolve_project_dir(project: str) -> Path | None:
+        if args.project_dir is not None:
+            return args.project_dir
+        if not (ROOT / project).is_dir() and project == "zlstack-abi":
+            self_root = Path(__file__).resolve().parents[2]
+            if (self_root / "src").is_dir():
+                return self_root
+        return None
+
     result = Result()
     try:
         baseline = load_baseline(args.baseline)
         for project in projects:
-            scan_project(project, result)
+            scan_project(project, result, resolve_project_dir(project))
     except (OSError, ValueError, AttributeError) as exc:
         print(f"RESULT FAIL: {exc}", file=sys.stderr)
         return 2

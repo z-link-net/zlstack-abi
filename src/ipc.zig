@@ -5,12 +5,9 @@ const std = @import("std");
 const metadata = @import("metadata.zig");
 const shm_control = @import("shm_control.zig");
 
-/// IPC 注册协商能力位（RegisterAppResp.negotiated_capabilities 值域）。
-/// 位段唯一真相源：
-///   - bit 0..63 的语义能力 = metadata.Capability（与 C 头 ZL_ABI_CAP_* 同序，
-///     由 c_layout_oracle 探针双端验证）；daemon 只回自己支持的子集。
-///   - SHM 控制环动态容量是独立位段（见下），与语义能力不重叠。
-/// 旧版 daemon/app 对未知位必须忽略（append-only 协商纪律）。
+/// IPC 注册掩码与 zl_capabilities() 属于不同协议。bit 0 在这里表示
+/// 动态控制环，在 C ABI 能力掩码中表示零拷贝类型契约。
+/// 对端忽略本协议中尚未识别的位。
 /// 控制环动态容量能力位（镜像 shm_control.SHM_CAP_DYNAMIC_RING，同一数值）
 pub const NEG_CAP_DYNAMIC_RING: u64 = shm_control.SHM_CAP_DYNAMIC_RING;
 /// Capability in the registration response, separate from SHM capabilities.
@@ -21,7 +18,7 @@ pub const NEG_CAP_UDP_OWNERSHIP_PREPARE: u64 = 1 << 34;
 /// Permits the activate command; distinct from prepare capability.
 pub const NEG_CAP_UDP_OWNERSHIP_ACTIVATE: u64 = 1 << 35;
 
-/// 由 metadata.Capability 位枚举推导语义能力掩码（保持与 C 头同步的唯一路径）
+/// 返回 C ABI 能力位数值。用于 zl_capabilities()，不可混入 IPC 注册掩码。
 pub inline fn semanticCapMask(cap: metadata.Capability) u64 {
     return @bitCast(@intFromEnum(cap));
 }
@@ -148,8 +145,7 @@ pub const RegisterAppResp = extern struct {
     control_shm_size: u64 = 0, // 方案 01: AppControlShm 的总字节大小
     negotiated_abi_version: u32 = 1, // 协商生效的 ABI 版本
     negotiated_ring_capacity: u32 = 32768, // 协商生效的控制环容量
-    /// 协商生效的能力位掩码：语义位 = metadata.Capability（与 C 头 ZL_ABI_CAP_* 同序），
-    /// 另含 NEG_CAP_DYNAMIC_RING。未知位必须忽略。
+    /// IPC 注册能力位掩码。未知位必须忽略。
     negotiated_capabilities: u64 = 0,
 };
 
