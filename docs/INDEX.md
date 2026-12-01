@@ -48,7 +48,6 @@ zlstack-abi 是 Z-Link-Net 用户态网络栈的 **v1 ABI 契约层**：为 `zls
 - [03_api.md](03_api.md) / [03_api_en.md](03_api_en.md)：API 参考（面向 `zstack_*` 运行时符号面）
 - [lifecycle/abi-lifecycle.md](lifecycle/abi-lifecycle.md)：稳定性等级与版本策略
 - [lifecycle/build-matrix.md](lifecycle/build-matrix.md)：CI 构建矩阵
-- [superpowers/](superpowers/)：ABI Metadata 设计/计划历史存档
 
 > ⚠️ 已知文档-源码差异：`01_guide.md`、`03_api.md` 含更新于 2026-07/10，
 > 其中 `Handle.encode` 签名（`local_id: u32`）与当前源码
