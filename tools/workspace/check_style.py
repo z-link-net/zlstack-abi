@@ -38,6 +38,7 @@ PROJECTS = [
     "zlstack-abi",
     "zlstack-sdk",
     "zlstack-cli",
+    "zldns",
 ]
 
 SKIP_DIRS = {".git", ".zig-cache", "zig-out", "zig-pkg", "vendor", "node_modules", "docs", ".workdata"}
@@ -295,7 +296,7 @@ def load_baseline(path: Path) -> dict:
     baseline = json.loads(path.read_text(encoding="utf-8"))
     projects = baseline.get("projects", {})
     if not isinstance(projects, dict) or set(projects) != set(PROJECTS):
-        raise ValueError("baseline must contain all nine projects")
+        raise ValueError("baseline must contain every project")
     for project in PROJECTS:
         counts = projects[project]
         if not isinstance(counts, dict) or set(counts) != set(CATEGORIES):
