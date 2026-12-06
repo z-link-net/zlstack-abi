@@ -1,6 +1,7 @@
-//! Unnegotiated UDP ownership-table infrastructure. The existing pool layout
-//! and UDP packet path do not use this module. A future protocol must negotiate
-//! this separate mapping, bind it to a pool incarnation, and define recovery.
+//! UDP ownership-table sidecar infrastructure. The control plane already
+//! negotiates prepare/activate capabilities and can map the sidecar; the main
+//! UDP packet path still does not consume it. Any future use must bind the
+//! mapping to a pool incarnation and define recovery.
 const std = @import("std");
 
 const State = enum(u2) { idle = 0, preparing = 1, queued = 2, borrowed = 3 };

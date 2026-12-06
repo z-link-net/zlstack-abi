@@ -47,6 +47,7 @@ pub const udp_ownership = @import("udp_ownership.zig");
 pub const tls_offload = @import("tls_offload.zig");
 pub const net_addr = @import("net_addr.zig");
 pub const shm_control = @import("shm_control.zig");
+pub const contract = @import("contract_generated.zig");
 
 // 阶段三新增：统一 IPv4/IPv6 双栈网络地址抽象
 pub const AddressFamily = net_addr.AddressFamily;
@@ -194,6 +195,7 @@ test "P1 Error: 全部错误码为 c_int 且值永不复用" {
     try testing.expectEqual(@as(c_int, -10), @intFromEnum(Error.ADDR_IN_USE));
     try testing.expectEqual(@as(c_int, -11), @intFromEnum(Error.CLOSED));
     try testing.expectEqual(@as(c_int, -12), @intFromEnum(Error.BUFFER_TOO_SMALL));
+    try testing.expectEqual(@as(c_int, -13), @intFromEnum(Error.DNS_NOT_CONFIGURED));
     try testing.expectEqual(@as(c_int, -99), @intFromEnum(Error.UNKNOWN));
     // sizeof 与 c_int 一致
     try testing.expectEqual(@sizeOf(c_int), @sizeOf(Error));
@@ -233,4 +235,6 @@ test "P1 Config: 56 字节 C ABI 布局，append-only" {
 
 test {
     _ = @import("net_addr_test.zig");
+    _ = @import("contract_test.zig");
+    _ = @import("shm_layout_test.zig");
 }

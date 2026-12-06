@@ -24,6 +24,10 @@
 #include <stdint.h>
 #include <stddef.h>
 
+/* Single-source contract constants: versions, paths, magic, message ids,
+ * capability bits, error codes, frozen layout sizes, and defaults. */
+#include "zstack_abi_contract.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -36,38 +40,13 @@ extern "C" {
  *   - zl_capabilities:   返回 64 位能力位掩码
  *
  * v1 实现状态：
- *   - version: 硬编码 (0, 1, 0)，与 build.zig.zon 同步
+ *   - version: 由 contract/zlstack-contract.json 生成
  *   - capabilities: 返回 FROZEN(ZL_ABI_CAP_ZERO_COPY) | zl_capabilities_set_override()
  * ============================================================================ */
 
-/* v1 ABI 版本号（与 build.zig.zon 同步） */
-#define ZLSTACK_ABI_VERSION_MAJOR 0
-#define ZLSTACK_ABI_VERSION_MINOR 1
-#define ZLSTACK_ABI_VERSION_PATCH 0
-
-/* 能力位（按语义域分组，bit 位置一旦发布永不复用） */
-/* === 后端能力（bit 0-7） === */
-#define ZL_ABI_CAP_ZERO_COPY          (1ULL <<  0)  /* 零拷贝缓冲区 */
-#define ZL_ABI_CAP_AF_XDP             (1ULL <<  1)  /* AF_XDP 后端 */
-#define ZL_ABI_CAP_DPDK               (1ULL <<  2)  /* DPDK 后端 */
-#define ZL_ABI_CAP_TLS                (1ULL <<  3)  /* TLS/SSL */
-#define ZL_ABI_CAP_HTTP3_QUIC         (1ULL <<  4)  /* HTTP/3 / QUIC */
-/* bit 5-7: 保留（其他后端） */
-
-/* === 协议能力（bit 8-15） === */
-#define ZL_ABI_CAP_TCP_FAST_OPEN      (1ULL <<  8)  /* TCP 快速打开 */
-#define ZL_ABI_CAP_TCP_SACK           (1ULL <<  9)  /* TCP SACK */
-#define ZL_ABI_CAP_BATCH_SEND         (1ULL << 10)  /* 批量发送 */
-/* bit 11-15: 保留（其他协议选项） */
-
-/* === 高级优化（bit 16-23） === */
-/* bit 16-23: 保留 */
-
-/* === ABI 内部（bit 24-31） === */
-/* bit 24-31: ABI 内部使用 */
-
-/* === 用户/扩展自定义（bit 32-63） === */
-/* bit 32-63: 用户/扩展自定义 */
+/* v1 ABI version and ZL_ABI_CAP_* constants are generated from
+ * zlstack-abi/contract/zlstack-contract.json into zstack_abi_contract.h.
+ * Bit positions are append-only and never reused. */
 
 /* === 函数声明 === */
 
@@ -94,21 +73,7 @@ void zl_capabilities_set_override(uint64_t override_bits);
 
 typedef int zlstack_error_t;
 
-#define ZLSTACK_SUCCESS                 0
-#define ZLSTACK_ERROR_WOULD_BLOCK      -1
-#define ZLSTACK_ERROR_BAD_FD           -2
-#define ZLSTACK_ERROR_NO_MEMORY        -3
-#define ZLSTACK_ERROR_INVALID          -4
-#define ZLSTACK_ERROR_NOT_SUPPORTED    -5
-#define ZLSTACK_ERROR_DNS_NOT_CONFIGURED -13
-#define ZLSTACK_ERROR_BACKEND_UNAVAILABLE -6
-#define ZLSTACK_ERROR_CONN_RESET       -7
-#define ZLSTACK_ERROR_TIMED_OUT        -8
-#define ZLSTACK_ERROR_CONN_REFUSED     -9
-#define ZLSTACK_ERROR_ADDR_IN_USE      -10
-#define ZLSTACK_ERROR_CLOSED           -11
-#define ZLSTACK_ERROR_BUFFER_TOO_SMALL -12
-#define ZLSTACK_ERROR_UNKNOWN          -99
+/* ZLSTACK_SUCCESS and ZLSTACK_ERROR_* are generated from the manifest. */
 
 /* ============================================================================
  * Handle Encoding (v1)
@@ -254,11 +219,10 @@ typedef char zlstack_shm_desc_size_check[sizeof(zlstack_shm_desc_t) == 24 ? 1 : 
  * 从源头消灭 daemon/app 二进制对几何常量的静默不一致。
  * 修改任一值都需双端同步，并按 shm_pool.POOL_LAYOUT_VERSION 规则 bump。
  * ============================================================================ */
-#define ZLSTACK_MAX_SHM_SHARDS                4U
-#define ZLSTACK_MAX_AF_XDP_QUEUES             4U
-#define ZLSTACK_MAX_LEND_STACK_PER_QUEUE      16384U
-#define ZLSTACK_LIFECYCLE_RING_CAPACITY       65536U
-#define ZLSTACK_DEFAULT_UDP_SUB_RING_CAPACITY 65536U
+#define ZLSTACK_MAX_SHM_SHARDS                ZLSTACK_DEFAULT_MAX_SHM_SHARDS
+#define ZLSTACK_MAX_AF_XDP_QUEUES             ZLSTACK_DEFAULT_MAX_AF_XDP_QUEUES
+#define ZLSTACK_MAX_LEND_STACK_PER_QUEUE      ZLSTACK_DEFAULT_MAX_LEND_STACK_PER_QUEUE
+#define ZLSTACK_LIFECYCLE_RING_CAPACITY       ZLSTACK_DEFAULT_LIFECYCLE_RING_CAPACITY
 #define ZLSTACK_INVALID_CHUNK_U32             4294967295U
 #define ZLSTACK_ACCEPT_PAD_HEADER_SIZE        576U
 #define ZLSTACK_INVALID_LEASE_ID              0ULL
@@ -434,6 +398,19 @@ typedef struct {
 
 typedef char zlstack_app_close_entry_size_check[sizeof(zlstack_app_close_entry_t) == 32 ? 1 : -1];
 
+/// Runtime socket/accept observation snapshot. struct_size is set by the callee
+/// and allows append-only extension; version starts at 1.
+typedef struct zstack_socket_stats {
+    uint32_t struct_size;
+    uint32_t version;
+    uint64_t tx_partial_writes;
+    uint64_t accept_from_control_ring;
+    uint64_t accept_from_shm_ring;
+    uint64_t accept_from_uds;
+} zstack_socket_stats_t;
+
+typedef char zstack_socket_stats_size_check[sizeof(zstack_socket_stats_t) == 40 ? 1 : -1];
+
 /* ============================================================================
  * v1 ABI API Surface (Phase 5)
  *
@@ -525,6 +502,9 @@ uint8_t zstack_is_running(void);
 /// 查询引擎当前生命周期状态
 /// 返回 0=uninitialized, 1=initializing, 2=ready, 3=failed, 4=shutting_down
 uint32_t zstack_get_state(void);
+
+/// 读取 SDK/socket 运行时观测快照。out 必须非空；成功返回 SUCCESS。
+zlstack_error_t zstack_get_socket_stats(zstack_socket_stats_t* out);
 
 /// 异步发送关闭信号，事件循环在下一次 poll 后会优雅退出
 /// 调用后 zstack_is_running() 在事件循环真正退出前仍返回 1
@@ -631,30 +611,32 @@ zlstack_error_t zstack_send_commit(zlstack_conn_t conn, const zlstack_buf_t* buf
 
 /* ---------- 4. Set_* ---------- [embedded + client provider] */
 
-/// 设置日志级别：0=err, 1=warn, 2=info, 3=debug
-/// 多线程安全（log 内部带锁）
+/// 设置 SDK 日志级别：0=err, 1=warn, 2=info, 3=debug
+/// SDK-local 过滤；多线程安全。
 zlstack_error_t zstack_set_log_level(uint32_t level);
 
-/// 设置自定义日志回调
+/// 设置自定义日志回调（SDK-local，所有 SDK 日志经此回调）
 /// 回调签名: void (*zstack_log_cb)(uint32_t level, const char* msg, void* user_data)
 typedef void (*zstack_log_cb_t)(uint32_t level, const char* msg, void* user_data);
 zlstack_error_t zstack_set_logger(zstack_log_cb_t cb, void* user_data);
 
-/// 把当前工作线程绑定到指定 CPU 核心
-/// 单线程调用；多次调用会覆盖前一次
+/// 把当前工作线程绑定到指定 CPU 核心（sched_setaffinity）
+/// 成功返回 SUCCESS；非法 CPU 返回 INVALID；权限/环境不支持返回 NOT_SUPPORTED。
 zlstack_error_t zstack_set_cpu_affinity(uint32_t cpu_id);
 
-/// 把当前工作线程绑定到指定 NUMA 节点
+/// v1 不支持：恒返回 NOT_SUPPORTED。请在 daemon/部署层配置 NUMA。
 zlstack_error_t zstack_set_numa_node(uint32_t node_id);
 
-/// 运行时调整最大连接数（v1: 只能缩小不能放大）
-/// 返回调整后的实际值
+/// 最大连接数由 daemon 拥有。v1 恒返回 ZLSTACK_CONFIG_NOT_SUPPORTED
+/// (0xFFFFFFFF)；请在 zlstack.toml 配置。不要把它当作旧值。
 uint32_t zstack_set_max_connections(uint32_t max_conns);
 
-/// 运行时调整关闭超时（毫秒）
+/// 关闭超时由 daemon 拥有。v1 恒返回 ZLSTACK_CONFIG_NOT_SUPPORTED
+/// (0xFFFFFFFF)；请在 zlstack.toml 配置。
 uint32_t zstack_set_close_timeout(uint32_t timeout_ms);
 
-/// 运行时调整轮询超时默认值（毫秒）
+/// 设置 zstack_poll_events(timeout_us < 0) 的 SDK-local 默认轮询超时。
+/// 返回旧值（旧值为负时返回 0）。默认 -1 表示无限等待。
 uint32_t zstack_set_poll_timeout(int32_t timeout_ms);
 
 /* ============================================================================

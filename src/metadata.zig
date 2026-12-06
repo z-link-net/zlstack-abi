@@ -16,13 +16,14 @@
 
 const std = @import("std");
 const testing = std.testing;
+const contract = @import("contract_generated.zig");
 
-/// v1 ABI 版本号（单一真相源：build.zig.zon）
-/// **重要**：修改时必须同步更新 build.zig.zon 和 include/zstack_abi.h
+/// v1 ABI 版本号（单一真相源：contract/zlstack-contract.json）
+/// **重要**：修改清单后运行 tools/contract/generate.py；不要手改生成物。
 pub const version: std.SemanticVersion = .{
-    .major = 0,
-    .minor = 1,
-    .patch = 0,
+    .major = contract.abi_version.major,
+    .minor = contract.abi_version.minor,
+    .patch = contract.abi_version.patch,
 };
 
 /// 能力位（与 C 头 ZL_ABI_CAP_* 一一对应）
@@ -31,16 +32,16 @@ pub const Capability = enum(c_ulonglong) {
     _,
 
     // === 后端能力（bit 0-7） ===
-    pub const ZERO_COPY: @This() = @enumFromInt(@as(c_ulonglong, 1) << 0);
-    pub const AF_XDP: @This() = @enumFromInt(@as(c_ulonglong, 1) << 1);
-    pub const DPDK: @This() = @enumFromInt(@as(c_ulonglong, 1) << 2);
-    pub const TLS: @This() = @enumFromInt(@as(c_ulonglong, 1) << 3);
-    pub const HTTP3_QUIC: @This() = @enumFromInt(@as(c_ulonglong, 1) << 4);
+    pub const ZERO_COPY: @This() = @enumFromInt(contract.capabilities.abi.zero_copy);
+    pub const AF_XDP: @This() = @enumFromInt(contract.capabilities.abi.af_xdp);
+    pub const DPDK: @This() = @enumFromInt(contract.capabilities.abi.dpdk);
+    pub const TLS: @This() = @enumFromInt(contract.capabilities.abi.tls);
+    pub const HTTP3_QUIC: @This() = @enumFromInt(contract.capabilities.abi.http3_quic);
 
     // === 协议能力（bit 8-15） ===
-    pub const TCP_FAST_OPEN: @This() = @enumFromInt(@as(c_ulonglong, 1) << 8);
-    pub const TCP_SACK: @This() = @enumFromInt(@as(c_ulonglong, 1) << 9);
-    pub const BATCH_SEND: @This() = @enumFromInt(@as(c_ulonglong, 1) << 10);
+    pub const TCP_FAST_OPEN: @This() = @enumFromInt(contract.capabilities.abi.tcp_fast_open);
+    pub const TCP_SACK: @This() = @enumFromInt(contract.capabilities.abi.tcp_sack);
+    pub const BATCH_SEND: @This() = @enumFromInt(contract.capabilities.abi.batch_send);
 };
 
 /// v1 frozen 能力位掩码（在所有 zlstack 编译时永远存在）
@@ -50,7 +51,7 @@ pub const Capability = enum(c_ulonglong) {
 ///   - ZERO_COPY (bit 0): zl_zc_buffer_t 类型在 ABI 中 frozen
 ///
 /// 其他 bit 是 "build-time hint"，由 zlstack 运行时通过 zl_capabilities_set_override() 覆盖。
-pub const FROZEN_CAPABILITIES: u64 = @intFromEnum(Capability.ZERO_COPY);
+pub const FROZEN_CAPABILITIES: u64 = contract.capabilities.frozen_abi_mask;
 
 /// 运行时能力位覆盖（zlstack 启动时通过此函数设置）
 /// v1 协议：调用方在 init 之后调用 zl_capabilities_set_override()，

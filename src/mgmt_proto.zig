@@ -8,17 +8,19 @@
 //! 覆盖对 C 应用暴露的类型）。新字段需 append-only，两侧同版本重编。
 //!
 //! F7 魔数命名空间（避免跨协议误判同一值）：
-//!   - 0x5A4C5354 "ZLST"：IPC UDS 报文头根魔数（ipc.IpcHeader，跨仓硬编码字面量校验）
-//!   - 0x5A4C5343 "ZLSC"：AppControlShm 控制环魔数（shm_control.SHM_MAGIC）
-//!   - 0x5A4C4D47 "ZLMG"：管理/遥测协议魔数（本模块 MGMT_MAGIC）
+//!   - "ZLST"：IPC UDS 报文头根魔数（ipc.IpcHeader，消费方引用 contract）
+//!   - "ZLSC"：AppControlShm 控制环魔数（shm_control.SHM_MAGIC）
+//!   - "ZLMG"：管理/遥测协议魔数（本模块 MGMT_MAGIC）
+//! 三个值都由 contract/zlstack-contract.json 生成。
 
 const std = @import("std");
+const contract = @import("contract_generated.zig");
 
 /// 管理/遥测协议魔数 "ZLMG"（F7：与 IPC "ZLST" / 控制环 "ZLSC" 区分，
 /// 使跨协议误映射/脏数据能立即被 isValid 拒绝而非静默误解析）。
-pub const MGMT_MAGIC: u32 = 0x5A4C4D47;
+pub const MGMT_MAGIC: u32 = contract.magic.mgmt;
 /// 协议版本
-pub const MGMT_VERSION: u16 = 1;
+pub const MGMT_VERSION: u16 = contract.mgmt_version;
 
 /// 管理协议请求/响应消息类型
 pub const MsgType = enum(u16) {

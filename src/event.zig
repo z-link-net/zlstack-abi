@@ -13,16 +13,17 @@
 
 const std = @import("std");
 const testing = std.testing;
+const contract = @import("contract_generated.zig");
 
 pub const EventType = enum(c_int) {
-    accept_ready = 1, // C 端: ZLSTACK_EVENT_ACCEPT_READY
-    recv_ready = 2, // C 端: ZLSTACK_EVENT_RECV_READY
-    send_ready = 3, // C 端: ZLSTACK_EVENT_SEND_READY
-    closed = 4, // C 端: ZLSTACK_EVENT_CLOSED
-    err = 5, // C 端: ZLSTACK_EVENT_ERROR
-    connected = 6, // C 端: ZLSTACK_EVENT_CONNECTED
-    udp_recv_ready = 7, // C 端: ZLSTACK_EVENT_UDP_RECV_READY
-    reset = 8, // C 端: ZLSTACK_EVENT_RESET
+    accept_ready = contract.events.accept_ready, // C 端: ZLSTACK_EVENT_ACCEPT_READY
+    recv_ready = contract.events.recv_ready, // C 端: ZLSTACK_EVENT_RECV_READY
+    send_ready = contract.events.send_ready, // C 端: ZLSTACK_EVENT_SEND_READY
+    closed = contract.events.closed, // C 端: ZLSTACK_EVENT_CLOSED
+    err = contract.events.err, // C 端: ZLSTACK_EVENT_ERROR
+    connected = contract.events.connected, // C 端: ZLSTACK_EVENT_CONNECTED
+    udp_recv_ready = contract.events.udp_recv_ready, // C 端: ZLSTACK_EVENT_UDP_RECV_READY
+    reset = contract.events.reset, // C 端: ZLSTACK_EVENT_RESET
 };
 
 /// C ABI 兼容事件结构

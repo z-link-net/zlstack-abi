@@ -33,8 +33,9 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(lib);
 
-    // 头文件安装
+    // 头文件安装：主契约头 + 清单生成的常量/断言头。
     b.installFile("include/zstack_abi.h", "include/zstack_abi.h");
+    b.installFile("include/zstack_abi_contract.h", "include/zstack_abi_contract.h");
 
     // 测试
     const lib_tests = b.addTest(.{

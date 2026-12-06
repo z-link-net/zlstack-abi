@@ -10,6 +10,8 @@
         "src",
         "include",
         "tests",
+        "contract",
+        "tools/contract",
         "tools/workspace",
     },
 }

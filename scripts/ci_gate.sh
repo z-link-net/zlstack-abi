@@ -64,6 +64,10 @@ run_stage() {
     return 0
 }
 
+# 0. 契约清单生成物一致性
+step "0. 契约清单生成物一致性"
+run_stage "contract_artifacts" python3 tools/contract/generate.py --check
+
 # 1. 静态差异检查
 step "1. 静态代码差异检查 (git diff --check)"
 if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
@@ -109,5 +113,9 @@ run_stage "header_standalone" audit_header_standalone
 #    ../zlstack 与 ../zlstack-sdk 实际 export fn 对齐；sibling 缺失时 SKIP）
 step "6. Provider 符号矩阵一致性检查"
 run_stage "provider_matrix" python3 tests/check_provider_matrix.py
+
+# 7. 跨仓契约字面量审计（禁止在生成物/测试/文档之外硬编码契约值）
+step "7. 跨仓契约字面量审计"
+run_stage "contract_literals" python3 tools/contract/lint_literals.py
 
 FINISHED=true

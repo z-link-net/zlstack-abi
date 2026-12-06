@@ -83,6 +83,15 @@
       "test_without_colon": 0,
       "todo_without_owner": 0,
       "commented_code": 0
+    },
+    "zldns": {
+      "bare_catch": 0,
+      "catch_unreachable": 0,
+      "debug_print": 0,
+      "snake_function": 0,
+      "test_without_colon": 0,
+      "todo_without_owner": 0,
+      "commented_code": 0
     }
   }
 }

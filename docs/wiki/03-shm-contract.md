@@ -55,8 +55,10 @@ FNV-1a 64 位，折叠 `POOL_LAYOUT_VERSION`、全部几何常量、11 个关键
 size/align **及每个字段的 offset**（F4：全量折叠而非抽样）。规则：
 
 - creator 初始化时写入指纹；ABI `ShmPool` opener 对任何不匹配值（包括零）**拒绝映射**；
-  `zlcore` 独立 IPC 映射路径仍有零指纹旧偏移分支，不能视为同一校验路径；
-- 任何影响共享内存布局的改动必须同步 bump `POOL_LAYOUT_VERSION`。
+  zlcore 的 `mapRegisteredPool` 已调用 `validateMappedPool`，与 ABI opener 同一校验路径；
+- 任何影响共享内存布局的改动必须同步 bump `POOL_LAYOUT_VERSION`；
+- 当前基线（Header 4224B、`layout_hash = 6345855710679857920`、各字段 offset）由
+  [src/shm_layout_test.zig](../src/shm_layout_test.zig) 冻结；有意变更需同 PR 更新基线与迁移说明。
 
 ## 2. ShmPoolHeader 字段分组
 

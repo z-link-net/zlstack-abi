@@ -5,6 +5,7 @@
 // 通过共享大页内存 SPSC 无锁环实现数据面直推与应用端批量无锁消费。
 
 const std = @import("std");
+const contract = @import("contract_generated.zig");
 const net_addr = @import("net_addr.zig");
 const SocketAddr = net_addr.SocketAddr;
 
@@ -47,15 +48,15 @@ comptime {
 
 // F7: 控制环专用魔数 "ZLSC"，与 IPC 根魔数 "ZLST"（ipc.IpcHeader）区分，避免跨介质
 // 误映射时同一魔数静默通过校验。消费端均引用本符号（无硬编码字面量），改值安全。
-pub const SHM_MAGIC: u32 = 0x5A4C5343; // "ZLSC"
-pub const SHM_ABI_VERSION_1: u32 = 1; // 传统固定容量 32768
-pub const SHM_ABI_VERSION_2: u32 = 2; // 扩展动态容量 65536 / 131072
+pub const SHM_MAGIC: u32 = contract.magic.shm_control; // "ZLSC"
+pub const SHM_ABI_VERSION_1: u32 = contract.shm_control_version; // 传统固定容量 32768
+pub const SHM_ABI_VERSION_2: u32 = contract.shm_control_dynamic_version; // 扩展动态容量 65536 / 131072
 
-pub const SHM_CAP_DYNAMIC_RING: u64 = 1 << 0;
+pub const SHM_CAP_DYNAMIC_RING: u64 = contract.capabilities.ipc.dynamic_ring;
 
 /// 共享大页内存生命周期控制环总控区 (在 HugePage 独立映射或追加)
 pub const AppControlShm = extern struct {
-    pub const RING_CAPACITY: u32 = 32768;
+    pub const RING_CAPACITY: u32 = contract.defaults.control_ring_capacity_v1;
     pub const RING_MASK: u32 = RING_CAPACITY - 1;
 
     /// 历史固定的 Accept 区头部长度：游标/状态字/协商元数据区之后、

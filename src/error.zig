@@ -9,38 +9,39 @@
 
 const std = @import("std");
 const testing = std.testing;
+const contract = @import("contract_generated.zig");
 
 pub const Error = enum(c_int) {
     /// 操作成功
-    SUCCESS = 0,
+    SUCCESS = contract.errors.SUCCESS,
     /// 操作会阻塞，需重试
-    WOULD_BLOCK = -1,
+    WOULD_BLOCK = contract.errors.WOULD_BLOCK,
     /// 非法 fd/handle
-    BAD_FD = -2,
+    BAD_FD = contract.errors.BAD_FD,
     /// 内存不足
-    NO_MEMORY = -3,
+    NO_MEMORY = contract.errors.NO_MEMORY,
     /// 参数无效
-    INVALID = -4,
+    INVALID = contract.errors.INVALID,
     /// 操作不支持
-    NOT_SUPPORTED = -5,
+    NOT_SUPPORTED = contract.errors.NOT_SUPPORTED,
     /// 后端不可用
-    BACKEND_UNAVAILABLE = -6,
+    BACKEND_UNAVAILABLE = contract.errors.BACKEND_UNAVAILABLE,
     /// 对端重置连接 (ECONNRESET)
-    CONN_RESET = -7,
+    CONN_RESET = contract.errors.CONN_RESET,
     /// 操作或连接超时 (ETIMEDOUT)
-    TIMED_OUT = -8,
+    TIMED_OUT = contract.errors.TIMED_OUT,
     /// 连接被拒绝 (ECONNREFUSED)
-    CONN_REFUSED = -9,
+    CONN_REFUSED = contract.errors.CONN_REFUSED,
     /// 地址或端口已被占用 (EADDRINUSE)
-    ADDR_IN_USE = -10,
+    ADDR_IN_USE = contract.errors.ADDR_IN_USE,
     /// 连接已关闭或管道破裂 (EPIPE/CLOSED)
-    CLOSED = -11,
+    CLOSED = contract.errors.CLOSED,
     /// 缓冲区空间不足 (ENOBUFS/EMSGSIZE)
-    BUFFER_TOO_SMALL = -12,
+    BUFFER_TOO_SMALL = contract.errors.BUFFER_TOO_SMALL,
     /// DNS servers have not been configured by the daemon.
-    DNS_NOT_CONFIGURED = -13,
+    DNS_NOT_CONFIGURED = contract.errors.DNS_NOT_CONFIGURED,
     /// 未知错误（兜底）
-    UNKNOWN = -99,
+    UNKNOWN = contract.errors.UNKNOWN,
 
     /// 将 Zig `anyerror` 映射到 v1 ABI 错误码
     ///

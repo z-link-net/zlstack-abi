@@ -2,6 +2,7 @@
 // 基于共享大页内存的高性能零拷贝跨进程数据面内存池与队列系统
 
 const std = @import("std");
+const contract = @import("contract_generated.zig");
 const ipc = @import("ipc.zig");
 const shm_control = @import("shm_control.zig");
 pub const ShmDescriptor = ipc.ShmDescriptor;
@@ -54,7 +55,7 @@ pub const ShmSlot = extern struct {
     desc: ShmDescriptor,
 };
 
-pub const MAX_SHM_SHARDS: usize = 4;
+pub const MAX_SHM_SHARDS: usize = contract.defaults.max_shm_shards;
 
 pub const ShmSubRing = extern struct {
     write_index: std.atomic.Value(u64) align(64),
@@ -89,12 +90,16 @@ comptime {
 }
 
 pub const ShmUdpSubRing = ShmSubRing;
-pub const DEFAULT_UDP_SUB_RING_CAPACITY: u32 = 65536;
+pub const DEFAULT_UDP_SUB_RING_CAPACITY: u32 = contract.defaults.udp_sub_ring_capacity;
+
+/// Shared-memory pool magic and header version. Single source: contract manifest.
+pub const POOL_MAGIC: u32 = contract.magic.shm_pool;
+pub const HEADER_VERSION: u32 = contract.shm_pool_header_version;
 
 /// 共享内存池的头部元数据 (映射在 HugePage 起始处)
 pub const ShmPoolHeader = extern struct {
-    magic: u32 = 0x5A4C5350, // "ZLSP"
-    version: u32 = 1,
+    magic: u32 = POOL_MAGIC, // "ZLSP"
+    version: u32 = HEADER_VERSION,
     pool_size: u64, // 内存池总大小 (字节)
     buffer_count: u32, // 总 Buffer 数量
     buffer_size: u32, // 单个 Buffer 字节大小 (如 2048)
@@ -208,7 +213,7 @@ pub const ShmPoolHeader = extern struct {
     _hdr_pad: [56]u8 = [_]u8{0} ** 56,
 };
 
-pub const LIFECYCLE_RING_CAPACITY: u32 = 65536;
+pub const LIFECYCLE_RING_CAPACITY: u32 = contract.defaults.lifecycle_ring_capacity;
 
 pub const ShmAcceptSlot = extern struct {
     sequence: std.atomic.Value(u64) align(64),
@@ -224,8 +229,8 @@ pub const ShmCloseSlot = extern struct {
     _pad: [56]u8 = [_]u8{0} ** 56,
 };
 
-pub const MAX_AF_XDP_QUEUES: usize = 4;
-pub const MAX_LEND_STACK_PER_QUEUE: usize = 16384;
+pub const MAX_AF_XDP_QUEUES: usize = contract.defaults.max_af_xdp_queues;
+pub const MAX_LEND_STACK_PER_QUEUE: usize = contract.defaults.max_lend_stack_per_queue;
 
 pub const LendQueueGeometry = extern struct {
     chunk_base: u64,
@@ -279,7 +284,7 @@ pub fn processIsAlive(pid: i32) bool {
 /// 改动（含刻意 bump）必须同步 bump POOL_LAYOUT_VERSION。
 /// creator 写入 header.layout_hash；opener 拒绝任何不匹配值（含已废弃的零 hash）。
 // Version 3 adds per-borrow generation protection against stale descriptor returns.
-pub const POOL_LAYOUT_VERSION: u64 = 4;
+pub const POOL_LAYOUT_VERSION: u64 = contract.pool_layout_version;
 
 fn hashFold(acc: *u64, val: u64) void {
     acc.* ^= val;
@@ -581,7 +586,7 @@ pub const ShmPool = struct {
         if (mapping.len < @sizeOf(ShmPoolHeader)) return error.ShmTooSmall;
         if (@intFromPtr(mapping.ptr) % @alignOf(ShmPoolHeader) != 0) return error.InvalidAlignment;
         const header: *const ShmPoolHeader = @ptrCast(@alignCast(mapping.ptr));
-        if (header.magic != 0x5A4C5350) return error.InvalidMagic;
+        if (header.magic != POOL_MAGIC) return error.InvalidMagic;
         if (header.version != 1) return error.InvalidVersion;
         if (header.layout_hash == 0 or header.layout_hash != comptime computeLayoutHash()) return error.LayoutMismatch;
         if (header.pool_size != mapping.len) return error.SizeMismatch;
@@ -809,7 +814,7 @@ pub const ShmPool = struct {
         };
 
         if (is_creator) {
-            header.magic = 0x5A4C5350;
+            header.magic = POOL_MAGIC;
             header.version = 1;
             header.pool_size = mapped_size;
             header.layout_hash = computeLayoutHash();

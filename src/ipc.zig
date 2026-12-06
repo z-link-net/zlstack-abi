@@ -4,19 +4,20 @@
 const std = @import("std");
 const metadata = @import("metadata.zig");
 const shm_control = @import("shm_control.zig");
+const contract = @import("contract_generated.zig");
 
 /// IPC 注册掩码与 zl_capabilities() 属于不同协议。bit 0 在这里表示
 /// 动态控制环，在 C ABI 能力掩码中表示零拷贝类型契约。
 /// 对端忽略本协议中尚未识别的位。
 /// 控制环动态容量能力位（镜像 shm_control.SHM_CAP_DYNAMIC_RING，同一数值）
-pub const NEG_CAP_DYNAMIC_RING: u64 = shm_control.SHM_CAP_DYNAMIC_RING;
+pub const NEG_CAP_DYNAMIC_RING: u64 = contract.capabilities.ipc.dynamic_ring;
 /// Capability in the registration response, separate from SHM capabilities.
-pub const NEG_CAP_DNS_CONFIG: u64 = 1 << 32;
-pub const NEG_CAP_UDP_AUTO: u64 = 1 << 33;
+pub const NEG_CAP_DNS_CONFIG: u64 = contract.capabilities.ipc.dns_config;
+pub const NEG_CAP_UDP_AUTO: u64 = contract.capabilities.ipc.udp_auto;
 /// Only permits the prepare command; this does not enable UDP ownership.
-pub const NEG_CAP_UDP_OWNERSHIP_PREPARE: u64 = 1 << 34;
+pub const NEG_CAP_UDP_OWNERSHIP_PREPARE: u64 = contract.capabilities.ipc.udp_ownership_prepare;
 /// Permits the activate command; distinct from prepare capability.
-pub const NEG_CAP_UDP_OWNERSHIP_ACTIVATE: u64 = 1 << 35;
+pub const NEG_CAP_UDP_OWNERSHIP_ACTIVATE: u64 = contract.capabilities.ipc.udp_ownership_activate;
 
 /// 返回 C ABI 能力位数值。用于 zl_capabilities()，不可混入 IPC 注册掩码。
 pub inline fn semanticCapMask(cap: metadata.Capability) u64 {
@@ -25,33 +26,36 @@ pub inline fn semanticCapMask(cap: metadata.Capability) u64 {
 
 /// IPC 消息类型
 pub const IpcMsgType = enum(u8) {
-    register_app = 1,
-    bind_port = 2,
-    connect_req = 3,
-    accept_conn = 4,
-    close_conn = 5,
-    async_event = 6,
-    register_async = 7, // 客户端在 register_app 之后再次 connect，用于纯 async_event 通道
-    bind_port_all = 8, // 广播到所有 processing shards 的监听端口绑定
-    register_worker = 9, // 注册 worker 并分配 AF_XDP 队列
-    bind_udp_port = 10,
-    handoff_takeover = 11, // 零停机连接迁移与热接管
-    accept_conn_batch = 12, // 批量 accept：一次 IPC 往返接受多个连接
-    close_conn_batch = 13, // 批量 close：单条 IPC 携带至多 CLOSE_BATCH_MAX 个连接，根除 FIN 洪峰下的 UDS 拥塞
-    share_umem = 14, // P0-TASK15：daemon 共享 UMEM memfd 给 app（直接 UMEM 借出零拷贝 TX）
-    set_tls_crypto = 15, // 阶段三：下发对称密钥开启网卡硬件 Inline TLS 卸载
-    get_dns_config = 16,
-    bind_udp_auto = 17,
-    prepare_udp_ownership = 18,
-    activate_udp_ownership = 19,
+    register_app = contract.ipc.register_app,
+    bind_port = contract.ipc.bind_port,
+    connect_req = contract.ipc.connect_req,
+    accept_conn = contract.ipc.accept_conn,
+    close_conn = contract.ipc.close_conn,
+    async_event = contract.ipc.async_event,
+    register_async = contract.ipc.register_async, // 客户端在 register_app 之后再次 connect，用于纯 async_event 通道
+    bind_port_all = contract.ipc.bind_port_all, // 广播到所有 processing shards 的监听端口绑定
+    register_worker = contract.ipc.register_worker, // 注册 worker 并分配 AF_XDP 队列
+    bind_udp_port = contract.ipc.bind_udp_port,
+    handoff_takeover = contract.ipc.handoff_takeover, // 零停机连接迁移与热接管
+    accept_conn_batch = contract.ipc.accept_conn_batch, // 批量 accept：一次 IPC 往返接受多个连接
+    close_conn_batch = contract.ipc.close_conn_batch, // 批量 close：单条 IPC 携带至多 CLOSE_BATCH_MAX 个连接，根除 FIN 洪峰下的 UDS 拥塞
+    share_umem = contract.ipc.share_umem, // P0-TASK15：daemon 共享 UMEM memfd 给 app（直接 UMEM 借出零拷贝 TX）
+    set_tls_crypto = contract.ipc.set_tls_crypto, // 阶段三：下发对称密钥开启网卡硬件 Inline TLS 卸载
+    get_dns_config = contract.ipc.get_dns_config,
+    bind_udp_auto = contract.ipc.bind_udp_auto,
+    prepare_udp_ownership = contract.ipc.prepare_udp_ownership,
+    activate_udp_ownership = contract.ipc.activate_udp_ownership,
 };
+
+/// IPC message header magic. Single source: contract manifest.
+pub const HEADER_MAGIC: u32 = contract.magic.ipc;
 
 /// IPC 消息头部 (extern struct, C ABI 兼容)
 pub const IpcHeader = extern struct {
     // F7 魔数命名空间："ZLST" 为 IPC UDS 报文头的根魔数，被 zlstack io.zig /
     // zlcore ipc.zig 以硬编码字面量校验（跨仓契约），不得单方改值。
     // 控制环("ZLSC")/管理协议("ZLMG") 各自使用独立魔数，见 shm_control / mgmt_proto。
-    magic: u32 = 0x5A4C5354, // "ZLST"
+    magic: u32 = HEADER_MAGIC, // "ZLST"
     msg_type: IpcMsgType,
     reserved: u8 = 0,
     len: u16, // 后续载荷的长度
@@ -59,7 +63,7 @@ pub const IpcHeader = extern struct {
 
 /// Maximum total size of one IPC control record, including IpcHeader.
 /// 放大以支持批量 accept 响应承载更多 conn_ids（ACCEPT_BATCH_MAX 64 × u64 = 512B）。
-pub const MAX_IPC_RECORD_BYTES: usize = 1024;
+pub const MAX_IPC_RECORD_BYTES: usize = contract.ipc.max_record_bytes;
 
 /// 环上投递的零拷贝数据包描述符
 pub const ShmDescriptor = extern struct {
@@ -100,7 +104,7 @@ pub const ShmDescriptor = extern struct {
 
 /// UMEM chunk 载荷起始偏移（4KB chunk 内保留的头部空间）。
 /// 与 daemon af_xdp_umem_headroom 默认值一致，供 app 侧计算直写地址。
-pub const UMEM_HEADROOM: u32 = 256;
+pub const UMEM_HEADROOM: u32 = contract.defaults.umem_headroom;
 
 /// 异步事件通知 (Daemon -> App)
 pub const AsyncEventType = enum(u8) {
@@ -256,7 +260,7 @@ pub const AcceptConnResp = extern struct {
 /// 64 连接 = 128 fd < SCM_RIGHTS 单条 cmsg 上限(~253)，安全。
 /// P0-3 2026-09-02: 16→64，单批 IPC 往返取更多连接，减少 accept_ready
 /// re-notify ping-pong 次数（高并发建连吞吐受每往返连接数限制）。
-pub const ACCEPT_BATCH_MAX: usize = 64;
+pub const ACCEPT_BATCH_MAX: usize = contract.ipc.accept_batch_max;
 
 pub const AcceptBatchReq = extern struct {
     listener_id: u64,
@@ -285,7 +289,7 @@ pub const CloseConnResp = extern struct {
 /// 替代 32 次逐连接 close_conn（每次一个 sendmsg 内核往返），
 /// 在 FIN 洪峰（批量断连）下根除 UDS 发送队列拥塞。
 /// 旧版/非批处理客户端继续使用 close_conn = 5（向后兼容 fallback）。
-pub const CLOSE_BATCH_MAX: usize = 32;
+pub const CLOSE_BATCH_MAX: usize = contract.ipc.close_batch_max;
 
 pub const CloseBatchReq = extern struct {
     count: u32,
