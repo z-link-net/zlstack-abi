@@ -6,7 +6,6 @@ const parent = @import("shm_pool.zig");
 const shm_control = @import("shm_control.zig");
 const ShmPool = parent.ShmPool;
 const ShmDescriptor = parent.ShmDescriptor;
-const ShmAcceptSlot = parent.ShmAcceptSlot;
 const SlabClass = parent.SlabClass;
 
 fn testPool(ring_capacity: u32) !ShmPool {
@@ -168,7 +167,6 @@ test "shm_pool: checked geometry rejects invalid parameters and overflow" {
     for ([_]u32{ 1, 4, control_capacity, 65536, 131072, 1 << 31 }) |capacity| {
         const reg = try ShmPool.checkedPoolRegionOffsets(4, 65, 4, capacity);
         try std.testing.expectEqual(ShmPool.poolRegionOffsets(4, 65, 4, capacity), reg);
-        try std.testing.expectEqual(ShmPool.poolRegionOffsetsWithHeaderSize(4, 65, 4, capacity, @sizeOf(parent.ShmPoolHeader)), reg);
         const control_end = reg.control_shm + shm_control.AppControlShm.calculateTotalSize(capacity);
         try std.testing.expectEqual(std.mem.alignForward(usize, control_end, 2 * 1024 * 1024), reg.total_size);
     }
@@ -1343,7 +1341,7 @@ test "shm_pool: poolRegionOffsets is the single source of truth for mapped layou
     );
 
     // 偏移单调递增 + 64 对齐（header 之后起）。
-    const seq = [_]usize{ reg.rx_ring, reg.tx_ring, reg.ref_counts, reg.free_stack, reg.lend_stack, reg.accept_ring, reg.close_ring, reg.udp_rx_ring, reg.buffers, reg.control_shm };
+    const seq = [_]usize{ reg.rx_ring, reg.tx_ring, reg.ref_counts, reg.free_stack, reg.lend_stack, reg.close_ring, reg.udp_rx_ring, reg.buffers, reg.control_shm };
     var prev_hdr = std.mem.alignForward(usize, @sizeOf(parent.ShmPoolHeader), 64);
     try std.testing.expectEqual(prev_hdr, reg.rx_ring);
     for (seq) |off| {
@@ -1469,26 +1467,10 @@ test "shm_pool: ShmPool txPushBatch and txPopBatch" {
     try std.testing.expectEqual(@as(u64, 104), out_descs[3].conn_id);
 }
 
-test "shm_pool: P0-TASK17 lifecycle accept and close rings" {
+test "shm_pool: P0-TASK17 lifecycle close ring" {
     var pool = try testPool(8);
     defer deinitTestPool(&pool);
 
-    // 1. Accept ring test: push 3 items, pop batch
-    try std.testing.expect(pool.acceptPush(1001, 80, 0));
-    try std.testing.expect(pool.acceptPush(1002, 80, 1));
-    try std.testing.expect(pool.acceptPush(1003, 80, 2));
-
-    var accepted: [4]ShmAcceptSlot = undefined;
-    const accept_cnt = pool.acceptPopBatch(&accepted);
-    try std.testing.expectEqual(@as(usize, 3), accept_cnt);
-    try std.testing.expectEqual(@as(u64, 1001), accepted[0].conn_id);
-    try std.testing.expectEqual(@as(u8, 0), accepted[0].queue_id);
-    try std.testing.expectEqual(@as(u64, 1002), accepted[1].conn_id);
-    try std.testing.expectEqual(@as(u8, 1), accepted[1].queue_id);
-    try std.testing.expectEqual(@as(u64, 1003), accepted[2].conn_id);
-    try std.testing.expectEqual(@as(u8, 2), accepted[2].queue_id);
-
-    // 2. Close ring test: push batch of 3 items, pop batch
     const close_ids = [_]u64{ 1001, 1002, 1003 };
     const pushed_close = pool.closePushBatch(&close_ids);
     try std.testing.expectEqual(@as(usize, 3), pushed_close);

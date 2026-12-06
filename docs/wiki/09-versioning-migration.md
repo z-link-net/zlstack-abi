@@ -2,7 +2,7 @@
 
 > 真相源：[include/zstack_abi.h](../../include/zstack_abi.h)（ABI Versioning Policy 章节、
 > 契约规则头部）、[src/shm_pool.zig](../../src/shm_pool.zig)（`POOL_LAYOUT_VERSION`、
-> `computeLayoutHash()`、`LEGACY_HEADER_SIZE`）、
+> `computeLayoutHash()`）、
 > [src/shm_control.zig](../../src/shm_control.zig)（`SHM_ABI_VERSION_1/2`）、
 > [src/metadata.zig](../../src/metadata.zig)（semver 入口）。
 > 稳定性分级流程见 [lifecycle/abi-lifecycle.md](../lifecycle/abi-lifecycle.md)。
@@ -51,7 +51,7 @@ prime `0x100000001b3`），由 `computeLayoutHash()` 折叠：`POOL_LAYOUT_VERSI
 
 ```text
 ShmPoolHeader  ShmSlot  ShmSubRing  ShmUdpDesc  ShmDescriptor
-ShmAcceptSlot  ShmCloseSlot  LendQueueGeometry
+ShmCloseSlot  LendQueueGeometry
 AppControlShm  AppAcceptEntry  AppCloseEntry
 ```
 

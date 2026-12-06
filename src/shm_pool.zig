@@ -158,7 +158,9 @@ pub const ShmPoolHeader = extern struct {
     lend_queues: [MAX_AF_XDP_QUEUES]LendQueueGeometry align(64),
     lend_queue_count: u32,
 
-    /// P0-TASK17: 连接生命周期无锁环 (Accept & Close Rings)
+    /// P0-TASK17: 连接关闭无锁环；accept 已统一走 AppControlShm。
+    /// Reserved storage from the removed legacy SHM accept ring. Always 0;
+    /// new connections are delivered exclusively through AppControlShm.
     accept_write_index: std.atomic.Value(u64) align(64),
     accept_read_index: std.atomic.Value(u64) align(64),
     close_write_index: std.atomic.Value(u64) align(64),
@@ -214,14 +216,6 @@ pub const ShmPoolHeader = extern struct {
 };
 
 pub const LIFECYCLE_RING_CAPACITY: u32 = contract.defaults.lifecycle_ring_capacity;
-
-pub const ShmAcceptSlot = extern struct {
-    sequence: std.atomic.Value(u64) align(64),
-    conn_id: u64,
-    listener_id: u64,
-    queue_id: u8,
-    _pad: [47]u8 = [_]u8{0} ** 47,
-};
 
 pub const ShmCloseSlot = extern struct {
     sequence: std.atomic.Value(u64) align(64),
@@ -307,7 +301,6 @@ pub fn computeLayoutHash() u64 {
         ShmSubRing,
         ShmUdpDesc,
         ShmDescriptor,
-        ShmAcceptSlot,
         ShmCloseSlot,
         LendQueueGeometry,
         shm_control.AppControlShm,
@@ -393,8 +386,7 @@ pub const ShmPool = struct {
     /// P0-TASK15: 借出 chunk 空闲栈链（lend_free_head 栈顶，INVALID 表空）。
     /// 容量 = lend_chunk_count，位于 SHM 头部之后、rx_ring 之前。
     lend_stack: []u64,
-    /// P0-TASK17: 连接生命周期无锁环 (Accept & Close Rings)
-    accept_ring: []ShmAcceptSlot,
+    /// P0-TASK17: 连接关闭无锁环（accept 已统一走 AppControlShm）
     close_ring: []ShmCloseSlot,
     /// P1: 专属 UDP RX 描述符数组（4 Shards * 16384 槽位）
     udp_rx_ring: []ShmUdpDesc,
@@ -469,14 +461,13 @@ pub const ShmPool = struct {
     /// zlcore ipc_client），任一 region 增删/重排都可能与另两处静默漂移。
     /// 现由本函数唯一确定：creator/consumer 均调用它，字段顺序与对齐规则集中一处。
     /// 区域顺序（均 64 字节对齐）：header, rx, tx, ref_counts, free_stack, lend_stack,
-    ///   accept_ring, close_ring, udp_rx_ring, buffers, control_shm。
+    ///   close_ring, udp_rx_ring, buffers, control_shm。
     pub const PoolRegionOffsets = struct {
         rx_ring: usize,
         tx_ring: usize,
         ref_counts: usize,
         free_stack: usize,
         lend_stack: usize,
-        accept_ring: usize,
         close_ring: usize,
         udp_rx_ring: usize,
         buffers: usize,
@@ -501,17 +492,10 @@ pub const ShmPool = struct {
         Overflow,
     };
 
-    pub const LEGACY_HEADER_SIZE: usize = 3712;
-
     /// 兼容旧的无错误返回接口：仅供已知合法的几何使用，不接受未校验的映射字段。
     /// 新建/打开池及外部映射校验必须使用 checked 接口，错误不能转为 panic。
     pub fn poolRegionOffsets(buffer_count: u32, buffer_size: u32, ring_capacity: u32, control_capacity: u32) PoolRegionOffsets {
         return checkedPoolRegionOffsets(buffer_count, buffer_size, ring_capacity, control_capacity) catch @panic("invalid shared pool geometry");
-    }
-
-    /// 保留历史头尺寸计算入口；只作兼容 wrapper，不维护另一套偏移公式。
-    pub fn poolRegionOffsetsWithHeaderSize(buffer_count: u32, buffer_size: u32, ring_capacity: u32, control_capacity: u32, header_size: usize) PoolRegionOffsets {
-        return checkedPoolRegionOffsetsWithHeaderSize(buffer_count, buffer_size, ring_capacity, control_capacity, header_size) catch @panic("invalid shared pool geometry");
     }
 
     /// 校验几何参数并计算区域偏移；非法容量或算术溢出返回明确错误。
@@ -543,7 +527,6 @@ pub const ShmPool = struct {
         const ref_counts = try appendPoolRegion(&off, @sizeOf(std.atomic.Value(u32)), buffer_count);
         const free_stack = try appendPoolRegion(&off, @sizeOf(u32), buffer_count);
         const lend_stack = try appendPoolRegion(&off, @sizeOf(u64), max_lend_entries);
-        const accept_ring = try appendPoolRegion(&off, @sizeOf(ShmAcceptSlot), LIFECYCLE_RING_CAPACITY);
         const close_ring = try appendPoolRegion(&off, @sizeOf(ShmCloseSlot), LIFECYCLE_RING_CAPACITY);
         const udp_count = try std.math.mul(usize, DEFAULT_UDP_SUB_RING_CAPACITY, MAX_SHM_SHARDS);
         const udp_rx_ring = try appendPoolRegion(&off, @sizeOf(ShmUdpDesc), udp_count);
@@ -561,7 +544,6 @@ pub const ShmPool = struct {
             .ref_counts = ref_counts,
             .free_stack = free_stack,
             .lend_stack = lend_stack,
-            .accept_ring = accept_ring,
             .close_ring = close_ring,
             .udp_rx_ring = udp_rx_ring,
             .buffers = buffers,
@@ -781,7 +763,6 @@ pub const ShmPool = struct {
         const ref_counts_ptr = base_addr + reg.ref_counts;
         const free_stack_ptr = base_addr + reg.free_stack;
         const lend_stack_ptr = base_addr + reg.lend_stack;
-        const accept_ring_ptr = base_addr + reg.accept_ring;
         const close_ring_ptr = base_addr + reg.close_ring;
         const udp_rx_ring_ptr = base_addr + reg.udp_rx_ring;
         const buffers_ptr = base_addr + reg.buffers;
@@ -805,7 +786,6 @@ pub const ShmPool = struct {
             .ref_counts = @as([*]std.atomic.Value(u32), @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(ref_counts_ptr)))))[0..buffer_count],
             .free_stack = @as([*]u32, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(free_stack_ptr)))))[0..buffer_count],
             .lend_stack = @as([*]u64, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(lend_stack_ptr)))))[0..max_lend_entries],
-            .accept_ring = @as([*]ShmAcceptSlot, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(accept_ring_ptr)))))[0..LIFECYCLE_RING_CAPACITY],
             .close_ring = @as([*]ShmCloseSlot, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(close_ring_ptr)))))[0..LIFECYCLE_RING_CAPACITY],
             .udp_rx_ring = @as([*]ShmUdpDesc, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(udp_rx_ring_ptr)))))[0 .. DEFAULT_UDP_SUB_RING_CAPACITY * MAX_SHM_SHARDS],
             .buffers = @as([*]u8, @ptrFromInt(buffers_ptr))[0..buffers_size],
@@ -890,9 +870,6 @@ pub const ShmPool = struct {
                 slot.sequence = std.atomic.Value(u64).init(idx);
             }
             for (self.tx_ring, 0..) |*slot, idx| {
-                slot.sequence = std.atomic.Value(u64).init(idx);
-            }
-            for (self.accept_ring, 0..) |*slot, idx| {
                 slot.sequence = std.atomic.Value(u64).init(idx);
             }
             for (self.close_ring, 0..) |*slot, idx| {
@@ -1832,71 +1809,8 @@ pub const ShmPool = struct {
     }
 
     // =========================================================================
-    // P0-TASK17: 连接生命周期无锁环操作 (Accept Ring & Close Ring)
+    // P0-TASK17: 连接关闭无锁环操作
     // =========================================================================
-
-    /// Accept 环写入（Daemon 写入就绪的新连接）
-    pub fn acceptPush(self: *Self, conn_id: u64, listener_id: u64, queue_id: u8) bool {
-        const mask = self.header.lifecycle_ring_mask;
-        const cap = self.header.lifecycle_ring_capacity;
-        if (cap == 0) return false;
-        while (true) {
-            const w = self.header.accept_write_index.load(.monotonic);
-            const r = self.header.accept_read_index.load(.monotonic);
-            if (w -% r >= cap) return false; // 满
-
-            const slot = &self.accept_ring[w & mask];
-            const seq = slot.sequence.load(.acquire);
-            if (seq == w) {
-                if (self.header.accept_write_index.cmpxchgWeak(w, w + 1, .acq_rel, .acquire) == null) {
-                    slot.conn_id = conn_id;
-                    slot.listener_id = listener_id;
-                    slot.queue_id = queue_id;
-                    slot.sequence.store(w + 1, .release);
-                    return true;
-                }
-                continue;
-            }
-            std.atomic.spinLoopHint();
-        }
-    }
-
-    /// Accept 环批量弹出（App 侧提取就绪的新连接）
-    pub fn acceptPopBatch(self: *Self, out_slots: []ShmAcceptSlot) usize {
-        if (out_slots.len == 0) return 0;
-        const mask = self.header.lifecycle_ring_mask;
-        const cap = self.header.lifecycle_ring_capacity;
-        if (cap == 0) return 0;
-
-        while (true) {
-            const r = self.header.accept_read_index.load(.monotonic);
-            const w = self.header.accept_write_index.load(.monotonic);
-            if (r == w) return 0;
-
-            const available = w -% r;
-            const to_pop_max = @min(out_slots.len, available);
-
-            var ready_count: u32 = 0;
-            while (ready_count < to_pop_max) : (ready_count += 1) {
-                const pos = r + ready_count;
-                const slot = &self.accept_ring[pos & mask];
-                if (slot.sequence.load(.acquire) != pos + 1) break;
-            }
-
-            if (ready_count == 0) return 0;
-
-            if (self.header.accept_read_index.cmpxchgWeak(r, r + ready_count, .acq_rel, .acquire) == null) {
-                var i: u32 = 0;
-                while (i < ready_count) : (i += 1) {
-                    const pos = r + i;
-                    const slot = &self.accept_ring[pos & mask];
-                    out_slots[i] = slot.*;
-                    slot.sequence.store(pos + cap, .release);
-                }
-                return ready_count;
-            }
-        }
-    }
 
     /// Close 环批量推入（App 侧发起批量关闭）
     pub fn closePushBatch(self: *Self, conn_ids: []const u64) usize {

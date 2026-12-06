@@ -28,7 +28,7 @@
 |----------|-----|-----------|
 | `AppControlShm.RING_CAPACITY`（v1） | 32768 | accept/close 环固定容量，`RING_MASK = 容量-1` |
 | 控制环 v2 动态容量 | 65536 / 131072 | 2 的幂；`initWithCapacity` 校验；置 `SHM_CAP_DYNAMIC_RING` |
-| `LIFECYCLE_RING_CAPACITY` | 65536 | 池内 accept/close 环（`ShmAcceptSlot`/`ShmCloseSlot`） |
+| `LIFECYCLE_RING_CAPACITY` | 65536 | 池内 close 环（`ShmCloseSlot`）；accept 在 `AppControlShm` |
 | `DEFAULT_UDP_SUB_RING_CAPACITY` | 65536 | UDP 专属 RX 子环 |
 | `MAX_AF_XDP_QUEUES` / `MAX_SHM_SHARDS` | 4 / 4 | 分片与硬件队列上限，`lend_queues[4]` 等数组维度 |
 | `MAX_LEND_STACK_PER_QUEUE` | 16384 | 每队列 UMEM 借出 Treiber 栈深度 |

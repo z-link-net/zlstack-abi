@@ -25,7 +25,6 @@
        │ ref_counts [atomic u32 × buffer_count]     │ Buffer 引用计数
        │ free_stack [u32 × buffer_count]            │ 空闲 Buffer 栈
        │ lend_stack [u64 × max_lend_entries]        │ UMEM 借出 Treiber 栈 next 链
-       │ accept_ring [ShmAcceptSlot × 65536]        │ 生命周期：新连接交付
        │ close_ring  [ShmCloseSlot  × 65536]        │ 生命周期：关闭请求
        │ udp_rx_ring [ShmUdpDesc × 65536×4]         │ UDP 专属 RX 描述符
        │ buffers     [buffer_count × buffer_size]   │ 定长数据槽位区
@@ -46,7 +45,7 @@
 | `ACCEPT_PAD_HEADER_SIZE` | 576 | `ZLSTACK_ACCEPT_PAD_HEADER_SIZE` |
 | `INVALID_LEASE_ID` | 0 | `ZLSTACK_INVALID_LEASE_ID` |
 
-`LEGACY_HEADER_SIZE = 3712` 仍供旧布局计算使用；ABI `ShmPool` opener 已不接受零指纹旧池。
+旧 `LEGACY_HEADER_SIZE = 3712` 与池内 accept ring 已删除；accept 统一走 `AppControlShm`，ABI `ShmPool` opener 只接受当前 `layout_hash`。
 
 ### 布局指纹（fail-closed 的跨进程版本守卫）
 
@@ -57,7 +56,7 @@ size/align **及每个字段的 offset**（F4：全量折叠而非抽样）。�
 - creator 初始化时写入指纹；ABI `ShmPool` opener 对任何不匹配值（包括零）**拒绝映射**；
   zlcore 的 `mapRegisteredPool` 已调用 `validateMappedPool`，与 ABI opener 同一校验路径；
 - 任何影响共享内存布局的改动必须同步 bump `POOL_LAYOUT_VERSION`；
-- 当前基线（Header 4224B、`layout_hash = 6345855710679857920`、各字段 offset）由
+- 当前基线（Header 4224B、`layout_hash = 7002059228566075174`、各字段 offset）由
   [src/shm_layout_test.zig](../src/shm_layout_test.zig) 冻结；有意变更需同 PR 更新基线与迁移说明。
 
 ## 2. ShmPoolHeader 字段分组
@@ -72,7 +71,7 @@ Header 为 `extern struct`，全部跨进程同步字段是 `std.atomic.Value` �
 | 分配器 | `alloc_lock`、`free_stack_top`、`alloc_lock_holder` | Buffer 分配自旋锁 + 持锁者身份（§6 崩溃救援） |
 | 唤醒优化 | `flags`（`SHM_FLAG_APP_SLEEPING/DAEMON_SLEEPING`）、`app_sleeping_count` | need_wakeup：仅当有 worker 睡眠时才写 eventfd |
 | UMEM 借出 | `lend_free_head`、`lend_chunk_base/count`、`umem_chunk_size`、`umem_size`、`lend_queues[4]`、`lend_queue_count` | 见 §3 |
-| 生命周期环 | `accept/close_write/read_index`、`lifecycle_ring_capacity/mask` | 池内 accept/close ring（§4） |
+| 生命周期环 | `close_write/read_index`、`lifecycle_ring_capacity/mask` | 池内 close ring；accept 在 `AppControlShm`（§4） |
 | 分片子环 | `rx_sub_rings[4]`、`sub_ring_capacity/mask`、`udp_rx_sub_rings[4]`、`udp_sub_ring_capacity/mask` | Per-Shard SPSC 子环 |
 | TX 模式 | `lend_tx_mode` | Lend Arbiter 水位仲裁：`copy`（保守默认）/ `zero_copy`（§3.3） |
 | 统计暴露 | `session_lookup_hits/misses`、`session_inserts/evictions` | daemon 每秒快照，app 只读 |
@@ -130,10 +129,8 @@ TX 环上仅回 `FLAG_LENT` 描述符（`buf_index` = chunk 序号），daemon �
 
 ### 4.3 生命周期槽位
 
-池内 accept/close ring 使用 sequence 模式槽位：
-`ShmAcceptSlot`（sequence + conn_id + listener_id + queue_id，补白至 64 B 倍数）、
-`ShmCloseSlot`（sequence + conn_id）。API：`acceptPush` / `acceptPopBatch` /
-`closePushBatch` / `closePopBatch`。
+池内 close ring 使用 sequence 模式槽位：
+`ShmCloseSlot`（sequence + conn_id）。API：`closePushBatch` / `closePopBatch`。
 
 ### 4.4 Buffer 引用计数与水位
 
@@ -254,7 +251,7 @@ borrowed_timestamp_ns、reserved 兼作 generation 存储）。
 | RX 消费 | `rxReserve() ?RxReservation`（两段式 commit/cancel）/ `rxPopBatch` / `drainRxRing` / `drainRxRingForWorker(caller_worker_id, …)`（归属校验） |
 | TX 生产 | `txPushBatch(descs)`（claim 协议 §4.2）/ `txPopBatch` |
 | UDP | `udpPopBatch` / `drainUdpSubRingForWorker` |
-| 生命周期环 | `acceptPush(conn_id, listener_id, queue_id)` / `acceptPopBatch` / `closePushBatch` / `closePopBatch` |
+| 生命周期环 | `closePushBatch` / `closePopBatch`（accept 在 `AppControlShm`） |
 | 观测 | `getStats() ShmPoolStats`（total/free/used/usage_ratio/watermark） |
 | 崩溃救援 | `breakStuckPoolLocks` / `breakStuckShardLocks` / `repairTxBatchClaimant` / `repairCloseBatchClaimant` / `resetLendPool`（§6） |
 

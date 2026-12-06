@@ -75,14 +75,6 @@ test "shm layout: ring and slot layouts are frozen" {
     try testing.expectEqual(@as(usize, 0), @offsetOf(S, "sequence"));
     try testing.expectEqual(@as(usize, 8), @offsetOf(S, "desc"));
 
-    const A = shm_pool.ShmAcceptSlot;
-    try testing.expectEqual(@as(usize, 128), @sizeOf(A));
-    try testing.expectEqual(@as(usize, 0), @offsetOf(A, "sequence"));
-    try testing.expectEqual(@as(usize, 8), @offsetOf(A, "conn_id"));
-    try testing.expectEqual(@as(usize, 16), @offsetOf(A, "listener_id"));
-    try testing.expectEqual(@as(usize, 24), @offsetOf(A, "queue_id"));
-    try testing.expectEqual(@as(usize, 25), @offsetOf(A, "_pad"));
-
     const C = shm_pool.ShmCloseSlot;
     try testing.expectEqual(@as(usize, 128), @sizeOf(C));
     try testing.expectEqual(@as(usize, 0), @offsetOf(C, "sequence"));
@@ -140,6 +132,6 @@ test "shm layout: AppControlShm layout is frozen" {
 }
 
 test "shm layout: layout hash baseline is frozen" {
-    try testing.expectEqual(@as(u64, 4), shm_pool.POOL_LAYOUT_VERSION);
-    try testing.expectEqual(@as(u64, 6345855710679857920), shm_pool.computeLayoutHash());
+    try testing.expectEqual(@as(u64, 5), shm_pool.POOL_LAYOUT_VERSION);
+    try testing.expectEqual(@as(u64, 7002059228566075174), shm_pool.computeLayoutHash());
 }

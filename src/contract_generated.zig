@@ -8,7 +8,7 @@ pub const abi_version = struct {
     pub const patch: u32 = 0;
 };
 
-pub const pool_layout_version: u64 = 4;
+pub const pool_layout_version: u64 = 5;
 pub const mgmt_version: u16 = 1;
 pub const shm_control_version: u32 = 1;
 pub const shm_control_dynamic_version: u32 = 2;
