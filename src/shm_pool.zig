@@ -32,11 +32,16 @@ pub const NODE_GEN_MASK = __shm_pool_lend.NODE_GEN_MASK;
 const swallowed = @import("swallowed.zig");
 comptime {
     _ = @import("shm_pool_test.zig");
+    _ = @import("shm_pool_test_part2.zig");
 }
 
-/// 借出空闲栈空的哨兵值（模块级导出，供 daemon/app 跨进程引用）。
-pub const INVALID_CHUNK_U32: u32 = std.math.maxInt(u32);
-pub const INVALID_LENT_CHUNK: u64 = std.math.maxInt(u64);
+// ABI 类型/常量/枚举与布局辅助已拆分至子模块（原样迁移，布局与取值不变），
+// 此处统一 re-export，保持本模块的公开名字与可见性不变。
+const __shm_pool_types = @import("shm_pool_types.zig");
+const __shm_pool_layout = @import("shm_pool_layout.zig");
+
+pub const INVALID_CHUNK_U32 = __shm_pool_types.INVALID_CHUNK_U32;
+pub const INVALID_LENT_CHUNK = __shm_pool_types.INVALID_LENT_CHUNK;
 
 pub inline fn packHead(tag: u32, chunk: u32) u64 {
     return (@as(u64, tag) << 32) | @as(u64, chunk);
@@ -49,203 +54,23 @@ pub inline fn unpackHead(head: u64) struct { tag: u32, chunk: u32 } {
     };
 }
 
-/// 队列中的插槽结构，使用 sequence 序列号防止 ABA/覆盖冲突 (Disruptor 模式)
-pub const ShmSlot = extern struct {
-    sequence: std.atomic.Value(u64) align(64),
-    desc: ShmDescriptor,
-};
-
-pub const MAX_SHM_SHARDS: usize = contract.defaults.max_shm_shards;
-
-pub const ShmSubRing = extern struct {
-    write_index: std.atomic.Value(u64) align(64),
-    read_index: std.atomic.Value(u64) align(64),
-    drain_lock: std.atomic.Value(bool) align(64),
-    push_lock: std.atomic.Value(bool) align(64),
-};
-
-pub const UdpDescFlags = struct {
-    pub const CHECKSUM_OK: u16 = 1 << 0;
-    pub const GSO_SEGMENT: u16 = 1 << 1;
-    pub const GRO_AGGREGATED: u16 = 1 << 2;
-    pub const IPV6: u16 = 1 << 3;
-};
-
-/// 专属 UDP 零拷贝元数据描述符（正好 32 字节，紧凑对齐）
-pub const ShmUdpDesc = extern struct {
-    slot_id: u32, // UMEM 物理块 ID
-    data_offset: u16, // 报文载荷偏移（跳过以太网+IP+UDP首部）
-    data_len: u16, // UDP 载荷有效长度
-    src_ip: u32, // 远端 IPv4 地址（网络字节序）
-    src_port: u16, // 远端 UDP 端口（主机字节序）
-    dst_port: u16, // 本地监听端口（主机字节序）
-    flags: u16, // 标志位 (UdpDescFlags)
-    gso_size: u16, // GSO 分段大小
-    rsvd: u32 = 0, // 保留字段
-    _pad: [8]u8 = [_]u8{0} ** 8, // 填满 32 字节
-};
-
-comptime {
-    if (@sizeOf(ShmUdpDesc) != 32) @compileError("ShmUdpDesc size must be exactly 32 bytes");
-}
-
-pub const ShmUdpSubRing = ShmSubRing;
-pub const DEFAULT_UDP_SUB_RING_CAPACITY: u32 = contract.defaults.udp_sub_ring_capacity;
-
-/// Shared-memory pool magic and header version. Single source: contract manifest.
-pub const POOL_MAGIC: u32 = contract.magic.shm_pool;
-pub const HEADER_VERSION: u32 = contract.shm_pool_header_version;
-
-/// 共享内存池的头部元数据 (映射在 HugePage 起始处)
-pub const ShmPoolHeader = extern struct {
-    magic: u32 = POOL_MAGIC, // "ZLSP"
-    version: u32 = HEADER_VERSION,
-    pool_size: u64, // 内存池总大小 (字节)
-    buffer_count: u32, // 总 Buffer 数量
-    buffer_size: u32, // 单个 Buffer 字节大小 (如 2048)
-
-    // SPMC RX 环形队列控制指针 (Daemon -> App)
-    rx_write_index: std.atomic.Value(u64) align(64),
-    rx_read_index: std.atomic.Value(u64) align(64),
-
-    // MPSC TX 环形队列控制指针 (App -> Daemon)
-    tx_write_index: std.atomic.Value(u64) align(64),
-    tx_read_index: std.atomic.Value(u64) align(64),
-
-    ring_capacity: u32 align(64),
-    ring_mask: u32,
-
-    // 分配锁
-    alloc_lock: std.atomic.Value(bool) align(64),
-    free_stack_top: u32,
-
-    /// P1-PERF 2026-09-08: need_wakeup 双端状态字。
-    /// 共享内存头中跨进程可见的原子标志，消除高吞吐下每次投递数据都
-    /// write(eventfd) 的内核调用：
-    ///   - SHM_FLAG_APP_SLEEPING：应用侧 worker 进入 epoll_wait 睡眠前置位
-    ///     （release），醒来后清除；daemon 投递前检查，未置位则跳过 eventfd 写。
-    ///   - SHM_FLAG_DAEMON_SLEEPING：daemon 侧队列空闲退避标志（预留，
-    ///     app 侧 push 前可据此跳过 tx eventfd 写）。
-    /// 该字段必须附加在头部末尾（append-only ABI）。zlcore 并不维护本地副本，
-    /// 而是直接 import 本类型（zlcore `pub const ShmPoolHeader = zabi.shm_pool.ShmPoolHeader;`），
-    /// 故布局唯一真相源即此处，跨仓天然一致，无需手工同步。
-    flags: std.atomic.Value(u32) align(64),
-    /// P1-PERF 2026-09-08 (Task4): 睡眠 worker 计数。
-    /// 多 worker 共享同一个 app SHM pool 时，单个睡眠位会被唤醒的 worker
-    /// 清除，导致仍在睡眠的 worker 遗漏 eventfd 唤醒。用计数替代位标志：
-    /// 每个 worker 进入阻塞 epoll_wait 前 fetchAdd(1)、醒来后 fetchSub(1)。
-    /// daemon 判定 appIsAwake() = (app_sleeping_count==0)：只有全部 worker
-    /// 都在忙于轮询时才跳过 write(eventfd)，任何 worker 睡眠都严格写唤醒。
-    app_sleeping_count: std.atomic.Value(u32) align(64),
-
-    // P0-TASK15 2026-09-09: 直接 UMEM 借出（Direct UMEM Chunk Lending）。
-    // daemon 把一小批 UMEM chunk 借给 app：app 直接写入共享 UMEM 映射，
-    // 通过 FLAG_LENT TX 描述符返回，daemon 零拷贝提交到 NIC。
-    // 借出块用 Treiber 栈管理（append-only ABI，追加在头部末尾）：
-    //   lend_free_head: 空闲借出 chunk 栈顶，(tag:u32, chunk:u32) 打包；
-    //                    chunk = INVALID_CHUNK_U32 表示栈空，tag 为防 ABA 版本号
-    //   lend_chunk_base / lend_chunk_count: 借出区在 UMEM 中的 chunk 范围
-    //   栈 next 链接存于 SHM 内 lend_stack 区（每 chunk 一个 u32 槽位）
-    lend_free_head: std.atomic.Value(u64) align(64),
-    lend_chunk_base: u64 align(64),
-    lend_chunk_count: u32,
-    /// UMEM chunk 大小（4KB），app 侧据此计算写入地址
-    umem_chunk_size: u32,
-    /// UMEM 映射的字节大小（app 校验不越界）
-    umem_size: u64 align(64),
-
-    /// P0-TASK16: 多硬件队列独立借出池几何 (Per-Queue UMEM Lend Geometries)
-    lend_queues: [MAX_AF_XDP_QUEUES]LendQueueGeometry align(64),
-    lend_queue_count: u32,
-
-    /// P0-TASK17: 连接关闭无锁环；accept 已统一走 AppControlShm。
-    /// Reserved storage from the removed legacy SHM accept ring. Always 0;
-    /// new connections are delivered exclusively through AppControlShm.
-    accept_write_index: std.atomic.Value(u64) align(64),
-    accept_read_index: std.atomic.Value(u64) align(64),
-    close_write_index: std.atomic.Value(u64) align(64),
-    close_read_index: std.atomic.Value(u64) align(64),
-    lifecycle_ring_capacity: u32 align(64),
-    lifecycle_ring_mask: u32,
-
-    /// P0-TASK18: Per-Shard RX SPSC Sub-Rings (Daemon Shard i -> App)
-    rx_sub_rings: [MAX_SHM_SHARDS]ShmSubRing align(64),
-    sub_ring_capacity: u32 align(64),
-    sub_ring_mask: u32,
-
-    /// P1 专属 UDP SPSC Sub-Rings (Daemon Shard i -> App UDP)
-    udp_rx_sub_rings: [MAX_SHM_SHARDS]ShmUdpSubRing align(64),
-    udp_sub_ring_capacity: u32 align(64),
-    udp_sub_ring_mask: u32,
-
-    /// Phase 8 / Task 12.2: TX 零拷贝水位仲裁快照（append-only ABI，追加于头部末尾）。
-    /// 跨进程 u8 原子单写多读：daemon 侧 Lend Arbiter 写（release）、app 侧读（acquire）。
-    /// 值域见 LendTxMode；初始值 copy（保守默认，池耗尽/未启用均安全）。
-    /// 版本守卫：旧版 app 不感知此字段，行为等同 forced_off（恒走拷贝路径）。
-    lend_tx_mode: std.atomic.Value(u8) align(64),
-
-    /// Phase 2 / Task 2.3: Session 统计 SHM 暴露（append-only ABI，追加于头部末尾）。
-    /// daemon 每秒将 SessionTable 原子计数器快照写入此处，app 侧只读。
-    /// 版本守卫：旧版 app 不感知此字段，忽略即可。
-    session_lookup_hits: std.atomic.Value(u64) align(64),
-    session_lookup_misses: std.atomic.Value(u64) align(64),
-    session_inserts: std.atomic.Value(u64) align(64),
-    session_evictions: std.atomic.Value(u64) align(64),
-
-    /// P0-ABI-2026-10: 池布局指纹（append-only ABI）。creator 初始化时写入，
-    /// opener 不匹配即拒绝映射——旧版/新版二进制对关键几何常量
-    /// （分片数/环容量/entry 布局）的漂移在此 fail-closed，消灭静默错位。
-    /// 计算见 computeLayoutHash；开源 1.0 正式废弃零 hash 旧池兼容分支，
-    /// opener 必须匹配有效 layout_hash 杜绝跨版本静默错位。
-    layout_hash: u64 align(64),
-    /// P1-ABI-2026-10: alloc_lock 持锁者身份（encodeLockHolder(pid, seq)；
-    /// 锁空闲时为 0）。supervisor 可据此判别持锁进程是否存活，定向救援。
-    alloc_lock_holder: std.atomic.Value(u64) align(64),
-    /// P1-ABI-2026-10: TX 批量预留者 pid（0=无在途批量预留）。生产者 CAS 预留
-    /// N 槽前置本进程 pid，逐槽发布后清零；崩溃留下的“已 claim 未发布”死槽
-    /// 由任意观察到停滞且确认 claimant 已死的进程惰性定稿（见 repairTxBatchClaimant）。
-    tx_batch_claimant: std.atomic.Value(u64) align(64),
-    /// P1-ABI-2026-10 F1: Close 批量预留者 pid（与 tx_batch_claimant 同构）。
-    /// Close 环同为 App 生产 / Daemon 消费，closePushBatch 用与 txPushBatch
-    /// 完全相同的“CAS 批量预留 → 逐槽发布”模式；若生产者进程在预留中途死亡，
-    /// Daemon 消费端会永久冻结（见 repairCloseBatchClaimant）。独立 cache line
-    /// 避免与 TX claimant 伪共享（FIN 洪峰下 close 批量预留较频繁）。
-    close_batch_claimant: std.atomic.Value(u64) align(64),
-    /// 显式尾部对齐垫：头部固定 64 字节倍数，后续 append-only 字段从整行开始
-    _hdr_pad: [56]u8 = [_]u8{0} ** 56,
-};
-
-pub const LIFECYCLE_RING_CAPACITY: u32 = contract.defaults.lifecycle_ring_capacity;
-
-pub const ShmCloseSlot = extern struct {
-    sequence: std.atomic.Value(u64) align(64),
-    conn_id: u64,
-    _pad: [56]u8 = [_]u8{0} ** 56,
-};
-
-pub const MAX_AF_XDP_QUEUES: usize = contract.defaults.max_af_xdp_queues;
-pub const MAX_LEND_STACK_PER_QUEUE: usize = contract.defaults.max_lend_stack_per_queue;
-
-pub const LendQueueGeometry = extern struct {
-    chunk_base: u64,
-    chunk_count: u32,
-    /// Phase 8 / Task 12.3: 借出池空闲块计数（原 _pad 复用，extern 布局不变）。
-    /// acquire 成功 fetchSub、return 成功 fetchAdd——app/daemon 双端通过同一
-    /// 共享 header 字段原子操作，天然无漂移。Lend Arbiter 采样此值做水位判定。
-    free_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
-    free_head: std.atomic.Value(u64),
-    epoch: std.atomic.Value(u64) = std.atomic.Value(u64).init(1),
-    duplicate_returns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    cross_gen_returns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    unknown_queue_returns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    out_of_bounds_chunks: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    late_cq_completions: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    cycles_detected: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-};
-
-/// P1-PERF 2026-09-08: 双端 need_wakeup 标志位。
-pub const SHM_FLAG_APP_SLEEPING: u32 = 1 << 0;
-pub const SHM_FLAG_DAEMON_SLEEPING: u32 = 1 << 1;
+pub const ShmSlot = __shm_pool_types.ShmSlot;
+pub const MAX_SHM_SHARDS = __shm_pool_types.MAX_SHM_SHARDS;
+pub const ShmSubRing = __shm_pool_types.ShmSubRing;
+pub const UdpDescFlags = __shm_pool_types.UdpDescFlags;
+pub const ShmUdpDesc = __shm_pool_types.ShmUdpDesc;
+pub const ShmUdpSubRing = __shm_pool_types.ShmUdpSubRing;
+pub const DEFAULT_UDP_SUB_RING_CAPACITY = __shm_pool_types.DEFAULT_UDP_SUB_RING_CAPACITY;
+pub const POOL_MAGIC = __shm_pool_types.POOL_MAGIC;
+pub const HEADER_VERSION = __shm_pool_types.HEADER_VERSION;
+pub const ShmPoolHeader = __shm_pool_types.ShmPoolHeader;
+pub const LIFECYCLE_RING_CAPACITY = __shm_pool_types.LIFECYCLE_RING_CAPACITY;
+pub const ShmCloseSlot = __shm_pool_types.ShmCloseSlot;
+pub const MAX_AF_XDP_QUEUES = __shm_pool_types.MAX_AF_XDP_QUEUES;
+pub const MAX_LEND_STACK_PER_QUEUE = __shm_pool_types.MAX_LEND_STACK_PER_QUEUE;
+pub const LendQueueGeometry = __shm_pool_types.LendQueueGeometry;
+pub const SHM_FLAG_APP_SLEEPING = __shm_pool_types.SHM_FLAG_APP_SLEEPING;
+pub const SHM_FLAG_DAEMON_SLEEPING = __shm_pool_types.SHM_FLAG_DAEMON_SLEEPING;
 
 /// P1-ABI-2026-10: alloc_lock 持锁者身份编码：高 32 位 pid（bitcast），低 32 位
 /// 为 creator 启动魔数（当前恒 0；保留供后续救援协议扩展）。0 = 无主/空闲。
@@ -258,116 +83,15 @@ pub inline fn decodeLockHolderPid(holder: u64) ?i32 {
     return @bitCast(hi);
 }
 
-/// 进程存活探测（kill(pid,0)）：ESRCH=已死；EPERM 及其它=存活（保守）。
-/// pid<=0 视为无主。注意 PID 复用窗口内会保守判存活（不损坏数据，
-/// 极端场景需 supervisor 人工 breakStuck* 兜底）。
-pub fn processIsAlive(pid: i32) bool {
-    if (pid <= 0) return false;
-    // 绕过 SIG 枚举（signal 0 无对应成员）：直发 SYS_kill，等价 kill(pid, 0)。
-    const rc = std.os.linux.syscall2(.kill, @as(usize, @bitCast(@as(isize, pid))), 0);
-    const errno = std.os.linux.errno(rc);
-    return switch (errno) {
-        .SUCCESS, .PERM => true,
-        .SRCH => false,
-        else => true,
-    };
-}
+pub const POOL_LAYOUT_VERSION = __shm_pool_types.POOL_LAYOUT_VERSION;
+const hashFold = __shm_pool_layout.hashFold;
+pub const computeLayoutHash = __shm_pool_layout.computeLayoutHash;
+pub const processIsAlive = __shm_pool_layout.processIsAlive;
 
-/// P0-ABI-2026-10: 池布局指纹（FNV-1a 64）。
-/// 折叠所有跨进程几何常量与关键类型布局；任何影响共享内存布局的
-/// 改动（含刻意 bump）必须同步 bump POOL_LAYOUT_VERSION。
-/// creator 写入 header.layout_hash；opener 拒绝任何不匹配值（含已废弃的零 hash）。
-// Version 3 adds per-borrow generation protection against stale descriptor returns.
-pub const POOL_LAYOUT_VERSION: u64 = contract.pool_layout_version;
-
-fn hashFold(acc: *u64, val: u64) void {
-    acc.* ^= val;
-    acc.* *%= 0x100000001b3;
-}
-
-pub fn computeLayoutHash() u64 {
-    var h: u64 = 0xcbf29ce484222325;
-    hashFold(&h, POOL_LAYOUT_VERSION);
-    hashFold(&h, @as(u64, @intCast(MAX_SHM_SHARDS)));
-    hashFold(&h, @as(u64, @intCast(MAX_AF_XDP_QUEUES)));
-    hashFold(&h, @as(u64, @intCast(MAX_LEND_STACK_PER_QUEUE)));
-    hashFold(&h, @as(u64, LIFECYCLE_RING_CAPACITY));
-    hashFold(&h, @as(u64, DEFAULT_UDP_SUB_RING_CAPACITY));
-    hashFold(&h, @as(u64, @intCast(@sizeOf(ShmPoolHeader))));
-    hashFold(&h, @as(u64, @intCast(@alignOf(ShmPoolHeader))));
-    const layout_types = comptime [_]type{
-        ShmPoolHeader,
-        ShmSlot,
-        ShmSubRing,
-        ShmUdpDesc,
-        ShmDescriptor,
-        ShmCloseSlot,
-        LendQueueGeometry,
-        shm_control.AppControlShm,
-        shm_control.AppAcceptEntry,
-        shm_control.AppCloseEntry,
-    };
-    inline for (layout_types) |T| {
-        hashFold(&h, @as(u64, @intCast(@sizeOf(T))));
-        hashFold(&h, @as(u64, @intCast(@alignOf(T))));
-        // F4: 折叠全部字段偏移（而非抽样），任何字段增删/重排/对齐变化都会改变指纹；
-        // ShmDescriptor 即 ipc.ShmDescriptor（见文件顶 alias），不再重复列入。
-        inline for (std.meta.fields(T)) |field| {
-            hashFold(&h, @as(u64, @intCast(@offsetOf(T, field.name))));
-        }
-    }
-    return h;
-}
-
-/// Phase 8 / Task 12.2: Lend Arbiter 发布的 TX 模式（ShmPoolHeader.lend_tx_mode 值域）。
-/// copy = SHM 拷贝通道（保守默认）；zero_copy = UMEM lend 直写通道。
-/// `_` 非穷举：旧版本值不 panic，读侧按语义兼容处理。
-pub const LendTxMode = enum(u8) {
-    copy = 0,
-    zero_copy = 1,
-    _,
-};
-
-pub const SlabClass = enum(u8) {
-    slab_512b = 0,
-    slab_2kb = 1,
-    slab_8kb = 2,
-    slab_64kb = 3,
-
-    pub fn bufferSize(self: SlabClass) u32 {
-        return switch (self) {
-            .slab_512b => 512,
-            .slab_2kb => 2048,
-            .slab_8kb => 8192,
-            .slab_64kb => 65536,
-        };
-    }
-
-    pub fn fromSize(size: usize) SlabClass {
-        if (size <= 512) return .slab_512b;
-        if (size <= 2048) return .slab_2kb;
-        if (size <= 8192) return .slab_8kb;
-        return .slab_64kb;
-    }
-};
-
-pub const WatermarkLevel = enum(u8) {
-    normal = 0,
-    warning = 1,
-    critical = 2,
-
-    pub fn isBackpressure(self: WatermarkLevel) bool {
-        return self != .normal;
-    }
-};
-
-pub const ShmPoolStats = struct {
-    total_buffers: u32,
-    free_buffers: u32,
-    used_buffers: u32,
-    usage_ratio: f32,
-    watermark: WatermarkLevel,
-};
+pub const LendTxMode = __shm_pool_types.LendTxMode;
+pub const SlabClass = __shm_pool_types.SlabClass;
+pub const WatermarkLevel = __shm_pool_types.WatermarkLevel;
+pub const ShmPoolStats = __shm_pool_types.ShmPoolStats;
 
 /// 共享内存池管理器实例
 pub const ShmPool = struct {
@@ -456,164 +180,16 @@ pub const ShmPool = struct {
         }
     };
 
-    /// F3: 共享大页池各区（region）绝对偏移的单一权威源。
-    /// 此前该布局推算被手工复刻三处（ABI size 公式、ABI createOrOpen 偏移走位、
-    /// zlcore ipc_client），任一 region 增删/重排都可能与另两处静默漂移。
-    /// 现由本函数唯一确定：creator/consumer 均调用它，字段顺序与对齐规则集中一处。
-    /// 区域顺序（均 64 字节对齐）：header, rx, tx, ref_counts, free_stack, lend_stack,
-    ///   close_ring, udp_rx_ring, buffers, control_shm。
-    pub const PoolRegionOffsets = struct {
-        rx_ring: usize,
-        tx_ring: usize,
-        ref_counts: usize,
-        free_stack: usize,
-        lend_stack: usize,
-        close_ring: usize,
-        udp_rx_ring: usize,
-        buffers: usize,
-        control_shm: usize,
-        max_lend_entries: u32,
-        /// 2MB 大页对齐后的最终映射字节数（等于 calculateRequiredSizeWithControlCapacity）。
-        total_size: usize,
-    };
-
-    pub const PoolValidationError = error{
-        InvalidMagic,
-        InvalidVersion,
-        LayoutMismatch,
-        SizeMismatch,
-        ParamMismatch,
-        RingParamMismatch,
-        InvalidRingCapacity,
-        InvalidBufferParams,
-        ShmTooSmall,
-        InvalidAlignment,
-        InvalidControlHeader,
-        Overflow,
-    };
-
-    /// 兼容旧的无错误返回接口：仅供已知合法的几何使用，不接受未校验的映射字段。
-    /// 新建/打开池及外部映射校验必须使用 checked 接口，错误不能转为 panic。
-    pub fn poolRegionOffsets(buffer_count: u32, buffer_size: u32, ring_capacity: u32, control_capacity: u32) PoolRegionOffsets {
-        return checkedPoolRegionOffsets(buffer_count, buffer_size, ring_capacity, control_capacity) catch @panic("invalid shared pool geometry");
-    }
-
-    /// 校验几何参数并计算区域偏移；非法容量或算术溢出返回明确错误。
-    pub fn checkedPoolRegionOffsets(buffer_count: u32, buffer_size: u32, ring_capacity: u32, control_capacity: u32) PoolValidationError!PoolRegionOffsets {
-        return checkedPoolRegionOffsetsWithHeaderSize(buffer_count, buffer_size, ring_capacity, control_capacity, @sizeOf(ShmPoolHeader));
-    }
-
-    fn checkedAlignForward(value: usize, alignment: usize) PoolValidationError!usize {
-        return (try std.math.add(usize, value, alignment - 1)) & ~(alignment - 1);
-    }
-
-    /// 所有区域从已对齐偏移开始；乘法、累加及尾部对齐均检查溢出。
-    fn appendPoolRegion(off: *usize, entry_size: usize, count: usize) PoolValidationError!usize {
-        const start = off.*;
-        const size = try std.math.mul(usize, entry_size, count);
-        off.* = try checkedAlignForward(try std.math.add(usize, start, size), 64);
-        return start;
-    }
-
-    fn checkedPoolRegionOffsetsWithHeaderSize(buffer_count: u32, buffer_size: u32, ring_capacity: u32, control_capacity: u32, header_size: usize) PoolValidationError!PoolRegionOffsets {
-        if (buffer_count < 2 or buffer_size == 0) return error.InvalidBufferParams;
-        if (ring_capacity < MAX_SHM_SHARDS or (ring_capacity & (ring_capacity - 1)) != 0) return error.InvalidRingCapacity;
-        if (control_capacity == 0 or (control_capacity & (control_capacity - 1)) != 0) return error.InvalidRingCapacity;
-
-        const max_lend_entries = @max(buffer_count, try std.math.mul(u32, MAX_AF_XDP_QUEUES, MAX_LEND_STACK_PER_QUEUE));
-        var off = try checkedAlignForward(header_size, 64);
-        const rx_ring = try appendPoolRegion(&off, @sizeOf(ShmSlot), ring_capacity);
-        const tx_ring = try appendPoolRegion(&off, @sizeOf(ShmSlot), ring_capacity);
-        const ref_counts = try appendPoolRegion(&off, @sizeOf(std.atomic.Value(u32)), buffer_count);
-        const free_stack = try appendPoolRegion(&off, @sizeOf(u32), buffer_count);
-        const lend_stack = try appendPoolRegion(&off, @sizeOf(u64), max_lend_entries);
-        const close_ring = try appendPoolRegion(&off, @sizeOf(ShmCloseSlot), LIFECYCLE_RING_CAPACITY);
-        const udp_count = try std.math.mul(usize, DEFAULT_UDP_SUB_RING_CAPACITY, MAX_SHM_SHARDS);
-        const udp_rx_ring = try appendPoolRegion(&off, @sizeOf(ShmUdpDesc), udp_count);
-        const buffers = try appendPoolRegion(&off, buffer_size, buffer_count);
-        const control_shm = off;
-        // 控制区沿用 AppControlShm 的固定头与 entry 布局，但不能调用未检查溢出的 size 接口。
-        const control_accept_size = try std.math.mul(usize, control_capacity, @sizeOf(shm_control.AppAcceptEntry));
-        const control_close_size = try std.math.mul(usize, control_capacity, @sizeOf(shm_control.AppCloseEntry));
-        const control_accept_end = try std.math.add(usize, shm_control.AppControlShm.ACCEPT_PAD_HEADER_SIZE, control_accept_size);
-        const control_size = try checkedAlignForward(try std.math.add(usize, control_accept_end, control_close_size), 64);
-        off = try std.math.add(usize, off, control_size);
-        return .{
-            .rx_ring = rx_ring,
-            .tx_ring = tx_ring,
-            .ref_counts = ref_counts,
-            .free_stack = free_stack,
-            .lend_stack = lend_stack,
-            .close_ring = close_ring,
-            .udp_rx_ring = udp_rx_ring,
-            .buffers = buffers,
-            .control_shm = control_shm,
-            .max_lend_entries = max_lend_entries,
-            .total_size = try checkedAlignForward(off, 2 * 1024 * 1024), // 2MB 大页对齐
-        };
-    }
-
-    fn validateControlParams(control_capacity: u32, control_version: u32) PoolValidationError!void {
-        if (control_version != shm_control.SHM_ABI_VERSION_1 and control_version != shm_control.SHM_ABI_VERSION_2) return error.InvalidControlHeader;
-        // A zero mask invokes the legacy default-mask fallback, so a
-        // single-entry control ring cannot safely be created or opened.
-        if (control_capacity == 1) return error.InvalidControlHeader;
-        // v1 的 getCloseEntries 使用静态偏移，容量必须保持默认值。
-        if (control_version == shm_control.SHM_ABI_VERSION_1 and control_capacity != shm_control.AppControlShm.RING_CAPACITY) return error.InvalidControlHeader;
-    }
-
-    /// 只读校验映射的不可变几何快照，先验证范围再读取控制元数据。
-    /// 要求对端遵守发布后几何不变的约定，不防御恶意对端并发改写；失败不写头、不记录 log.err。
-    pub fn validateMappedPool(mapping: []u8, control_capacity: u32, control_version: u32) PoolValidationError!PoolRegionOffsets {
-        if (mapping.len < @sizeOf(ShmPoolHeader)) return error.ShmTooSmall;
-        if (@intFromPtr(mapping.ptr) % @alignOf(ShmPoolHeader) != 0) return error.InvalidAlignment;
-        const header: *const ShmPoolHeader = @ptrCast(@alignCast(mapping.ptr));
-        if (header.magic != POOL_MAGIC) return error.InvalidMagic;
-        if (header.version != 1) return error.InvalidVersion;
-        if (header.layout_hash == 0 or header.layout_hash != comptime computeLayoutHash()) return error.LayoutMismatch;
-        if (header.pool_size != mapping.len) return error.SizeMismatch;
-
-        const buffer_count = header.buffer_count;
-        const buffer_size = header.buffer_size;
-        const ring_capacity = header.ring_capacity;
-        const reg = try checkedPoolRegionOffsets(buffer_count, buffer_size, ring_capacity, control_capacity);
-        if (reg.total_size != mapping.len) return error.SizeMismatch;
-        const sub_capacity = ring_capacity / @as(u32, @intCast(MAX_SHM_SHARDS));
-        if (header.ring_mask != ring_capacity - 1 or
-            header.sub_ring_capacity != sub_capacity or header.sub_ring_mask != sub_capacity - 1 or
-            header.lifecycle_ring_capacity != LIFECYCLE_RING_CAPACITY or header.lifecycle_ring_mask != LIFECYCLE_RING_CAPACITY - 1 or
-            header.udp_sub_ring_capacity != DEFAULT_UDP_SUB_RING_CAPACITY or header.udp_sub_ring_mask != DEFAULT_UDP_SUB_RING_CAPACITY - 1)
-        {
-            return error.RingParamMismatch;
-        }
-
-        try validateControlParams(control_capacity, control_version);
-        // checked 布局已确认完整控制区位于 mapping 内，且偏移保持 64 字节对齐。
-        const control: *const shm_control.AppControlShm = @ptrCast(@alignCast(mapping[reg.control_shm..].ptr));
-        if (control.magic != shm_control.SHM_MAGIC or control.abi_version != control_version or
-            control.ring_capacity != control_capacity or control.ring_mask != control_capacity - 1)
-        {
-            return error.InvalidControlHeader;
-        }
-        if (control_version == shm_control.SHM_ABI_VERSION_2 and
-            (control.capabilities & shm_control.SHM_CAP_DYNAMIC_RING) == 0)
-        {
-            return error.InvalidControlHeader;
-        }
-        return reg;
-    }
-
-    /// 计算大页池所需总大小
-    /// 计算大页池所需总大小 (默认 v1 控制环容量 32768)
-    pub fn calculateRequiredSize(buffer_count: u32, buffer_size: u32, ring_capacity: u32) usize {
-        return calculateRequiredSizeWithControlCapacity(buffer_count, buffer_size, ring_capacity, shm_control.AppControlShm.RING_CAPACITY);
-    }
-
-    /// 计算大页池所需总大小 (支持指定控制环动态容量，如 65536 或 131072)
-    /// F3: 委派至 poolRegionOffsets（单一权威布局源），不再重复手拼各 region 尺寸。
-    pub fn calculateRequiredSizeWithControlCapacity(buffer_count: u32, buffer_size: u32, ring_capacity: u32, control_capacity: u32) usize {
-        return poolRegionOffsets(buffer_count, buffer_size, ring_capacity, control_capacity).total_size;
-    }
+    // 区域几何与映射校验为纯布局计算（无实例状态），已拆分至 shm_pool_layout.zig，
+    // 此处按原有 ShmPool.* 名字与可见性 re-export。
+    pub const PoolRegionOffsets = __shm_pool_layout.PoolRegionOffsets;
+    pub const PoolValidationError = __shm_pool_layout.PoolValidationError;
+    pub const poolRegionOffsets = __shm_pool_layout.poolRegionOffsets;
+    pub const checkedPoolRegionOffsets = __shm_pool_layout.checkedPoolRegionOffsets;
+    pub const validateMappedPool = __shm_pool_layout.validateMappedPool;
+    pub const calculateRequiredSize = __shm_pool_layout.calculateRequiredSize;
+    pub const calculateRequiredSizeWithControlCapacity = __shm_pool_layout.calculateRequiredSizeWithControlCapacity;
+    const validateControlParams = __shm_pool_layout.validateControlParams;
 
     /// 创建或打开共享大页池 (默认 v1 传统容量 32768)
     pub fn createOrOpen(path: []const u8, buffer_count: u32, buffer_size: u32, ring_capacity: u32, is_creator: bool) !Self {
