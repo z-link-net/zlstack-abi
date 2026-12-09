@@ -1,5 +1,5 @@
-// zlstack-abi/src/shm_control.zig
-// 跨进程无锁生命周期控制环 (AppControlShm) ABI 契约定义
+//! 跨进程无锁生命周期控制环（AppControlShm）ABI 契约定义。
+// Accept/Close 控制事件通过共享大页 SPSC 无锁环传递，不依赖 UDS 串行 IPC。
 //
 // 目标：彻底消除 Accept / Close 控制事件对 UDS 串行 IPC 的依赖，
 // 通过共享大页内存 SPSC 无锁环实现数据面直推与应用端批量无锁消费。
@@ -64,29 +64,29 @@ pub const AppControlShm = extern struct {
     /// 字段增删改变化会破坏该值，由下方 comptime 断言集拦截。
     pub const ACCEPT_PAD_HEADER_SIZE: usize = 576;
 
-    // ------------------------------------------------------------------------
+    // ============================================================================
     // Accept SPSC 环控制游标：Worker Shard (单生产者) -> App (单消费者)
-    // ------------------------------------------------------------------------
+    // ============================================================================
     accept_write_index: std.atomic.Value(u64) align(64),
     accept_read_index: std.atomic.Value(u64) align(64),
     accept_drop_count: std.atomic.Value(u64) align(64),
 
-    // ------------------------------------------------------------------------
+    // ============================================================================
     // Close SPSC 环控制游标：App (单生产者) -> Worker Shard (单消费者)
-    // ------------------------------------------------------------------------
+    // ============================================================================
     close_write_index: std.atomic.Value(u64) align(64),
     close_read_index: std.atomic.Value(u64) align(64),
     close_drop_count: std.atomic.Value(u64) align(64),
 
-    // ------------------------------------------------------------------------
+    // ============================================================================
     // 双端状态字与滞后合并通知控制
-    // ------------------------------------------------------------------------
+    // ============================================================================
     app_sleeping_count: std.atomic.Value(u32) align(64),
     daemon_sleeping_flags: std.atomic.Value(u32) align(64),
 
-    // ------------------------------------------------------------------------
+    // ============================================================================
     // ABI 协商与动态容量元数据区 (位于原 reserved 空间，精确保持后续 576B 偏移)
-    // ------------------------------------------------------------------------
+    // ============================================================================
     magic: u32 align(64) = SHM_MAGIC,
     abi_version: u32 = SHM_ABI_VERSION_1,
     capabilities: u64 = 0,
@@ -94,9 +94,9 @@ pub const AppControlShm = extern struct {
     ring_mask: u32 = RING_MASK,
     reserved: [36]u8 = [_]u8{0} ** 36,
 
-    // ------------------------------------------------------------------------
+    // ============================================================================
     // 实体数据槽位连续存储区
-    // ------------------------------------------------------------------------
+    // ============================================================================
     accept_entries: [RING_CAPACITY]AppAcceptEntry align(64),
     close_entries: [RING_CAPACITY]AppCloseEntry align(64),
 
@@ -252,8 +252,8 @@ pub const AppControlShm = extern struct {
         return to_pop;
     }
 
-    /// Pop only the FIFO prefix owned by `listener_id`. Entries for another
-    /// listener stay at the head for its routed accept notification.
+    /// 只弹出属于 `listener_id` 的 FIFO 前缀。另一个监听器的条目会
+    /// 留在队首，等待其被路由的 accept 通知。
     pub fn popAcceptBatchForListener(self: *AppControlShm, listener_id: u64, out: []AppAcceptEntry) usize {
         if (out.len == 0) return 0;
         const mask = self.getRingMask();

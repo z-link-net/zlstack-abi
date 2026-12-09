@@ -1,4 +1,4 @@
-//! zlstack-abi: 统一物理报文描述符单元测试
+//! 统一物理报文描述符单元测试。
 
 const std = @import("std");
 const backend_desc = @import("backend_desc.zig");

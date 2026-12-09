@@ -1,5 +1,5 @@
-// shm_pool_lend.zig — Task 7.2: 从 shm_pool.zig 拆分
-// UMEM chunk 借出/归还/初始化/重置逻辑（P0-TASK15/16, Phase 8 Task 12.3）。
+//! UMEM chunk 借出、归还、初始化与重置逻辑。
+// 自 shm_pool.zig 拆分（Task 7.2；历史任务15/16、Phase 8 Task 12.3）。
 // 通过 re-export pattern 挂回 ShmPool struct。
 
 const std = @import("std");
@@ -14,9 +14,9 @@ const packHead = parent.packHead;
 const unpackHead = parent.unpackHead;
 const LendTxMode = parent.LendTxMode;
 
-// A free node stores its u32 successor in bits 0..31 and its generation in bits 32..55.
-// High bits distinguish a borrowed node (bit 63) and a return in progress (bit 62).
-// Bits 56..61 encode LendChunkState.
+// 空闲节点把 u32 后继存放在 bits 0..31，把 generation 存放在 bits 32..55。
+// 高位用于区分已借出节点（bit 63）与正在归还的节点（bit 62）。
+// bits 56..61 编码 LendChunkState。
 pub const NODE_BORROWED: u64 = 1 << 63;
 pub const NODE_RETURNING: u64 = 1 << 62;
 pub const NODE_IN_FLIGHT: u64 = NODE_BORROWED | NODE_RETURNING;
@@ -158,8 +158,8 @@ pub fn lendAcquireTokenFromQueueWithApp(header: *ShmPoolHeader, stack: []u64, qu
         }
         const next_chunk = @as(u32, @truncate(node));
         const old_gen = unpackNodeGen(node);
-        // Never make an old token valid again. Exhaustion stops this stack
-        // until its owner establishes a new, quiescent pool incarnation.
+        // 绝不让旧 token 再次有效。耗尽后该栈停止服务，
+        // 直到其所有者建立新的静默池 incarnation。
         if (old_gen == NODE_GEN_MASK) return null;
         const new_head = packHead(unpacked.tag +% 1, next_chunk);
         if (q_geom.free_head.cmpxchgWeak(head, new_head, .acq_rel, .monotonic)) |_| {
@@ -321,7 +321,7 @@ pub fn lendCancelTxClaim(self: *ShmPool, queue_id: u32, chunk_idx: u32, generati
     return transitionLendState(self.header, self.lend_stack, queue_id, chunk_idx, generation, .protocol_owned, .app_borrowed, 0, 0);
 }
 
-/// A matching snapshot rejects stale tokens; it is not a transfer barrier.
+/// 匹配的快照会拒绝陈旧 token；它不是传输屏障。
 pub fn lendTokenMatches(header: *const ShmPoolHeader, stack: []const u64, queue_id: u32, chunk_idx: u32, generation: u32) bool {
     if (queue_id >= header.lend_queue_count or queue_id >= MAX_AF_XDP_QUEUES or generation == 0 or generation > NODE_GEN_MASK) return false;
     const geom = &header.lend_queues[queue_id];
@@ -333,15 +333,15 @@ pub fn lendTokenMatches(header: *const ShmPoolHeader, stack: []const u64, queue_
     return unpackNodeState(val) != .free and unpackNodeGen(val) == generation;
 }
 
-/// The stack reserves one u32 value as its empty sentinel and one fixed-size
-/// region per queue; malformed geometry must not cross either boundary.
+/// 栈保留一个 u32 值作为空哨兵，并为每个队列保留一段固定大小的
+/// 区域；非法几何不得越过任一边界。
 pub fn validLendGeometry(base: u64, count: u32) bool {
     return count != 0 and count <= MAX_LEND_STACK_PER_QUEUE and
         base < INVALID_CHUNK_U32 and count <= INVALID_CHUNK_U32 - base;
 }
 
-/// An inconsistent snapshot is evidence of outstanding or damaged ownership.
-/// A consistent snapshot does not prove another mapping is quiescent.
+/// 不一致的快照是在途或损坏所有权的证据。
+/// 一致的快照并不能证明另一个映射处于静默状态。
 pub fn lendFreeStackSnapshotComplete(header: *const ShmPoolHeader, stack: []const u64, queue_id: u32) bool {
     if (queue_id >= header.lend_queue_count or queue_id >= MAX_AF_XDP_QUEUES) return false;
     const queue = &header.lend_queues[queue_id];
@@ -368,7 +368,7 @@ pub fn lendFreeStackSnapshotComplete(header: *const ShmPoolHeader, stack: []cons
     return found == count and queue.free_count.load(.acquire) == count and queue.free_head.load(.acquire) == head;
 }
 
-/// Return a chunk to queue zero.
+/// 把 chunk 归还到队列零。
 pub fn lendReturnChunk(self: *ShmPool, chunk_idx: u64) void {
     self.lendReturnChunkForQueue(0, chunk_idx);
 }

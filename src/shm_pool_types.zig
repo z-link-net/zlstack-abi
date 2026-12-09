@@ -1,6 +1,6 @@
-// shm_pool_types.zig
-// 共享内存池 ABI 类型/常量/枚举（自 shm_pool.zig 原样迁出；字段名/顺序/类型/
-// 对齐/默认值、常量取值与布局哈希折叠顺序均保持不变）。
+//! 共享内存池 ABI 类型、常量与枚举定义。
+// 自 shm_pool.zig 原样迁出；字段名/顺序/类型/对齐/默认值、
+// 常量取值与布局哈希折叠顺序均保持不变。
 
 const std = @import("std");
 const contract = @import("contract_generated.zig");
@@ -53,7 +53,7 @@ comptime {
 pub const ShmUdpSubRing = ShmSubRing;
 pub const DEFAULT_UDP_SUB_RING_CAPACITY: u32 = contract.defaults.udp_sub_ring_capacity;
 
-/// Shared-memory pool magic and header version. Single source: contract manifest.
+/// 共享内存池魔数与头部版本。单一真相源：contract manifest。
 pub const POOL_MAGIC: u32 = contract.magic.shm_pool;
 pub const HEADER_VERSION: u32 = contract.shm_pool_header_version;
 
@@ -80,7 +80,7 @@ pub const ShmPoolHeader = extern struct {
     alloc_lock: std.atomic.Value(bool) align(64),
     free_stack_top: u32,
 
-    /// P1-PERF 2026-09-08: need_wakeup 双端状态字。
+    /// need_wakeup 双端状态字（P1-PERF 2026-09-08）。
     /// 共享内存头中跨进程可见的原子标志，消除高吞吐下每次投递数据都
     /// write(eventfd) 的内核调用：
     ///   - SHM_FLAG_APP_SLEEPING：应用侧 worker 进入 epoll_wait 睡眠前置位
@@ -91,7 +91,7 @@ pub const ShmPoolHeader = extern struct {
     /// 而是直接 import 本类型（zlcore `pub const ShmPoolHeader = zabi.shm_pool.ShmPoolHeader;`），
     /// 故布局唯一真相源即此处，跨仓天然一致，无需手工同步。
     flags: std.atomic.Value(u32) align(64),
-    /// P1-PERF 2026-09-08 (Task4): 睡眠 worker 计数。
+    /// 睡眠 worker 计数（P1-PERF 2026-09-08 (Task4)）。
     /// 多 worker 共享同一个 app SHM pool 时，单个睡眠位会被唤醒的 worker
     /// 清除，导致仍在睡眠的 worker 遗漏 eventfd 唤醒。用计数替代位标志：
     /// 每个 worker 进入阻塞 epoll_wait 前 fetchAdd(1)、醒来后 fetchSub(1)。
@@ -99,7 +99,7 @@ pub const ShmPoolHeader = extern struct {
     /// 都在忙于轮询时才跳过 write(eventfd)，任何 worker 睡眠都严格写唤醒。
     app_sleeping_count: std.atomic.Value(u32) align(64),
 
-    // P0-TASK15 2026-09-09: 直接 UMEM 借出（Direct UMEM Chunk Lending）。
+    // 历史任务15 2026-09-09: 直接 UMEM 借出（Direct UMEM Chunk Lending）。
     // daemon 把一小批 UMEM chunk 借给 app：app 直接写入共享 UMEM 映射，
     // 通过 FLAG_LENT TX 描述符返回，daemon 零拷贝提交到 NIC。
     // 借出块用 Treiber 栈管理（append-only ABI，追加在头部末尾）：
@@ -115,13 +115,13 @@ pub const ShmPoolHeader = extern struct {
     /// UMEM 映射的字节大小（app 校验不越界）
     umem_size: u64 align(64),
 
-    /// P0-TASK16: 多硬件队列独立借出池几何 (Per-Queue UMEM Lend Geometries)
+    /// 多硬件队列独立借出池几何 (Per-Queue UMEM Lend Geometries)（历史任务 16）
     lend_queues: [MAX_AF_XDP_QUEUES]LendQueueGeometry align(64),
     lend_queue_count: u32,
 
-    /// P0-TASK17: 连接关闭无锁环；accept 已统一走 AppControlShm。
-    /// Reserved storage from the removed legacy SHM accept ring. Always 0;
-    /// new connections are delivered exclusively through AppControlShm.
+    /// 连接关闭无锁环；accept 已统一走 AppControlShm（历史任务 17）。
+    /// 已移除的旧 SHM accept 环保留的存储。始终为 0；
+    /// 新连接仅通过 AppControlShm 投递。
     accept_write_index: std.atomic.Value(u64) align(64),
     accept_read_index: std.atomic.Value(u64) align(64),
     close_write_index: std.atomic.Value(u64) align(64),
@@ -129,7 +129,7 @@ pub const ShmPoolHeader = extern struct {
     lifecycle_ring_capacity: u32 align(64),
     lifecycle_ring_mask: u32,
 
-    /// P0-TASK18: Per-Shard RX SPSC Sub-Rings (Daemon Shard i -> App)
+    /// Per-Shard RX SPSC Sub-Rings (Daemon Shard i -> App)（历史任务 18）
     rx_sub_rings: [MAX_SHM_SHARDS]ShmSubRing align(64),
     sub_ring_capacity: u32 align(64),
     sub_ring_mask: u32,
@@ -153,16 +153,16 @@ pub const ShmPoolHeader = extern struct {
     session_inserts: std.atomic.Value(u64) align(64),
     session_evictions: std.atomic.Value(u64) align(64),
 
-    /// P0-ABI-2026-10: 池布局指纹（append-only ABI）。creator 初始化时写入，
+    /// 池布局指纹（append-only ABI）。creator 初始化时写入，（P0-ABI-2026-10）
     /// opener 不匹配即拒绝映射——旧版/新版二进制对关键几何常量
     /// （分片数/环容量/entry 布局）的漂移在此 fail-closed，消灭静默错位。
     /// 计算见 computeLayoutHash；开源 1.0 正式废弃零 hash 旧池兼容分支，
     /// opener 必须匹配有效 layout_hash 杜绝跨版本静默错位。
     layout_hash: u64 align(64),
-    /// P1-ABI-2026-10: alloc_lock 持锁者身份（encodeLockHolder(pid, seq)；
+    /// alloc_lock 持锁者身份（encodeLockHolder(pid, seq)；（P1-ABI-2026-10）
     /// 锁空闲时为 0）。supervisor 可据此判别持锁进程是否存活，定向救援。
     alloc_lock_holder: std.atomic.Value(u64) align(64),
-    /// P1-ABI-2026-10: TX 批量预留者 pid（0=无在途批量预留）。生产者 CAS 预留
+    /// TX 批量预留者 pid（0=无在途批量预留）。生产者 CAS 预留（P1-ABI-2026-10）
     /// N 槽前置本进程 pid，逐槽发布后清零；崩溃留下的“已 claim 未发布”死槽
     /// 由任意观察到停滞且确认 claimant 已死的进程惰性定稿（见 repairTxBatchClaimant）。
     tx_batch_claimant: std.atomic.Value(u64) align(64),
@@ -204,14 +204,14 @@ pub const LendQueueGeometry = extern struct {
     cycles_detected: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
 };
 
-/// P1-PERF 2026-09-08: 双端 need_wakeup 标志位。
+/// 双端 need_wakeup 标志位（P1-PERF 2026-09-08）。
 pub const SHM_FLAG_APP_SLEEPING: u32 = 1 << 0;
 pub const SHM_FLAG_DAEMON_SLEEPING: u32 = 1 << 1;
-/// P0-ABI-2026-10: 池布局指纹（FNV-1a 64）。
+/// 池布局指纹（FNV-1a 64）（P0-ABI-2026-10）。
 /// 折叠所有跨进程几何常量与关键类型布局；任何影响共享内存布局的
 /// 改动（含刻意 bump）必须同步 bump POOL_LAYOUT_VERSION。
 /// creator 写入 header.layout_hash；opener 拒绝任何不匹配值（含已废弃的零 hash）。
-// Version 3 adds per-borrow generation protection against stale descriptor returns.
+// 版本 3 增加按借用生成的保护，防止陈旧描述符归还。
 pub const POOL_LAYOUT_VERSION: u64 = contract.pool_layout_version;
 /// Phase 8 / Task 12.2: Lend Arbiter 发布的 TX 模式（ShmPoolHeader.lend_tx_mode 值域）。
 /// copy = SHM 拷贝通道（保守默认）；zero_copy = UMEM lend 直写通道。

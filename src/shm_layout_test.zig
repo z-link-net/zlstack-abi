@@ -1,7 +1,7 @@
-// Frozen SHM layout baseline. Any intentional change here must bump
-// POOL_LAYOUT_VERSION / control ABI version, update the contract manifest,
-// and ship a migration note. These assertions exist to make accidental
-// layout drift fail in Debug and ReleaseSafe.
+//! 冻结的 SHM 布局基线，用于拦截无意的布局漂移。
+// 任何刻意的变更都必须提升 POOL_LAYOUT_VERSION / 控制 ABI 版本，
+// 同步更新 contract manifest 并附上迁移说明。
+// 这些断言让布局漂移在 Debug 与 ReleaseSafe 下直接失败。
 const std = @import("std");
 const testing = std.testing;
 

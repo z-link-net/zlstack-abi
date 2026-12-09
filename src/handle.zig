@@ -1,10 +1,10 @@
-// zlstack-abi/src/handle.zig
-// zlstack 通用句柄编码（v1 ABI 契约）
+//! zlstack 通用句柄编码（v1 ABI 契约）。
+// 定义 type tag、local index 与 shard index 的 64 位编码规则。
 //
 // 编码规则（必须与 zstack_abi.h 中 zlstack_handle_t 完全一致）：
 //   bit  0-46 : local index (per-shard 句柄表下标, 0 表示 INVALID)
-//   bit 47    : type tag bit (0=conn, 1=listener)
-//   bit 48-63 : shard index (0-65535)
+//   bit 47    ：type tag 位（0=conn，1=listener）
+//   bit 48-63 ：shard index（0-65535）
 //
 // 总宽度 64 bit。v1 范围：local index 最多 2^47 个，shard 最多 65536。
 
@@ -35,8 +35,8 @@ pub const Handle = struct {
     /// 把 (typ, local_id, shard_idx) 编码为 u64
     /// 布局：
     ///   bit  0-46 : (local_id + 1) & INDEX_MASK（+1 留出 0 作为 INVALID 哨兵）
-    ///   bit 47    : type tag (0=conn, 1=listener)
-    ///   bit 48-63 : shard index
+    ///   bit 47    ：type tag（0=conn，1=listener）
+    ///   bit 48-63 ：shard index
     pub fn encode(typ: Type, local_id: u64, shard_idx: u16) u64 {
         const type_bit: u64 = if (typ == .listener) (@as(u64, 1) << TYPE_SHIFT) else 0;
         return (@as(u64, shard_idx) << SHARD_SHIFT) | type_bit | ((local_id + 1) & INDEX_MASK);

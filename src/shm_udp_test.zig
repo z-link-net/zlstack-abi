@@ -1,3 +1,4 @@
+//! 共享内存 UDP 描述符与子环单元测试。
 const std = @import("std");
 const testing = std.testing;
 const shm_pool = @import("shm_pool.zig");

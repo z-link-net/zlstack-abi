@@ -1,7 +1,7 @@
-//! UDP ownership-table sidecar infrastructure. The control plane already
-//! negotiates prepare/activate capabilities and can map the sidecar; the main
-//! UDP packet path still does not consume it. Any future use must bind the
-//! mapping to a pool incarnation and define recovery.
+//! UDP 所有权表侧车基础设施（控制面已协商 prepare/activate 能力，主 UDP 路径尚未消费）。
+//! 映射一旦启用，必须绑定到池 incarnation。
+//! 使用方还必须定义完整的恢复流程，避免残留槽位无法回收。
+//! 在所有权模式显式协商前，该侧车仅作为传输基础设施存在。
 const std = @import("std");
 
 const State = enum(u2) { idle = 0, preparing = 1, queued = 2, borrowed = 3 };
@@ -13,7 +13,7 @@ pub const Cell = extern struct {
         return (@as(u64, generation) << 2) | @intFromEnum(state);
     }
 
-    /// Requires exclusive ownership of the corresponding physical pool slot.
+    /// 调用方必须独占拥有对应的物理池槽位。
     pub fn begin(self: *Cell) !u62 {
         var previous = self.word.load(.acquire);
         while (true) {
@@ -32,7 +32,7 @@ pub const Cell = extern struct {
         if (self.word.cmpxchgStrong(bits(generation, from), bits(generation, to), .acq_rel, .acquire) != null) return error.InvalidTransition;
     }
 
-    /// Mark a prepared generation queued before making its descriptor visible.
+    /// 在描述符可见之前，把已预备的 generation 标记为排队状态。
     pub fn publish(self: *Cell, generation: u62) !void {
         try self.move(generation, .preparing, .queued);
     }
@@ -45,25 +45,24 @@ pub const Cell = extern struct {
         try self.move(generation, .queued, .borrowed);
     }
 
-    /// Roll back a claim only while the caller exclusively holds the ring
-    /// drain lock and has not removed the descriptor from that ring.
+    /// 仅当调用方独占持有环的 drain 锁且尚未从该环取出描述符时，才回滚 claim。
     pub fn unclaim(self: *Cell, generation: u62) !void {
         try self.move(generation, .borrowed, .queued);
     }
 
-    /// Ends the borrow before returning the slot to the physical allocator.
-    /// A crash between these steps requires quiescent recovery of the slot.
+    /// 在把槽位归还给物理分配器之前结束借用。
+    /// 若这两步之间崩溃，需要对该槽位进行静默（quiescent）恢复。
     pub fn release(self: *Cell, generation: u62) !void {
         try self.move(generation, .borrowed, .idle);
     }
 
-    // The caller must prove the descriptor was never published in the ring.
+    // 调用方必须证明该描述符从未被发布到环中。
     pub fn cancelUnpublished(self: *Cell, generation: u62) !void {
         try self.move(generation, .queued, .idle);
     }
 
-    /// Reset sidecar state only after an authorized supervisor proves that no
-    /// peer can access the cell. This does not reclaim its physical pool slot.
+    /// 只有在授权监管者证明没有对端能访问该单元后，才能重置侧车状态。
+    /// 该操作不会回收其物理池槽位。
     pub fn recoverQuiescent(self: *Cell) bool {
         const previous = self.word.load(.acquire);
         const state: State = @enumFromInt(@as(u2, @truncate(previous)));
@@ -88,8 +87,8 @@ pub const Cell = extern struct {
     }
 };
 
-/// Encodes a nonzero generation in the existing reserved UDP descriptor
-/// bytes. Only a future explicitly negotiated ownership mode may use it.
+/// 在现有保留的 UDP 描述符字节中编码非零 generation。
+/// 只有将来显式协商的所有权模式才可使用它。
 pub fn setDescriptorGeneration(desc: *@import("shm_pool.zig").ShmUdpDesc, generation: u62) !void {
     if (generation == 0) return error.InvalidGeneration;
     desc.rsvd = @truncate(generation);
@@ -104,8 +103,8 @@ pub fn descriptorGeneration(desc: *const @import("shm_pool.zig").ShmUdpDesc) !u6
     return @intCast(value);
 }
 
-/// Per-record disposition after a transactional publication attempt.
-/// Only caller_owned entries may be returned to the physical allocator.
+/// 一次事务式发布尝试后每条记录的处理结果。
+/// 只有 caller_owned 条目可以归还给物理分配器。
 pub const BatchItemState = enum { caller_owned, published, quarantined, pending };
 pub const BatchPublishResult = struct {
     pushed: usize = 0,
@@ -113,11 +112,11 @@ pub const BatchPublishResult = struct {
     preparation_failed: bool = false,
 };
 
-/// Prepares and publishes at most 16 exclusively owned slots. Already-published
-/// entries remain ring-owned; each uncommitted entry is independently canceled
-/// or quarantined. The caller must handle every returned disposition. Matching
-/// slot counts do not authenticate the mapping; the caller must bind its
-/// incarnation to this exact pool before using this function.
+/// 预备并发布至多 16 个独占拥有的槽位。已发布的条目继续归环所有；
+/// 每个未提交条目都会被独立取消或隔离。
+/// 调用方必须处理每一个返回的处理结果。
+/// 槽位数量一致并不能证明映射可信；
+/// 调用方必须在调用此函数前把自己的 incarnation 绑定到这个确切的池。
 pub fn publishOwnedBatch(pool: *@import("shm_pool.zig").ShmPool, table: Table, shard: usize, descs: []@import("shm_pool.zig").ShmUdpDesc, states: []BatchItemState) !BatchPublishResult {
     if (descs.len > 16 or states.len < descs.len) return error.InvalidBatchSize;
     if (table.cells.len != pool.header.buffer_count) return error.InvalidPoolGeometry;
@@ -189,8 +188,8 @@ pub const MAGIC: u32 = 0x5A554F31; // ZUO1
 pub const VERSION: u32 = 1;
 pub const MAX_ENTRIES: u32 = 65536;
 
-/// Immutable after the magic is published. Each slot has one corresponding
-/// Cell; slot zero is reserved by the existing shared-pool allocator.
+/// magic 发布后即为不可变。每个槽位对应一个 Cell；
+/// 槽位零由现有共享池分配器保留。
 pub const Header = extern struct {
     magic: std.atomic.Value(u32),
     version: u32,
@@ -221,7 +220,7 @@ pub const Table = struct {
         return &self.cells[slot];
     }
 
-    /// Only the creator may call this, before exposing the mapping to readers.
+    /// 只有创建者可在向读者暴露映射之前调用。
     pub fn initialize(mapping: []u8, count: u32, incarnation: [16]u8) !Table {
         const size = try requiredBytes(count);
         if (mapping.len != size) return error.SizeMismatch;
@@ -244,8 +243,8 @@ pub const Table = struct {
         return .{ .header = header, .cells = cells };
     }
 
-    /// Validates immutable metadata before publishing any pointers. The
-    /// caller must keep the mapping and its backing pool alive and immutable.
+    /// 在发布任何指针之前校验不可变元数据。
+    /// 调用方必须保持该映射及其后备池存活且不可变。
     pub fn open(mapping: []u8, count: u32, incarnation: [16]u8) !Table {
         if (mapping.len < @sizeOf(Header)) return error.SizeMismatch;
         if (@intFromPtr(mapping.ptr) % @alignOf(Header) != 0) return error.InvalidAlignment;
@@ -262,9 +261,9 @@ pub const Table = struct {
         return .{ .header = header, .cells = cells_ptr[0..count] };
     }
 
-    /// Resets sidecar states only after all mapping users are quiescent.
-    /// The return value counts state transitions; physical pool slots are not
-    /// reclaimed by this operation and require a separate ownership proof.
+    /// 只有在所有映射使用者都静默后，才重置侧车状态。
+    /// 返回值统计状态迁移次数；本操作不会回收物理池槽位，
+    /// 回收它们需要单独的所有权证明。
     pub fn recoverQuiescentTable(self: Table) usize {
         var count: usize = 0;
         for (self.cells) |*entry| {
@@ -355,9 +354,9 @@ test "udp ownership model: cross-process claim consumes a generation once" {
     try std.testing.expect(std.os.linux.W.IFEXITED(status));
     try std.testing.expectEqual(@as(u8, 0), std.os.linux.W.EXITSTATUS(status));
     try std.testing.expectError(error.InvalidTransition, cell.claim(generation));
-    // The dead child's claim remains borrowed; no blind crash recovery occurs.
+    // 已死亡子进程的 claim 仍保持 borrowed；不会进行盲目崩溃恢复。
     try std.testing.expectError(error.Busy, cell.begin());
-    try cell.release(generation); // fixture-only simulation of an authorized supervisor
+    try cell.release(generation); // 仅为测试夹具模拟：授权监管者执行释放
 }
 
 test "udp ownership model: killed borrower remains unavailable without recovery proof" {
@@ -442,7 +441,7 @@ test "udp ownership model: concurrent processes cannot both claim one descriptor
     }
     try std.testing.expectEqual(@as(usize, 1), wins);
     try std.testing.expectEqual(@as(usize, 1), rejections);
-    try cell.release(generation); // fixture-only; production needs a recovery protocol
+    try cell.release(generation); // 仅测试夹具使用；生产环境需要恢复协议
 }
 
 test "udp ownership: independent mappings share cell transitions" {
@@ -474,34 +473,34 @@ test "udp ownership: quiescent recovery restores borrowed, queued, and preparing
     var cell3 = Cell{};
     var cell4 = Cell{};
 
-    // cell1: preparing
+    // cell1：preparing 状态
     _ = try cell1.begin();
 
-    // cell2: queued
+    // cell2：queued 状态
     const gen2 = try cell2.begin();
     try cell2.publish(gen2);
 
-    // cell3: borrowed
+    // cell3：borrowed 状态
     const gen3 = try cell3.begin();
     try cell3.publish(gen3);
     try cell3.claim(gen3);
 
-    // cell4: idle
+    // cell4：idle 状态
 
     try std.testing.expect(cell1.recoverQuiescent());
     try std.testing.expect(cell2.recoverQuiescent());
     try std.testing.expect(cell3.recoverQuiescent());
     try std.testing.expect(!cell4.recoverQuiescent());
 
-    // All cells can now begin new generations
+    // 现在所有单元都可以开始新的 generation
     _ = try cell1.begin();
     _ = try cell2.begin();
     _ = try cell3.begin();
     _ = try cell4.begin();
 }
 
-/// Owns one sealed shared mapping and its private duplicated descriptor.
-/// This is transport infrastructure only; it is not negotiated by zlstack yet.
+/// 拥有一个密封的共享映射及其私有的复制描述符。
+/// 这只是传输基础设施；zlstack 目前尚未协商使用它。
 pub const Mapping = struct {
     fd: i32,
     memory: []align(std.heap.page_size_min) u8,
@@ -509,8 +508,8 @@ pub const Mapping = struct {
 
     const required_seals = std.os.linux.F.SEAL_SHRINK | std.os.linux.F.SEAL_GROW | std.os.linux.F.SEAL_SEAL;
 
-    /// Creates a new sidecar. The random incarnation must also be conveyed
-    /// over an authenticated control channel before a peer can attach.
+    /// 创建新的侧车。随机 incarnation 还必须通过
+    /// 经过认证的控制通道传递，对端才能挂接。
     pub fn create(count: u32) !Mapping {
         const size = try Table.requiredBytes(count);
         var incarnation: [16]u8 = undefined;
@@ -539,8 +538,8 @@ pub const Mapping = struct {
         return .{ .fd = fd, .memory = memory, .table = table };
     }
 
-    /// Duplicates fd; on either success or failure the caller retains its fd.
-    /// Validating immutable size seals before mmap prevents truncation races.
+    /// 复制 fd；无论成功还是失败，调用方都保留自己的 fd。
+    /// 在 mmap 之前校验不可变的尺寸封印，可避免截断竞争。
     pub fn attach(source_fd: i32, count: u32, incarnation: [16]u8) !Mapping {
         const size = try Table.requiredBytes(count);
         const raw_fd = std.os.linux.fcntl(source_fd, std.os.linux.F.DUPFD_CLOEXEC, 0);
@@ -613,7 +612,7 @@ test "udp ownership: child independently attaches and claims the sealed sidecar"
     if (std.os.linux.errno(child_pid) != .SUCCESS) return error.TestForkFailed;
     if (child_pid == 0) {
         var consumer = Mapping.attach(producer.fd, 4, incarnation) catch std.os.linux.exit_group(10);
-        producer.deinit(); // drop the inherited view; the duplicate remains valid
+        producer.deinit(); // 丢弃继承的视图；复制出来的 fd 仍然有效
         const entry = consumer.table.cell(1) catch std.os.linux.exit_group(11);
         entry.claim(generation) catch std.os.linux.exit_group(12);
         consumer.deinit();
@@ -624,7 +623,7 @@ test "udp ownership: child independently attaches and claims the sealed sidecar"
     try std.testing.expect(std.os.linux.W.IFEXITED(status));
     try std.testing.expectEqual(@as(u8, 0), std.os.linux.W.EXITSTATUS(status));
     try std.testing.expectError(error.InvalidTransition, (try producer.table.cell(1)).claim(generation));
-    // Test-only recovery after waitpid; production needs a full quiescence proof.
+    // 仅在 waitpid 之后用于测试的恢复；生产环境需要完整的静默证明。
     try (try producer.table.cell(1)).release(generation);
 }
 
@@ -645,7 +644,7 @@ test "udp ownership: sidecar survives SCM_RIGHTS transfer to a separate process"
     }
     if (child_pid == 0) {
         _ = std.os.linux.close(sockets[0]);
-        producer.deinit(); // force the child to use the transferred fd
+        producer.deinit(); // 强制子进程使用传输过来的 fd
         var payload: [24]u8 = undefined;
         var iov = [_]std.posix.iovec{.{ .base = &payload, .len = payload.len }};
         var control: [std.mem.alignForward(usize, @sizeOf(std.os.linux.cmsghdr) + @sizeOf(i32), @alignOf(std.os.linux.cmsghdr))]u8 align(@alignOf(std.os.linux.cmsghdr)) = undefined;
@@ -685,7 +684,7 @@ test "udp ownership: sidecar survives SCM_RIGHTS transfer to a separate process"
     try std.testing.expect(std.os.linux.W.IFEXITED(status));
     try std.testing.expectEqual(@as(u8, 0), std.os.linux.W.EXITSTATUS(status));
     try std.testing.expectError(error.InvalidTransition, (try producer.table.cell(1)).claim(generation));
-    try (try producer.table.cell(1)).release(generation); // test-only recovery after child exit
+    try (try producer.table.cell(1)).release(generation); // 子进程退出后仅测试使用的恢复
 }
 
 test "udp ownership: descriptor generation encoding rejects invalid reserved bits" {
@@ -723,7 +722,7 @@ test "udp ownership: real ring partial publication preserves the published prefi
         desc.slot_id = @intCast(i + 1);
         desc.dst_port = 53080;
     }
-    // The ownership mapping must describe the same number of physical slots.
+    // 所有权映射描述的物理槽位数量必须与池一致。
     header.buffer_count = 3;
     try std.testing.expectError(error.InvalidPoolGeometry, publishOwnedBatch(&pool, table, 0, &descs, &states));
     try std.testing.expectEqual(@as(u64, 0), cells[1].word.load(.acquire));
@@ -750,7 +749,7 @@ test "udp ownership: real ring partial publication preserves the published prefi
     try cells[2].release(generations[1]);
     try std.testing.expect(!pool.udpPop(&popped));
 
-    // Failed preparation rolls back only the records already prepared.
+    // 预备失败时只回滚已经预备成功的记录。
     const held = try cells[2].begin();
     const failed = try publishOwnedBatch(&pool, table, 0, &descs, &states);
     try std.testing.expect(failed.preparation_failed);
@@ -759,7 +758,7 @@ test "udp ownership: real ring partial publication preserves the published prefi
     const after_rollback = try cells[1].begin();
     try cells[1].cancelPreparing(after_rollback);
 
-    // Contention publishes nothing and returns all successfully canceled slots.
+    // 竞争时不发布任何内容，并归还所有成功取消的槽位。
     header.udp_rx_sub_rings[0].push_lock.store(true, .release);
     const contended = try publishOwnedBatch(&pool, table, 0, &descs, &states);
     header.udp_rx_sub_rings[0].push_lock.store(false, .release);
@@ -767,7 +766,7 @@ test "udp ownership: real ring partial publication preserves the published prefi
     try std.testing.expectEqual(@as(?shm_pool.ShmPool.PushResult, .lock_contended), contended.ring_status);
     try std.testing.expectEqualSlices(BatchItemState, &.{ .caller_owned, .caller_owned, .caller_owned }, &states);
 
-    // Duplicate slots must never be returned twice to the physical allocator.
+    // 重复的槽位绝不能两次归还给物理分配器。
     descs[1].slot_id = descs[0].slot_id;
     const duplicate = try publishOwnedBatch(&pool, table, 0, &descs, &states);
     try std.testing.expect(duplicate.preparation_failed);

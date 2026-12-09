@@ -1,5 +1,5 @@
-//! zlstack-abi/src/lease.zig
-//! 跨模块租约 (Lease ID) 规范、零拷贝缓冲区切片与租约生命周期跟踪表
+//! 跨模块租约 (Lease ID) 规范与租约生命周期跟踪表。
+//! 覆盖零拷贝缓冲区切片、代次校验与孤儿回收。
 
 const std = @import("std");
 const swallowed = @import("swallowed.zig");
@@ -19,7 +19,7 @@ pub const BufFlags = struct {
 ///   bits 48-63: generation (15 bits + 高位保护) — 槽位每次借出自增，归还时
 ///               校验一致，消灭“晚到的重复归还在槽位复用后误消费新租约”的 ABA
 ///   bits 32-47: worker_id  (16 bits；SDK 端复用为 0xFFFF 未跟踪哨兵)
-///   bits  0-31: slot_index (32 bits)
+///   bits  0-31: slot_index (32 位)
 pub const LeaseId = struct {
     pub const GEN_SHIFT: u6 = 48;
     pub const WORKER_SHIFT: u6 = 32;
@@ -273,8 +273,8 @@ pub const LeaseTracker = struct {
         return true;
     }
 
-    /// Publish an owned TX slot before consuming the lease. A failed publish
-    /// leaves the original generation live for retry or release.
+    /// 在消费租约之前发布一个已拥有的 TX 槽位。发布失败时
+    /// 保留原 generation 供重试或释放。
     pub fn commitTxFor(self: *LeaseTracker, slot_index: u32, conn_id: u64, generation: u16, context: anytype, comptime publish: anytype) !bool {
         if (slot_index >= MAX_LEASES or conn_id == 0) return false;
         const shard = slot_index / SLOTS_PER_SHARD;
@@ -383,19 +383,19 @@ test "lease: LeaseTracker borrow, return and reclaim flow" {
     var tracker = LeaseTracker.init();
     try std.testing.expectEqual(@as(usize, 0), tracker.active_count.load(.monotonic));
 
-    // Borrow 2 slots for PID 1001
+    // 为 PID 1001 借用 2 个槽位
     try std.testing.expectEqual(@as(u16, 1), tracker.markBorrowed(10, 0x1234, 1001, .lent_rx, 1_000_000).?);
     try std.testing.expectEqual(@as(u16, 1), tracker.markBorrowed(20, 0x1234, 1001, .lent_tx, 1_000_000).?);
     try std.testing.expectEqual(@as(usize, 2), tracker.active_count.load(.monotonic));
 
-    // Cannot double borrow
+    // 不能重复借用
     try std.testing.expect(tracker.markBorrowed(10, 0x5678, 1002, .lent_rx, 2_000_000) == null);
 
-    // Return slot 10 normally
+    // 正常归还槽位 10
     try std.testing.expect(tracker.markReturned(10));
     try std.testing.expectEqual(@as(usize, 1), tracker.active_count.load(.monotonic));
 
-    // Crash simulation: PID 1001 dies, reclaim remaining slots
+    // 崩溃模拟：PID 1001 死亡，回收剩余槽位
     var reclaimed: [16]u32 = undefined;
     const count = tracker.reclaimOrphansByPid(1001, &reclaimed);
     try std.testing.expectEqual(@as(usize, 1), count);
@@ -410,18 +410,18 @@ test "lease: LeaseTracker reclaimOrphansByPid halts at buffer capacity without d
     _ = tracker.markBorrowed(3, 0x3, 2000, .lent_rx, 1_000);
     try std.testing.expectEqual(@as(usize, 3), tracker.active_count.load(.monotonic));
 
-    // Reclaim with buffer of size 2 (smaller than total orphaned slots = 3)
+    // 用大小为 2 的缓冲区回收（小于孤儿槽位总数 3）
     var buf: [2]u32 = undefined;
     const batch1 = tracker.reclaimOrphansByPid(2000, &buf);
     try std.testing.expectEqual(@as(usize, 2), batch1);
     try std.testing.expectEqual(@as(usize, 1), tracker.active_count.load(.monotonic));
 
-    // Second batch reclaims the remaining 1 slot
+    // 第二批回收剩余的 1 个槽位
     const batch2 = tracker.reclaimOrphansByPid(2000, &buf);
     try std.testing.expectEqual(@as(usize, 1), batch2);
     try std.testing.expectEqual(@as(usize, 0), tracker.active_count.load(.monotonic));
 
-    // Third batch finds no more orphans
+    // 第三批找不到更多孤儿槽位
     const batch3 = tracker.reclaimOrphansByPid(2000, &buf);
     try std.testing.expectEqual(@as(usize, 0), batch3);
 }
@@ -430,7 +430,7 @@ test "lease: LeaseTracker shard_live skip keeps sparse reclaim/timeout correct" 
     // t9：跨分片稀疏租约下，空片跳过不得漏扫。两个不同分片的租约，
     // 回收其中一个 PID 后另一 PID 仍能被超时扫描完整发现。
     var tracker = LeaseTracker.init();
-    // slot 10 -> shard 0；slot 300 -> shard 1（SLOTS_PER_SHARD=256）。
+    // slot 10 属于 shard 0；slot 300 属于 shard 1（SLOTS_PER_SHARD=256）。
     _ = tracker.markBorrowed(10, 0x1, 111, .lent_rx, 1_000).?;
     _ = tracker.markBorrowed(300, 0x2, 222, .lent_rx, 2_000).?;
     try std.testing.expectEqual(@as(usize, 2), tracker.active_count.load(.monotonic));

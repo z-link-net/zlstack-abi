@@ -1,5 +1,5 @@
-// zlstack-abi/src/event.zig
-// zlstack 事件结构（v1 ABI 契约）
+//! zlstack 事件结构（v1 ABI 契约）。
+// 定义事件类型枚举与固定布局的 C ABI 兼容事件结构。
 //
 // 关键约束：
 //   - extern struct，固定布局，C ABI 兼容
@@ -32,7 +32,7 @@ pub const EventType = enum(c_int) {
 ///   u32 listener_id_lo32 (listener 路由子字段)
 ///   u64 conn_id
 ///   u64 data_len
-///   u64 data (pointer)
+///   u64 data（指针）
 ///   u32 reserved_1[8]  (32 bytes 保留区，未来 append)
 /// 总计 8 + 8 + 8 + 8 + 32 = 64 bytes
 pub const Event = extern struct {

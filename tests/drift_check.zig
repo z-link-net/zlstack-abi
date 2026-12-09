@@ -1,6 +1,5 @@
-// zlstack-abi/tests/drift_check.zig
-// Zig 端 drift check 报告：打印 @sizeOf / @offsetOf
-// 与 tests/drift_check.c 的输出做对比
+//! Zig 端 drift check 报告：打印 @sizeOf / @offsetOf。
+// 与 tests/drift_check.c 的输出做对比。
 
 const std = @import("std");
 const zabi = @import("zlstack_abi");
@@ -37,7 +36,7 @@ pub fn main() !void {
     try stdout.print("offset(Config, close_timeout_ms) = {d} (expected 20)\n", .{@offsetOf(zabi.Config, "close_timeout_ms")});
     try stdout.print("offset(Config, reserved)  = {d} (expected 24)\n", .{@offsetOf(zabi.Config, "reserved")});
 
-    // Handle encoding smoke test
+    // Handle 编码冒烟测试
     const h1 = zabi.Handle.encode(.conn, 0x12345, 0xABCD);
     try stdout.print("Handle.encode(conn, 0x12345, 0xABCD) = 0x{x}\n", .{h1});
     try stdout.print("  decodeType:   {s}\n", .{@tagName(zabi.Handle.decodeType(h1))});

@@ -1,6 +1,6 @@
-// Contract witness: generated manifest values must equal the published ABI.
-// This file deliberately imports the individual modules instead of lib.zig to
-// avoid an import cycle through lib.zig's test aggregator.
+//! 契约见证：生成的 manifest 值必须与发布的 ABI 一致。
+// 本文件刻意直接导入各模块而非 lib.zig，
+// 以避免通过 lib.zig 的测试聚合器产生导入环。
 const std = @import("std");
 const testing = std.testing;
 const contract = @import("contract_generated.zig");

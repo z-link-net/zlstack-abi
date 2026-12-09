@@ -1,4 +1,4 @@
-// zlstack-abi/build.zig
+//! zlstack-abi 构建脚本。
 const std = @import("std");
 
 pub fn build(b: *std.Build) void {
@@ -22,8 +22,8 @@ pub fn build(b: *std.Build) void {
     const lib = b.addLibrary(.{
         .name = "zlstack_abi",
         .linkage = .static,
-        // Metadata is the C provider's root, so its exported functions are
-        // emitted even when no Zig caller references the lib.zig aliases.
+        // Metadata 是 C provider 的根模块，因此即使没有 Zig 调用方
+        // 引用 lib.zig 中的别名，其导出函数也会被生成。
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/metadata.zig"),
             .target = target,
@@ -55,8 +55,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&style_check.step);
     test_step.dependOn(&run_lib_tests.step);
 
-    // Compile an actual C consumer and link the production ABI provider plus a
-    // test-only oracle built directly from the Zig type definitions.
+    // 编译真实的 C 消费方，并链接生产 ABI provider 以及
+    // 直接由 Zig 类型定义构建的测试专用 oracle。
     const oracle = b.addLibrary(.{
         .name = "abi_layout_oracle",
         .linkage = .static,
@@ -127,8 +127,8 @@ pub fn build(b: *std.Build) void {
     const run_drift_zig_tests = b.addRunArtifact(drift_zig_tests);
     test_step.dependOn(&run_drift_zig_tests.step);
 
-    // This command runs a host compiler/linker fixture; do not pretend it
-    // validates the selected foreign target.
+    // 该命令运行宿主编译器/链接器 fixture；不要把它当成
+    // 对所选外部目标平台的验证。
     if (target.query.isNative()) {
         const missing = b.addSystemCommand(&.{ "python3", b.pathFromRoot("tests/check_missing_provider.py"), b.graph.zig_exe });
         missing.addFileArg(b.path("tests/abi_layout_probe.c"));

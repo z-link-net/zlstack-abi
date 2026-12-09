@@ -1,5 +1,5 @@
-// zlstack-abi/src/tls_offload.zig
-// 阶段三：硬件 Inline TLS 卸载与控制面 ABI 契约规范
+//! 硬件 Inline TLS 卸载与控制面 ABI 契约规范。
+// 阶段三：定义 TlsCryptoInfo 布局、密码套件与安全清零约定。
 
 const std = @import("std");
 

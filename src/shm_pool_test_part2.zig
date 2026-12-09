@@ -1,3 +1,4 @@
+//! 共享内存池借出状态机、多队列与 RX 子环单元测试。
 const support = @import("shm_pool_test_support.zig");
 const std = support.std;
 const parent = support.parent;
@@ -111,50 +112,50 @@ test "shm_pool: auditLendQueue accounts for every chunk across transitions and a
     try std.testing.expectEqual(@as(u32, 4), audit.total_accounted);
     try std.testing.expectEqual(@as(u32, 4), audit.chunk_count);
 
-    // Acquire one chunk: becomes app_borrowed
+    // 借出一个 chunk：状态变为 app_borrowed
     const t0 = pool.lendAcquireTokenForQueue(0) orelse return error.ShouldAcquire;
     audit = pool.auditQueue(0) orelse return error.ShouldAudit;
     try std.testing.expectEqual(@as(u32, 3), audit.free);
     try std.testing.expectEqual(@as(u32, 1), audit.app_borrowed);
     try std.testing.expectEqual(@as(u32, 4), audit.total_accounted);
 
-    // Transition app_borrowed -> protocol_owned
+    // 迁移 app_borrowed -> protocol_owned
     try std.testing.expect(pool.transitionChunkState(0, t0.chunk_idx, t0.generation, .app_borrowed, .protocol_owned, 42, 1));
     audit = pool.auditQueue(0) orelse return error.ShouldAudit;
     try std.testing.expectEqual(@as(u32, 1), audit.protocol_owned);
     try std.testing.expectEqual(@as(u32, 0), audit.app_borrowed);
     try std.testing.expectEqual(@as(u32, 4), audit.total_accounted);
 
-    // Invalid transition: from .app_borrowed should fail (it's in protocol_owned)
+    // 非法迁移：从 .app_borrowed 应当失败（当前处于 protocol_owned）
     try std.testing.expect(!pool.transitionChunkState(0, t0.chunk_idx, t0.generation, .app_borrowed, .tx_submitted, 42, 1));
 
-    // Transition protocol_owned -> tx_submitted -> cq_completed
+    // 迁移 protocol_owned -> tx_submitted -> cq_completed
     try std.testing.expect(pool.transitionChunkState(0, t0.chunk_idx, t0.generation, .protocol_owned, .tx_submitted, 42, 1));
     try std.testing.expect(pool.transitionChunkState(0, t0.chunk_idx, t0.generation, .tx_submitted, .cq_completed, 42, 1));
 
-    // Return from in-flight: completes to free
+    // 从在途状态归还：完成并回到 free
     try std.testing.expect(pool.lendReturnInFlightWithGen(0, t0.chunk_idx, t0.generation));
     audit = pool.auditQueue(0) orelse return error.ShouldAudit;
     try std.testing.expectEqual(@as(u32, 4), audit.free);
     try std.testing.expectEqual(@as(u32, 4), audit.total_accounted);
 
-    // Anomaly testing: cross-generation return rejection
+    // 异常测试：跨 generation 归还被拒绝
     try std.testing.expect(!pool.lendReturnChunkForQueueWithGen(0, t0.chunk_idx, t0.generation + 99));
     audit = pool.auditQueue(0) orelse return error.ShouldAudit;
     try std.testing.expect(audit.cross_gen_returns >= 1);
 
-    // Out-of-bounds return rejection
+    // 越界归还被拒绝
     try std.testing.expect(!pool.lendReturnChunkForQueueWithGen(0, 99999, 1));
     audit = pool.auditQueue(0) orelse return error.ShouldAudit;
     try std.testing.expect(audit.out_of_bounds_chunks >= 1);
 
-    // Unknown queue return rejection
+    // 未知队列归还被拒绝
     try std.testing.expect(!pool.lendReturnChunkForQueueWithGen(99, t0.chunk_idx, 1));
     audit = pool.auditQueue(0) orelse return error.ShouldAudit;
     try std.testing.expect(audit.unknown_queue_returns >= 1);
     try std.testing.expectEqual(@as(u32, 4), audit.unique_identities);
 
-    // Free chain count mismatch anomaly detection
+    // 空闲链计数不一致的异常检测
     const saved_head = queue.free_head.load(.acquire);
     queue.free_head.store(parent.packHead(parent.INVALID_CHUNK_U32, 0), .release);
     audit = pool.auditQueue(0) orelse return error.ShouldAudit;
@@ -678,19 +679,19 @@ test "shm_pool: ShmPool rxPushShard and drainRxRingForWorker SPSC sub-rings" {
     var pool = try testPool(16); // 16 capacity -> sub_cap = 4 per shard
     defer deinitTestPool(&pool);
 
-    // Shard 0 pushes 2 items
+    // Shard 0 推入 2 个条目
     try std.testing.expect(pool.rxPushShard(0, testDescriptor(200)));
     try std.testing.expect(pool.rxPushShard(0, testDescriptor(201)));
 
-    // Shard 1 pushes 1 item
+    // Shard 1 推入 1 个条目
     try std.testing.expect(pool.rxPushShard(1, testDescriptor(202)));
 
-    // Shard 3 pushes 1 item
+    // Shard 3 推入 1 个条目
     try std.testing.expect(pool.rxPushShard(3, testDescriptor(203)));
 
     try std.testing.expectEqual(@as(u64, 4), pool.rxRingOccupancy());
 
-    // Worker 0 drains (should prioritize Sub-Ring 0)
+    // Worker 0 排空（应优先 Sub-Ring 0）
     var out_descs: [8]ShmDescriptor = undefined;
     const popped = pool.drainRxRingForWorker(0, &out_descs);
     try std.testing.expectEqual(@as(usize, 4), popped);

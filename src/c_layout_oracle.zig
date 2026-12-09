@@ -1,4 +1,4 @@
-//! Native C-consumer test oracle. Not installed or exported by the ABI library.
+//! 原生 C 使用方测试 oracle；本 ABI 库不安装也不导出它。
 const std = @import("std");
 const ipc = @import("ipc.zig");
 const event = @import("event.zig");

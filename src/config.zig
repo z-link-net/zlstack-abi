@@ -1,5 +1,5 @@
-// zlstack-abi/src/config.zig
-// zlstack 运行时配置（v1 ABI 契约）
+//! zlstack 运行时配置（v1 ABI 契约）。
+// 定义固定布局的 C ABI 兼容配置结构与 append-only 扩展规则。
 //
 // 关键约束：
 //   - extern struct，固定布局
@@ -18,8 +18,8 @@ const testing = std.testing;
 ///   u32 rx_batch_size
 ///   u32 tx_batch_size
 ///   u32 close_timeout_ms
-///   u64 reserved[4]  (32 bytes 保留)
-/// 总计 8 + 8 + 8 + 32 = 56 bytes
+///   u64 reserved[4]  (32 字节保留)
+/// 总计 8 + 8 + 8 + 32 = 56 字节
 pub const Config = extern struct {
     /// 工作线程数
     workers: u16 = 1,
@@ -40,7 +40,7 @@ pub const Config = extern struct {
 };
 
 test "config: Config total size is 56 bytes" {
-    // 2+2+4+4+4+4+4 = 24, then 32 bytes reserved = 56
+    // 2+2+4+4+4+4+4 = 24，再加 32 字节保留 = 56
     // 实际 Zig extern struct 会按 max align 对齐
     // 让我们直接用 @sizeOf 验证（必须 == 56）
     try testing.expectEqual(@as(usize, 56), @sizeOf(Config));

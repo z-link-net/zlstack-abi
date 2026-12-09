@@ -1,3 +1,4 @@
+//! 共享内存池创建、映射、分配与生命周期单元测试。
 const support = @import("shm_pool_test_support.zig");
 const std = support.std;
 const parent = support.parent;
@@ -343,8 +344,8 @@ test "shm_pool: aggregate RX ring capacity covers every shard" {
         try std.testing.expectError(error.InvalidRingCapacity, ShmPool.createOrOpen("/dev/null", 4, 64, capacity, false));
     }
 
-    // Existing per-shard ring coverage exercises push/drain on every shard at
-    // the minimum valid aggregate capacity of four slots.
+    // 既有的分片环覆盖在最小合法总容量四个槽位下，
+    // 逐分片验证 push/drain。
     var pool = try testPool(4);
     defer deinitTestPool(&pool);
     for (0..parent.MAX_SHM_SHARDS) |shard| {
@@ -407,7 +408,7 @@ test "shm_pool: lend stack rejects double-return instead of self-looping" {
     var pool = try testPool(8);
     defer deinitTestPool(&pool);
 
-    // queue 0：base=0 count=4
+    // 队列 0：base=0 count=4
     pool.header.lend_chunk_base = 0;
     pool.header.lend_chunk_count = 4;
     pool.header.lend_queue_count = 1;
@@ -422,7 +423,7 @@ test "shm_pool: lend stack rejects double-return instead of self-looping" {
     while (pool.lendAcquireChunk()) |_| got += 1;
     try std.testing.expectEqual(@as(usize, 4), got); // 未膨胀/未成环
 
-    // per-queue：queue0 base=0 count=4
+    // 每队列：queue0 base=0 count=4
     pool.header.lend_queue_count = 1;
     const q = &pool.header.lend_queues[0];
     q.chunk_base = 0;

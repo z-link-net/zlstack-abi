@@ -1,8 +1,7 @@
-// zlstack-abi/src/net_addr.zig
-// 统一 IPv4/IPv6 双栈网络地址抽象 (C-ABI 兼容)
+//! 统一 IPv4/IPv6 双栈网络地址抽象（C-ABI 兼容）。
+// 规范：RFC 4291 / RFC 3493 / POSIX sockaddr 对齐。
 //
-// 规范：RFC 4291 / RFC 3493 / POSIX sockaddr 对齐
-// 提供统一的 SocketAddr、IPv4-Mapped IPv6 判断与端口/地址转换
+// 提供统一的 SocketAddr、IPv4-Mapped IPv6 判断与端口/地址转换。
 
 const std = @import("std");
 const builtin = @import("builtin");

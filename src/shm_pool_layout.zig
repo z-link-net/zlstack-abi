@@ -1,6 +1,6 @@
-// shm_pool_layout.zig
-// 进程存活探测与池布局指纹（纯布局辅助，自 shm_pool.zig 原样迁出；
-// 布局哈希的折叠项与顺序完全不变）。
+//! 进程存活探测与池布局指纹（纯布局辅助）。
+// 自 shm_pool.zig 原样迁出；
+// 布局哈希的折叠项与顺序完全不变。
 
 const std = @import("std");
 const ipc = @import("ipc.zig");
@@ -174,8 +174,8 @@ fn checkedPoolRegionOffsetsWithHeaderSize(buffer_count: u32, buffer_size: u32, r
 
 pub fn validateControlParams(control_capacity: u32, control_version: u32) PoolValidationError!void {
     if (control_version != shm_control.SHM_ABI_VERSION_1 and control_version != shm_control.SHM_ABI_VERSION_2) return error.InvalidControlHeader;
-    // A zero mask invokes the legacy default-mask fallback, so a
-    // single-entry control ring cannot safely be created or opened.
+    // 零掩码会触发旧版默认掩码回退，因此
+    // 单条目的控制环无法安全创建或打开。
     if (control_capacity == 1) return error.InvalidControlHeader;
     // v1 的 getCloseEntries 使用静态偏移，容量必须保持默认值。
     if (control_version == shm_control.SHM_ABI_VERSION_1 and control_capacity != shm_control.AppControlShm.RING_CAPACITY) return error.InvalidControlHeader;

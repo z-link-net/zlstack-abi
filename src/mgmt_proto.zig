@@ -1,4 +1,4 @@
-//! zlstack-abi: 管理协议二进制报头、元数据与跨模块 ABI 契约
+//! zlstack-abi 管理协议二进制报头、元数据与跨模块 ABI 契约。
 //!
 //! 供 zlstackd 服务端与 zlstack-cli 客户端共享，保证 100% 二进制兼容。
 //!

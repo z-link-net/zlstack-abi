@@ -1,7 +1,8 @@
+//! ABI 元数据模块（P3）：版本号、能力位与运行时入口点。
+// 版本号与能力位由 contract manifest 生成。
 // ============================================================================
-// zlstack-abi/src/metadata.zig
 // ============================================================================
-// P3: ABI Metadata 模块
+// P3：ABI 元数据模块
 //
 // 单一职责：
 //   - 定义 v1 ABI 版本号（与 build.zig.zon 同步）
@@ -31,14 +32,18 @@ pub const version: std.SemanticVersion = .{
 pub const Capability = enum(c_ulonglong) {
     _,
 
-    // === 后端能力（bit 0-7） ===
+    // ============================================================================
+    // 后端能力（bit 0-7）
+    // ============================================================================
     pub const ZERO_COPY: @This() = @enumFromInt(contract.capabilities.abi.zero_copy);
     pub const AF_XDP: @This() = @enumFromInt(contract.capabilities.abi.af_xdp);
     pub const DPDK: @This() = @enumFromInt(contract.capabilities.abi.dpdk);
     pub const TLS: @This() = @enumFromInt(contract.capabilities.abi.tls);
     pub const HTTP3_QUIC: @This() = @enumFromInt(contract.capabilities.abi.http3_quic);
 
-    // === 协议能力（bit 8-15） ===
+    // ============================================================================
+    // 协议能力（bit 8-15）
+    // ============================================================================
     pub const TCP_FAST_OPEN: @This() = @enumFromInt(contract.capabilities.abi.tcp_fast_open);
     pub const TCP_SACK: @This() = @enumFromInt(contract.capabilities.abi.tcp_sack);
     pub const BATCH_SEND: @This() = @enumFromInt(contract.capabilities.abi.batch_send);

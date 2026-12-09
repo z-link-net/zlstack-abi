@@ -1,5 +1,5 @@
-// zlstack-abi/src/shm_control_test.zig
-// 跨进程无锁生命周期控制环单元测试
+//! 跨进程无锁生命周期控制环单元测试。
+// 覆盖 AppAcceptEntry/AppCloseEntry 尺寸与控制环游标行为。
 
 const std = @import("std");
 const testing = std.testing;

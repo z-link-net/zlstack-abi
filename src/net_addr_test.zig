@@ -1,5 +1,5 @@
-// zlstack-abi/src/net_addr_test.zig
-// 测试双栈 SocketAddr、IPv4-Mapped IPv6 映射与格式化
+//! 双栈 SocketAddr、IPv4-Mapped IPv6 映射与格式化的单元测试。
+// 覆盖构造、提取、等价比较与字符串输出。
 
 const std = @import("std");
 const testing = std.testing;
@@ -74,13 +74,13 @@ test "SocketAddr: toIpv6 on unspec preserves family" {
 test "SocketAddr: 字符串格式化打印" {
     var buf: [128]u8 = undefined;
 
-    // IPv4: 127.0.0.1:80
+    // IPv4 地址：127.0.0.1:80
     const ip_127 = std.mem.bytesToValue(u32, &[_]u8{ 127, 0, 0, 1 });
     const v4 = SocketAddr.fromIpv4(ip_127, 80);
     const v4_str = try v4.toString(&buf);
     try testing.expectEqualStrings("127.0.0.1:80", v4_str);
 
-    // IPv6: [0:0:0:0:0:0:0:0]:8443
+    // IPv6 地址：[0:0:0:0:0:0:0:0]:8443
     const v6 = SocketAddr.anyV6(8443);
     const v6_str = try v6.toString(&buf);
     try testing.expectEqualStrings("[0:0:0:0:0:0:0:0]:8443", v6_str);

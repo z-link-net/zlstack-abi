@@ -1,11 +1,11 @@
-// zlstack-abi/src/lib.zig
-// zlstack-abi 公开 API 入口
+//! zlstack-abi 公开 API 入口。
+// 统一重导出 v1 ABI 类型、常量与运行时入口点。
 //
 // 本 crate 是 zlstack 的 v1 ABI 契约。
 // 上游（zlstack, zlstack-sdk, zlcore）必须通过本 crate 共享类型与句柄编码。
 // 下游（C-FFI 用户）通过 include/zstack_abi.h 包含本契约。
 //
-// =========================================================================
+// ============================================================================
 // P1 架构决策 / Architecture Decisions
 //
 // Handle: 唯一真相源是 zabi.Handle（64-bit 编码），下游通过 zabi.Handle 共享。
@@ -22,11 +22,11 @@
 //         （如 ZlstackConfig / AppConfig / ServerConfig）以避免歧义。
 //
 // 符号命名: 运行时 API 的唯一真相源是 provider 实际导出的 `zstack_*` 符号
-//         （embedded: zlstack/src/abi/zstack_exports.zig；client:
+//         （embedded: zlstack/src/abi/zstack_exports.zig；客户端：
 //         zlstack-sdk/src/client.zig）。本仓头文件只声明 zstack_* 前缀；
 //         zlstack_* 门面别名属于 zlstack-sdk/include/zlstack.h 层。
 //         防回归：scripts/ci_gate.sh stage 6（tests/check_provider_matrix.py）。
-// =========================================================================
+// ============================================================================
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -42,7 +42,7 @@ pub const shm_pool = @import("shm_pool.zig");
 pub const backend_desc = @import("backend_desc.zig");
 pub const mgmt_proto = @import("mgmt_proto.zig");
 pub const lease = @import("lease.zig");
-/// Ownership-table infrastructure; no daemon currently negotiates it.
+/// 所有权表基础设施；当前没有 daemon 协商使用它。
 pub const udp_ownership = @import("udp_ownership.zig");
 pub const tls_offload = @import("tls_offload.zig");
 pub const net_addr = @import("net_addr.zig");
@@ -121,11 +121,11 @@ test "lib: lib re-exports all v1 types" {
 // ============================================================================
 
 test "drift: sizeof matches C ABI contract" {
-    // Event: 64 bytes
+    // Event：64 字节
     try std.testing.expectEqual(@as(usize, 64), @sizeOf(Event));
-    // Config: 56 bytes
+    // Config：56 字节
     try std.testing.expectEqual(@as(usize, 56), @sizeOf(Config));
-    // Handle: 8 bytes (uint64_t)
+    // Handle：8 字节 (uint64_t)
     try std.testing.expectEqual(@as(usize, 8), @sizeOf(u64));
 }
 

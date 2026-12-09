@@ -1,5 +1,5 @@
-// shm_pool.zig
-// 基于共享大页内存的高性能零拷贝跨进程数据面内存池与队列系统
+//! 基于共享大页内存的高性能零拷贝跨进程数据面内存池与队列系统。
+//! 负责 Buffer 分配、RX/TX 环、UDP 环与生命周期控制环的共享布局。
 
 const std = @import("std");
 const contract = @import("contract_generated.zig");
@@ -72,7 +72,7 @@ pub const LendQueueGeometry = __shm_pool_types.LendQueueGeometry;
 pub const SHM_FLAG_APP_SLEEPING = __shm_pool_types.SHM_FLAG_APP_SLEEPING;
 pub const SHM_FLAG_DAEMON_SLEEPING = __shm_pool_types.SHM_FLAG_DAEMON_SLEEPING;
 
-/// P1-ABI-2026-10: alloc_lock 持锁者身份编码：高 32 位 pid（bitcast），低 32 位
+/// alloc_lock 持锁者身份编码：高 32 位 pid（bitcast），低 32 位（P1-ABI-2026-10）
 /// 为 creator 启动魔数（当前恒 0；保留供后续救援协议扩展）。0 = 无主/空闲。
 pub inline fn encodeLockHolder(pid: i32) u64 {
     return @as(u64, @bitCast(@as(i64, pid))) << 32;
@@ -107,12 +107,12 @@ pub const ShmPool = struct {
     ref_counts: []std.atomic.Value(u32),
     free_stack: []u32,
     buffers: []u8,
-    /// P0-TASK15: 借出 chunk 空闲栈链（lend_free_head 栈顶，INVALID 表空）。
+    /// 借出 chunk 空闲栈链（lend_free_head 栈顶，INVALID 表空）（历史任务 15）。
     /// 容量 = lend_chunk_count，位于 SHM 头部之后、rx_ring 之前。
     lend_stack: []u64,
-    /// P0-TASK17: 连接关闭无锁环（accept 已统一走 AppControlShm）
+    /// 连接关闭无锁环（accept 已统一走 AppControlShm）（历史任务 17）
     close_ring: []ShmCloseSlot,
-    /// P1: 专属 UDP RX 描述符数组（4 Shards * 16384 槽位）
+    /// 专属 UDP RX 描述符数组（4 Shards * 16384 槽位）（P1）
     udp_rx_ring: []ShmUdpDesc,
     /// 方案 01: 跨进程无锁生命周期控制环 (AppControlShm)
     control_shm: *shm_control.AppControlShm,
@@ -231,7 +231,7 @@ pub const ShmPool = struct {
         return openWithOptions(path, buffer_count, buffer_size, ring_capacity, control_capacity, control_version, is_creator, false, allocator);
     }
 
-    /// Create a new pool without opening or truncating an existing path.
+    /// 创建一个新池，不打开也不截断已存在的路径。
     pub fn createExclusiveWithControlCapacity(
         path: []const u8,
         buffer_count: u32,
@@ -296,8 +296,8 @@ pub const ShmPool = struct {
             }
         }
 
-        // Check the backing object before mmap/header access. A short file can
-        // otherwise SIGBUS when the mapped header or pool layout is touched.
+        // 在 mmap 与访问头部之前检查后备对象。短文件在触碰
+        // 映射头部或池布局时会触发 SIGBUS。
         if (!is_creator) {
             var statx: std.os.linux.Statx = undefined;
             const statx_rc = std.os.linux.statx(fd, "", std.os.linux.AT.EMPTY_PATH, .{ .SIZE = true }, &statx);
@@ -429,8 +429,8 @@ pub const ShmPool = struct {
                 sr.push_lock = std.atomic.Value(bool).init(false);
             }
 
-            // Descriptor index zero is reserved for control frames, so it must
-            // never be allocated as a data buffer.
+            // 描述符索引零预留给控制帧，因此绝不能
+            // 作为数据缓冲区分配。
             header.free_stack_top = buffer_count - 1;
 
             // 初始化 free stack & refcounts
@@ -473,15 +473,15 @@ pub const ShmPool = struct {
         _ = std.os.linux.unlink(path_z.ptr);
     }
 
-    // =========================================================================
+    // ============================================================================
     // 零拷贝 Buffer 分配器 (跨进程互斥自旋锁保护)
-    // =========================================================================
+    // ============================================================================
 
     fn getLock(self: *Self) SpinLock {
         return SpinLock{ .state = &self.header.alloc_lock };
     }
 
-    /// P1-ABI-2026-10: alloc_lock 临界区进出记录/清除持锁者身份（pid）。
+    /// alloc_lock 临界区进出记录/清除持锁者身份（pid）（P1-ABI-2026-10）。
     /// 身份仅作救援判别参考：unlock 先释锁后清身份，窗口内存量值可能是
     /// 上一任持有者，supervisor 仅在 lock 位为 true 时消费它。
     fn allocLockAcquire(self: *Self) void {
@@ -610,9 +610,9 @@ pub const ShmPool = struct {
         return self.buffers[start..end];
     }
 
-    // ==========================================================================
-    // P0-TASK15: UMEM Chunk Lending — moved to shm_pool_lend.zig (Task 7.2)
-    // ==========================================================================
+    // ============================================================================
+    // 历史任务15：UMEM Chunk Lending 已移至 shm_pool_lend.zig（Task 7.2）
+    // ============================================================================
     pub const lendAcquireChunk = __shm_pool_lend.lendAcquireChunk;
     pub const lendAcquireChunkForQueue = __shm_pool_lend.lendAcquireChunkForQueue;
     pub const lendAcquireTokenForQueue = __shm_pool_lend.lendAcquireTokenForQueue;
@@ -642,8 +642,8 @@ pub const ShmPool = struct {
         return __shm_pool_lend.transitionLendState(self.header, self.lend_stack, queue_id, chunk_idx, expected_gen, from, to, app_id, app_gen);
     }
 
-    /// A snapshot only: a client may acquire a lock after this returns.
-    /// This detects observed contention; it does not establish quiescence.
+    /// 仅是一次快照：本函数返回后客户端可能已获取锁。
+    /// 它只能检测观察到的竞争，不能建立静默状态。
     pub fn hasObservedSharedLock(self: *const Self) bool {
         if (self.header.alloc_lock.load(.acquire)) return true;
         for (&self.header.rx_sub_rings) |*sr| {
@@ -718,15 +718,15 @@ pub const ShmPool = struct {
         self.releaseBuffer(buf_idx);
     }
 
-    // =========================================================================
+    // ============================================================================
     // SPMC RX 环操作 (单生产者 Daemon -> 多消费者 App Workers)
-    // =========================================================================
+    // ============================================================================
 
-    /// Daemon-only reservation for the single-producer RX ring.
+    /// 仅供 daemon 使用的单生产者 RX 环预留。
     ///
-    /// A reservation is invisible to consumers until commit publishes its slot.
-    /// Because only the daemon produces RX descriptors, reserving does not need
-    /// to advance the write index or claim the slot with a compare-and-swap.
+    /// 在 commit 发布其槽位之前，预留对消费者不可见。
+    /// 由于只有 daemon 生产 RX 描述符，预留无需
+    /// 推进写索引或用 compare-and-swap 抢占槽位。
     pub const RxReservation = struct {
         pool: *Self,
         committed: bool = false,
@@ -935,9 +935,9 @@ pub const ShmPool = struct {
         return null;
     }
 
-    // =========================================================================
+    // ============================================================================
     // P1: 专属 UDP RX SPSC 环操作 (Daemon -> App Workers)
-    // =========================================================================
+    // ============================================================================
 
     /// 批量写入专属 UDP RX Sub-Ring: 单次持锁写入整批，摊销自旋锁开销
     pub fn udpPushShardBatch(self: *Self, shard_idx: usize, descs: []const ShmUdpDesc) struct { pushed: usize, status: PushResult } {
@@ -1127,9 +1127,9 @@ pub const ShmPool = struct {
         }
     }
 
-    // =========================================================================
+    // ============================================================================
     // MPSC TX 环操作 (多生产者 App Workers -> 单消费者 Daemon)
-    // =========================================================================
+    // ============================================================================
 
     /// TX 环写入（多线程 App Workers 并发写入）
     pub fn txPush(self: *Self, desc: ShmDescriptor) bool {
@@ -1226,7 +1226,7 @@ pub const ShmPool = struct {
         }
     }
 
-    /// P1-ABI-2026-10：崩溃冻结窗口惰性定稿。
+    /// 崩溃冻结窗口惰性定稿（P1-ABI-2026-10）。
     /// 消费端观察到「队列非空但队首槽位未就绪」时调用：若 tx_batch_claimant
     /// 记录的生产者进程已确认死亡，则把 tx_write_index 回退到最后一个连续就绪
     /// 位置（截断未发布的死槽尾），使队列恢复可消费；崩溃者已分配但未发布的
@@ -1384,9 +1384,9 @@ pub const ShmPool = struct {
         }
     }
 
-    // =========================================================================
-    // P0-TASK17: 连接关闭无锁环操作
-    // =========================================================================
+    // ============================================================================
+    // 历史任务17: 连接关闭无锁环操作
+    // ============================================================================
 
     /// Close 环批量推入（App 侧发起批量关闭）
     pub fn closePushBatch(self: *Self, conn_ids: []const u64) usize {

@@ -1,3 +1,4 @@
+//! 共享内存池测试共享的导入与辅助函数。
 pub const std = @import("std");
 pub const parent = @import("shm_pool.zig");
 pub const shm_control = @import("shm_control.zig");

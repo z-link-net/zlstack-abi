@@ -1,4 +1,4 @@
-// swallowed.zig — zlstack-abi 低层等待路径的吞错计数点。
+//! zlstack-abi 低层等待路径的吞错计数点。
 //
 // 规范：禁止裸 `catch {}`。线程让出失败没有返回通道时必须留痕。
 

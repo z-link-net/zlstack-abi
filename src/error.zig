@@ -1,5 +1,5 @@
-// zlstack-abi/src/error.zig
-// zlstack 错误码（v1 ABI 契约）
+//! zlstack 错误码（v1 ABI 契约）。
+// 定义错误码取值与任何扩展必须 append-only 的规则。
 //
 // v1 规则：
 //   - 0 是 SUCCESS
@@ -38,7 +38,7 @@ pub const Error = enum(c_int) {
     CLOSED = contract.errors.CLOSED,
     /// 缓冲区空间不足 (ENOBUFS/EMSGSIZE)
     BUFFER_TOO_SMALL = contract.errors.BUFFER_TOO_SMALL,
-    /// DNS servers have not been configured by the daemon.
+    /// daemon 尚未配置 DNS 服务器。
     DNS_NOT_CONFIGURED = contract.errors.DNS_NOT_CONFIGURED,
     /// 未知错误（兜底）
     UNKNOWN = contract.errors.UNKNOWN,
