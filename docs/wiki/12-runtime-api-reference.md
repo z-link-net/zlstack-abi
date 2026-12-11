@@ -6,9 +6,13 @@
 > 或 client `libzlstack_sdk`，二选一，见 [07 §4](07-integration.md#4-运行时符号由谁提供关键边界)）。
 > Provider 对齐由 `tests/check_provider_matrix.py` 机器校验（[11 §4](11-testing-verification.md#4-check_provider_matrixpy-的判定规则)）。
 
-本页把 34 个导出入口（31 个 `zstack_*` 运行时 + 3 个 `zl_*` 元数据）汇成一张查得到、
+本页把 45 个导出入口（42 个 `zstack_*` 运行时 + 3 个 `zl_*` 元数据）汇成一张查得到、
 抄得对的参考表。返回值除特别说明外，`zlstack_error_t` 即错误码（`0` 成功，
 负数见 [02 §2](02-core-types.md#2-error--统一错误码)）。
+
+> 计数口径：以 `include/zstack_abi.h` 中按行首返回类型声明的原型为准（源码实测）。
+> `zstack_tcp_*`、`zstack_recv`、`zstack_send`、`zstack_poller_*`、`zstack_poll_events`
+> 等 Socket 门面声明位于 zlstack-sdk 的 `include/zlstack.h`，不在本仓头文件内。
 
 ## 0. 前缀语义（先辨符号属于谁）
 
@@ -85,7 +89,18 @@ embedded 的收发路径是 SHM 环本身，不导出本组符号。
 | `uint32_t zstack_set_close_timeout(uint32_t timeout_ms)` | 单线程 | 运行时调整关闭超时 |
 | `uint32_t zstack_set_poll_timeout(int32_t timeout_ms)` | 单线程 | 运行时调整轮询默认超时 |
 
-## 7. 调用骨架（client 模式典型序）
+## 7. 其余运行时入口（11 个 · 2026-12 补齐）
+
+| 分组 | 签名 | 说明 |
+|------|------|------|
+| DNS | `zstack_dns_resolve_start / poll / cancel / close` | 异步解析（启动/取结果/取消/释放） |
+| DNS | `zstack_dns_resolve_aaaa_start / aaaa_poll` | AAAA 版本 |
+| UDP v6 | `zstack_udp_sendto6(handle, dst_ip6, dst_port, data, len)` | 目的地址为 16 字节 IPv6 |
+| UDP v6 | `zstack_udp_recvfrom6(handle, buf, max_len, out_len, out_src_ip6, out_src_port)` | 源地址 16 字节输出 |
+| Lend | `zstack_lend_acquire / zstack_lend_return` | 直接借用/归还 daemon UMEM chunk 直写 TX |
+| 观测 | `zstack_get_socket_stats(zstack_socket_stats_t* out)` | 40 字节快照：`struct_size`/`version`/`tx_partial_writes`/accept 命中层计数；`out=NULL` 返回 `INVALID` |
+
+## 8. 调用骨架（client 模式典型序）
 
 ```c
 #include "zstack_abi.h"
@@ -111,7 +126,7 @@ zstack_engine_destroy();
 > `next_event()` 为示意：真实取事件由 provider 的 completion 环 / SDK 门面完成，
 > 不在本头声明。线程/所有权硬约束见 [01 §7](01-architecture.md#7-线程与生命周期契约摘要)。
 
-## 8. 相关页面
+## 9. 相关页面
 
 - 符号由谁提供、如何链接：[07 消费方集成指南](07-integration.md)
 - provider 对齐门禁：[11 测试与验证指南](11-testing-verification.md)

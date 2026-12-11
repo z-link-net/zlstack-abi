@@ -183,8 +183,8 @@ ABI 层**零反向依赖**是安全基石：
 | 审计规则 | 实现 | 违反后果 |
 |----------|------|----------|
 | `src/` 禁止 `@import("zlstack"\|"zlcore"\|"zlink"\|"zlquic"\|"zlwebserver")` | ci_gate.sh stage 4 | ABI 层无法独立编译裁决 |
-| 头文件自洽编译 | ci_gate.sh stage 5（`-Wall -Wextra -Werror`） | 消费方 C 编译期失败 |
-| provider 符号矩阵 | ci_gate.sh stage 6（`check_provider_matrix.py`） | 运行时符号缺失/冲突 |
+| 头文件自洽编译 | ci_gate.sh stage 6（`-Wall -Wextra -Werror`） | 消费方 C 编译期失败 |
+| provider 符号矩阵 | ci_gate.sh stage 7（`check_provider_matrix.py`） | 运行时符号缺失/冲突 |
 
 ## 8. 安全审查检查清单
 

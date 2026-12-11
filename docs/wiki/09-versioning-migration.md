@@ -18,7 +18,7 @@
 | 版本轴 | 当前位置 | 语义 | 何时 bump |
 |--------|----------|------|-----------|
 | **ABI semver** | `0.1.0`（三处同步：`metadata.zig`、`build.zig.zon`、C 头 `ZLSTACK_ABI_VERSION_*`） | 面向 C/SDK 用户的**符号契约**稳定性 | 见 §2 规则表 |
-| **SHM 池布局版本** | `POOL_LAYOUT_VERSION = 1`（`shm_pool.zig`） | daemon↔app **共享内存二进制布局**兼容性 | 任何影响池布局的字段/常量/对齐改动 |
+| **SHM 池布局版本** | `POOL_LAYOUT_VERSION = 5`（`shm_pool_types.zig`，取自合约 `versions.pool_layout`） | daemon↔app **共享内存二进制布局**兼容性 | 任何影响池布局的字段/常量/对齐改动 |
 | **控制环 ABI 版本** | `SHM_ABI_VERSION_1`（固定 32768）/ `SHM_ABI_VERSION_2`（动态 65536/131072）（`shm_control.zig`） | `AppControlShm` accept/close 环的**容量寻址模式** | 需要动态环容量时按能力位协商，非破坏式 |
 
 > 关键区分：**ABI semver 不变不代表 SHM 布局可随意改**。两个进程即使链接同一
@@ -44,6 +44,11 @@
 - 一旦动了既有字段的顺序/大小或删除 → 必须 MAJOR，且需 daemon、app、SDK 全链路同批发布。
 
 ## 3. SHM 池布局版本与 layout_hash 迁移
+
+当前 `POOL_LAYOUT_VERSION = 5`（合约 `contract/zlstack-contract.json` 的 `versions.pool_layout`，
+`shm_pool_types.zig` 直接取该值）。v1 → v5 期间的布局断点包括：删除池内 accept ring
+（accept 统一迁入 `AppControlShm`）、移除 `LEGACY_HEADER_SIZE = 3712` 旧头部常量。
+因此「pool layout = 1」的旧描述与当前源码不符。
 
 `ShmPoolHeader.layout_hash` 是 FNV-1a 64 位指纹（offset basis `0xcbf29ce484222325`、
 prime `0x100000001b3`），由 `computeLayoutHash()` 折叠：`POOL_LAYOUT_VERSION`、
@@ -98,7 +103,7 @@ AppControlShm  AppAcceptEntry  AppCloseEntry
 - `zlstack_*` 仅保留为 daemon↔zlcore **内部 hooks** 契约符号，不再是用户 API；
   面向用户的门面别名（`zlstack_send` 等）位于 `../zlstack-sdk/include/zlstack.h` 层；
 - 迁移到本版本的 C 用户：把运行时调用改到 `zstack_*`，链接期由
-  `tests/check_provider_matrix.py`（[06 §4 stage 6](06-drift-protection.md#4-l4a本地-fail-closed-门禁scriptsci_gatesh)）
+  `tests/check_provider_matrix.py`（[06 §4 stage 7](06-drift-protection.md#4-l4a本地-fail-closed-门禁scriptsci_gatesh)）
   保证声明与 provider 导出对齐。
 
 ## 6. 迁移操作清单
@@ -109,8 +114,10 @@ AppControlShm  AppAcceptEntry  AppCloseEntry
 - [ ] 字段是否只落在 reserved 区或尾部追加（否则 MAJOR + 全链路同批发布）；
 - [ ] 枚举/错误码/消息类型是否有改值或复用（禁止；只增不改不复用）；
 - [ ] 同步更新：C 头声明与宏 ↔ `c_layout_oracle.zig` 常量表 ↔ comptime 断言 ↔ docstring；
-- [ ] 影响池布局 → `POOL_LAYOUT_VERSION` +1，`./scripts/ci_gate.sh` 六 stage 全绿；
-- [ ] 增删运行时符号 → 更新 provider 后跑 stage 6 provider 矩阵（sibling 需检出到同一父目录）；
+- [ ] 影响池布局 → `POOL_LAYOUT_VERSION` +1，`./scripts/ci_gate.sh` 八 stage 全绿；
+- [ ] 增删运行时符号 → 更新 provider 后跑 stage 7 provider 矩阵（sibling 需检出到同一父目录）；
+- [ ] 改动任何契约常量 → 先改 `contract/zlstack-contract.json`，再跑
+  `python3 tools/contract/generate.py` 刷新 7 个生成产物（含 4 个语言绑定常量文件）；
 - [ ] 跨仓魔数（"ZLST"）若必须改动，需在 `../zlstack`、`../zlcore` 同步（硬编码字面量校验，见
   [04 §0](04-control-plane.md#0-魔数命名空间f7)）；
 - [ ] 发布说明标注 daemon / app / SDK 的版本配对与重建要求；不可依赖所有映射路径自动拒绝混配。

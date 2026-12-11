@@ -1,7 +1,7 @@
 # 11 · 测试与验证指南
 
 > 真相源：[build.zig](../../build.zig)（测试目标与负向夹具）、[tests/](../../tests/)
-> （C 探针与 Python 门禁脚本）、[scripts/ci_gate.sh](../../scripts/ci_gate.sh)（六 stage 门禁）、
+> （C 探针与 Python 门禁脚本）、[scripts/ci_gate.sh](../../scripts/ci_gate.sh)（八 stage 门禁）、
 > [.github/workflows/abi-ci.yml](../../.github/workflows/abi-ci.yml)。
 > 本页把「怎么跑、跑出什么、结果怎么判读」讲清楚，与
 > [06 布局防漂移](06-drift-protection.md)（机制原理）互补。
@@ -17,7 +17,7 @@
 | L3 漂移报告（C 侧） | `tests/drift_check.c` | `zig build test-abi-c` | 打印 size/offset 与 expected 对照 |
 | 负向夹具 ① | `abi_layout_negative`（`-DEXPECT_BAD_LAYOUT`） | `zig build test-abi-c` | **必须**退出码 1（`expectExitCode(1)`） |
 | 负向夹具 ② | `tests/check_missing_provider.py` | `zig build test-abi-c`（仅 native） | `ABI_MISSING_PROVIDER_REJECTED ...` |
-| L4 六 stage 门禁 | `scripts/ci_gate.sh` | `./scripts/ci_gate.sh` | 六 stage 全 PASS |
+| L4 八 stage 门禁 | `scripts/ci_gate.sh` | `./scripts/ci_gate.sh` | 八 stage 全 PASS |
 
 > `zig build test` **依赖** `test-abi-c`（[build.zig](../../build.zig) 末尾
 > `test_step.dependOn(c_probe_step)`），所以跑 `test` 就等价于「Zig 单测 + 全部 C 探针」。
@@ -65,15 +65,17 @@
   - `--strict`：要求两个 provider 都在场，任何未对齐声明都判 `FAIL`。
 - 输出样例：`PASS: 头文件 N 个运行时声明均与 provider 导出对齐（embedded=X, client=Y）`。
 
-## 5. ci_gate.sh 六 stage（与命令一一对应）
+## 5. ci_gate.sh 八 stage（与命令一一对应）
 
 ```bash
-1. git diff --check                                   # 空白/冲突标记
-2. zig build test --summary all                       # 单测 + 全部探针
-3. zig build test-abi-c                               # 独立重复裁决 C 探针
-4. 依赖边界审计（src/ 禁 @import("zlstack"|"zlcore"|...)）
-5. zig cc -std=c11 -Wall -Wextra -Werror -Iinclude -x c -  # 头文件自洽编译
-6. python3 tests/check_provider_matrix.py             # provider 符号矩阵
+1. python3 tools/contract/generate.py --check          # 合约生成物是否与清单一致
+2. git diff --check                                   # 空白/冲突标记
+3. zig build test --summary all                       # 单测 + 全部探针
+4. zig build test-abi-c                               # 独立重复裁决 C 探针
+5. 依赖边界审计（src/ 禁 @import("zlstack"|"zlcore"|...)）
+6. zig cc -std=c11 -Wall -Wextra -Werror -Iinclude -x c -  # 头文件自洽编译
+7. python3 tests/check_provider_matrix.py             # provider 符号矩阵
+8. python3 tools/contract/lint_literals.py            # 禁止在源码里手写合约字面量（须消费 contract_generated / zstack_abi_contract.h）
 ```
 
 任一 stage 失败即整体 FAIL，日志落 `/tmp/zlstack_abi_ci_gate_runs/`。
@@ -109,7 +111,7 @@ A: 正常。独立 checkout 本仓（无 sibling）时矩阵校验降级 SKIP �
 A: oracle 覆盖项变化。若你有意增删了受检常量/结构，需要同步更新 oracle 常量表；
 若无意，说明布局被改动而遗漏同步——应视为漂移警报。
 
-**Q: 头文件自洽编译（stage 5）为何单独跑？**
+**Q: 头文件自洽编译（stage 6）为何单独跑？**
 A: 保证 `zstack_abi.h` 无隐藏依赖、可被纯 C 消费方独立 `#include` 并编译通过
 （`-Wall -Wextra -Werror` 零告警），其内部 `typedef char ..._size_check` 全部成立。
 

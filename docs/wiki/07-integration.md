@@ -65,7 +65,7 @@ cc -std=c11 -Izig-out/include app.c -Lzig-out/lib -l:libzlstack_abi.a -o app
 
 - 只用类型契约（struct/enum/宏）时，`#include "zstack_abi.h"` 即可，**无需链接本库**；
 - 调用 `zl_abi_version/zl_capabilities` 元数据入口时链接 `libzlstack_abi.a`；
-- 头文件自洽（stage 5 保证）：不依赖任何内部头，可独立编译。
+- 头文件自洽（stage 6 保证）：不依赖任何内部头，可独立编译。
 
 Rust / Go / Python ctypes：按头文件中的定长布局生成绑定即可，
 所有跨语言结构均有 `sizeof` 编译期断言兜底（布局一览见
@@ -88,7 +88,7 @@ Rust / Go / Python ctypes：按头文件中的定长布局生成绑定即可，
   `zstack_buf_release_slice(_batch)`、`zstack_alloc_tx_buf`、`zstack_send_commit`）
   仅 client provider 导出；embedded 的收发路径是 SHM 环本身；
 - `zlstack_*` 门面别名在 `../zlstack-sdk/include/zlstack.h` 层，不在本头；
-- 该矩阵由 `tests/check_provider_matrix.py` 机器校验（[06 §4 stage 6](06-drift-protection.md#4-l4a本地-fail-closed-门禁scriptsci_gatesh)）。
+- 该矩阵由 `tests/check_provider_matrix.py` 机器校验（[06 §4 stage 7](06-drift-protection.md#4-l4a本地-fail-closed-门禁scriptsci_gatesh)）。
 
 最小调用骨架（embedded 视角，语义同 client）：
 
@@ -203,7 +203,7 @@ extern "C" {
 
 ```bash
 zig build test        # 全量单测 + drift + C 探针（推荐提交前）
-./scripts/ci_gate.sh  # 六 stage fail-closed 门禁
+./scripts/ci_gate.sh  # 八 stage fail-closed 门禁
 ```
 
 ## 8. 相关页面

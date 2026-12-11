@@ -19,12 +19,12 @@ zlstack-abi 是 Z-Link-Net 用户态网络栈的 **v1 ABI 契约层**：为 `zls
 | 03 | [共享内存契约](wiki/03-shm-contract.md) | SHM 池布局、环、UMEM 借出、生命周期控制环、租约 | `src/shm_pool.zig` 等 |
 | 04 | [控制面协议](wiki/04-control-plane.md) | IPC/UDS 消息协议、管理/遥测协议、魔数命名空间 | `src/ipc.zig`、`src/mgmt_proto.zig` |
 | 05 | [网络地址与硬件卸载](wiki/05-net-tls-offload.md) | 双栈 SocketAddr、PacketDesc、Inline TLS 卸载契约 | `src/net_addr.zig` 等 |
-| 06 | [布局防漂移与 CI 门禁](wiki/06-drift-protection.md) | layout oracle、drift check、ci_gate.sh 六层门禁 | `src/c_layout_oracle.zig`、`tests/` |
+| 06 | [布局防漂移与 CI 门禁](wiki/06-drift-protection.md) | layout oracle、drift check、ci_gate.sh 八层门禁 | `src/c_layout_oracle.zig`、`tests/` |
 | 07 | [消费方集成指南](wiki/07-integration.md) | Zig 模块导入、C 静态库链接、provider 符号供给、Go/Rust FFI | `build.zig`、`include/` |
 | 08 | [术语表与 FAQ](wiki/08-glossary-faq.md) | 术语定义、常见维护问题 | 全部 |
 | 09 | [版本演进与迁移指南](wiki/09-versioning-migration.md) | 三套版本轴、semver 判定、layout_hash/控制环 v1→v2 迁移 | `shm_pool.zig`、C 头 |
 | 10 | [性能与并发约束参考](wiki/10-performance-concurrency.md) | 缓存行隔离、环容量/2 的幂、无锁语义、批量上限 | `shm_pool.zig`、`lease.zig` |
-| 11 | [测试与验证指南](wiki/11-testing-verification.md) | 构建目标、C↔Zig 探针、负向夹具、provider 矩阵、六 stage 门禁、结果判读 | `build.zig`、`tests/`、`scripts/ci_gate.sh` |
+| 11 | [测试与验证指南](wiki/11-testing-verification.md) | 构建目标、C↔Zig 探针、负向夹具、provider 矩阵、八 stage 门禁、结果判读 | `build.zig`、`tests/`、`scripts/ci_gate.sh` |
 | 12 | [运行时 API 参考](wiki/12-runtime-api-reference.md) | 31 个 `zstack_*` 运行时 + 3 个 `zl_*` 元数据逐函数签名/provider/线程模型 | `include/zstack_abi.h` |
 | 13 | [安全加固与密钥保护](wiki/13-security-hardening.md) | F10 密钥清零、崩溃恢复安全、租约 TOCTOU 修复、魔数隔离、依赖边界审计 | `src/tls_offload.zig`、`src/lease.zig` |
 | 14 | [故障排查与运维手册](wiki/14-troubleshooting.md) | 构建编译故障、链接错误排查、SHM 启动失败、运行时故障、崩溃恢复、CI 门禁故障 | 全部 |

@@ -3,9 +3,12 @@
 [![Zig](https://img.shields.io/badge/Zig-0.16.0--dev-orange)](https://ziglang.org/)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
+> 状态：CURRENT（2026-12-11 源码核查）。`src/` 30 个 `.zig`、8,694 行；顶层测试 170 项命名
+> + 1 项匿名（静态声明数）；Wiki 15 页；`POOL_LAYOUT_VERSION = 5`。
+
 📚 完整文档索引见 [docs/INDEX.md](docs/INDEX.md)（Repo Wiki）
 
-**zlstack-abi** 是 Z-Link-Net 高性能用户态网络栈的核心应用二进制接口（Application Binary Interface）与共享内存契约库。它为 `zlstackd` 守护进程、上层应用运行时（`zlwebserver`、`zlquic`）、以及多语言 SDK（C/C++、Go、Rust、Envoy Filter）定义稳定、高效且语言无关的交互契约。
+**zlstack-abi** 是 Z-Link-Net 用户态网络栈的应用二进制接口（Application Binary Interface）与共享内存契约库。它为 `zlstackd` 守护进程、上层应用运行时（`zlwebserver`、`zlquic`）、以及多语言 SDK（C/C++、Go、Rust、Envoy Filter）定义与语言无关的交互契约。
 
 ---
 
@@ -15,7 +18,23 @@
 - **紧凑事件与句柄系统 (Handles & Events)**：64 位编码套接字句柄（区分监听端、连接流、Shard ID 与年代代次），以及高效紧凑的事件收割数据结构。
 - **跨语言 C ABI 支持 (`zstack_abi.h`)**：提供标准 C 头文件，开箱即用支持 C、C++、Rust、Go、Python ctypes 以及各类网络代理扩展。
 - **控制面 UDS 协议 (Management & IPC Proto)**：规范应用向 `zlstackd` 注册、协商 SHM 参数、分配 Shard 与建立连接的 IPC 消息报文格式。
-- **双栈网络元数据 (Dual-Stack Network Address)**：高性能打包的 IPv4 / IPv6 统一地址表示，支持零内存分配网络地址转换。
+- **双栈网络元数据 (Dual-Stack Network Address)**：打包的 IPv4 / IPv6 统一地址表示，支持零内存分配网络地址转换。
+- **合约常量单一真相源**：`contract/zlstack-contract.json` 为权威清单，
+  `tools/contract/generate.py` 生成 `src/contract_generated.zig`、`include/zstack_abi_contract.h`、
+  `contract/generated/contract-tables.md` 以及 zlstack-sdk 下 Python/Node.js/Rust/Go 四个绑定的常量文件；
+  `generate.py --check` 作为 CI 首阶段门禁。
+
+### 当前契约版本
+
+| 版本轴 | 当前值 |
+|--------|--------|
+| ABI semver | `0.1.0` |
+| SHM 池布局 `POOL_LAYOUT_VERSION` | `5`（合约 `versions.pool_layout`） |
+| 管理面协议 `mgmt` | `1` |
+| `AppControlShm` 控制环 | `1`（固定 32768） / `2`（动态 65536、131072） |
+
+accept 已统一迁入 `AppControlShm` 控制环；旧池内 accept ring 与 `LEGACY_HEADER_SIZE = 3712`
+旧头部常量已删除，观测结构中的 `accept_from_shm_ring` 字段保留为 0 以兼容既有读取方。
 
 ---
 
@@ -48,6 +67,11 @@ zig build
 ### 运行单元测试
 ```bash
 zig build test
+```
+
+### CI 门禁
+```bash
+./scripts/ci_gate.sh   # 八 stage：合约生成物校验 → diff → 单测 → C 探针 → 边界审计 → 头文件自洽 → provider 矩阵 → 字面量 lint
 ```
 
 ---

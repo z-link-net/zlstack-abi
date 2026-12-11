@@ -121,8 +121,8 @@ CI 只能裁决「同一次构建」；daemon/app **二进制错配**运行时�
    oracle 表内条目，遗漏新常量即无校验）。
 3. 若改动影响**共享内存布局**：bump `POOL_LAYOUT_VERSION`，并确保 daemon/app
    同批发布（不能依赖所有映射路径通过指纹拒绝混配）。
-4. 若增删运行时 API 符号：更新 provider（zlstack/zlstack-sdk）后跑 stage 6 矩阵。
-5. 本地全绿标准：`./scripts/ci_gate.sh` 六 stage 全 PASS。
+4. 若增删运行时 API 符号：更新 provider（zlstack/zlstack-sdk）后跑 stage 7 矩阵。
+5. 本地全绿标准：`./scripts/ci_gate.sh` 八 stage 全 PASS。
 6. 稳定性等级与版本段判定：见 [lifecycle/abi-lifecycle.md](../lifecycle/abi-lifecycle.md)。
 
 ## 8. 相关页面

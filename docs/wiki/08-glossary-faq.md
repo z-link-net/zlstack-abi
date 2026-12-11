@@ -86,7 +86,7 @@ A: 它们仅由 **client provider**（`libzlstack_sdk`）导出；embedded `libz
 （[11 §4](11-testing-verification.md#4-check_provider_matrixpy-的判定规则)）。
 
 **Q: `#include "zstack_abi.h"` 编译报错 / 缺少类型？**
-A: 头文件是**自洽**的（stage 5 用 `-Wall -Wextra -Werror` 独立编译验证），
+A: 头文件是**自洽**的（stage 6 用 `-Wall -Wextra -Werror` 独立编译验证），
 只需正确 `-I <zig-out/include>`，不依赖任何内部头；若报 `zlstack_..._size_check`
 负数组错误，说明你本地结构定义与头版本错配。
 

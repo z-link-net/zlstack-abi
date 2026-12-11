@@ -237,7 +237,7 @@ embedded 的收发路径是 SHM 环本身。
 
 **修复**：ABI 层必须零反向依赖。移除违规 import，改用本仓定义的类型。
 
-### 6.2 ci_gate.sh stage 5 失败（头文件自洽）
+### 6.2 ci_gate.sh stage 6 失败（头文件自洽）
 
 **症状**：`zig cc -std=c11 -Wall -Wextra -Werror` 编译头文件失败。
 
@@ -247,7 +247,7 @@ embedded 的收发路径是 SHM 环本身。
 3. 检查 `typedef char ..._size_check` 负数组是否因布局变化而触发；
 4. 确认头文件中的所有 `sizeof` 断言与 Zig 端一致。
 
-### 6.3 ci_gate.sh stage 6 失败（provider 矩阵）
+### 6.3 ci_gate.sh stage 7 失败（provider 矩阵）
 
 **症状**：`check_provider_matrix.py` 报 `FAIL`。
 
@@ -302,7 +302,7 @@ embedded 的收发路径是 SHM 环本身。
 | `WOULD_BLOCK` 持续 | eventfd / sleeping flags | 检查唤醒状态字 |
 | `BAD_FD` | 连接是否已关闭 | 处理 closed/reset 事件 |
 | CI stage 4 红 | `@import` 违规 | 移除反向依赖 |
-| CI stage 6 红 | provider 符号缺失 | 更新 provider + 矩阵 |
+| CI stage 7 红 | provider 符号缺失 | 更新 provider + 矩阵 |
 
 ## 9. 相关页面
 

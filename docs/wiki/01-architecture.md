@@ -76,7 +76,7 @@ zlstack-abi 是 Z-Link-Net 生态的 **v1 ABI 契约层**，处于「守护进�
 - ABI 元数据入口（`zl_abi_version` / `zl_capabilities` / `zl_capabilities_set_override`）
   是例外：由本仓静态库 `libzlstack_abi.a` 自身导出（root 为
   [metadata.zig](../../src/metadata.zig)，见 [build.zig](../../build.zig)）。
-- 防回归门禁：`scripts/ci_gate.sh` stage 6 的 provider 符号矩阵检查
+- 防回归门禁：`scripts/ci_gate.sh` stage 7 的 provider 符号矩阵检查
   （[tests/check_provider_matrix.py](../../tests/check_provider_matrix.py)）。
 
 ## 5. ABI 演进规则
