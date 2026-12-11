@@ -18,7 +18,7 @@ zlstack-abi 是 Z-Link-Net 生态的 **v1 ABI 契约层**，处于「守护进�
         └───────────────────────────────────────────┘
               │                    │              │
               ▼                    ▼              ▼
-        zlwebserver / zlquic    zlcore        C/C++/Go/Rust/Envoy
+        zlwebserver（经 zlcore）  zlcore        C/C++/Go/Rust/Envoy
 ```
 
 - **上游**（zlstack、zlstack-sdk、zlcore）必须通过本仓共享类型与句柄编码；

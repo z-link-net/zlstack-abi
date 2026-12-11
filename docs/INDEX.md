@@ -5,8 +5,8 @@
 > 所有布局/常量事实均可在文中链接的源码位置与测试中得到验证。
 
 zlstack-abi 是 Z-Link-Net 用户态网络栈的 **v1 ABI 契约层**：为 `zlstackd` 守护进程、
-上层应用（zlwebserver / zlquic / zlcore）与多语言 SDK（C/C++、Go、Rust、Envoy）
-定义稳定、语言无关的类型布局、共享内存结构与控制面协议。
+门面层 `zlcore`（`zlwebserver` 经它间接使用）与多语言 SDK（C/C++、Go、Rust、Envoy）
+定义稳定、语言无关的类型布局、共享内存结构与控制面协议。`zlquic` 不依赖本仓。
 
 > 🏠 **Wiki 首页**：[Home.md](wiki/Home.md)
 

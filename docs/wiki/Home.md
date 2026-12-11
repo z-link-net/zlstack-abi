@@ -4,8 +4,8 @@
 > + 1 项匿名（静态声明数）；本 Wiki 15 页。测试与探针未在本次核查中运行，仅做静态声明核对。
 
 **zlstack-abi** 是 Z-Link-Net 用户态网络栈的 **v1 ABI 契约层**，
-为 `zlstackd` 守护进程、上层应用运行时（`zlwebserver`/`zlquic`/`zlcore`）
-与多语言 SDK（C/C++、Go、Rust、Envoy Filter）定义与语言无关的交互契约。
+为 `zlstackd` 守护进程、门面层 `zlcore`（`zlwebserver` 经它间接使用）
+与多语言 SDK（C/C++、Go、Rust、Envoy Filter）定义与语言无关的交互契约。`zlquic` 不依赖本仓。
 
 关键事实（2026-12）：
 

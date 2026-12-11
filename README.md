@@ -8,7 +8,7 @@
 
 📚 完整文档索引见 [docs/INDEX.md](docs/INDEX.md)（Repo Wiki）
 
-**zlstack-abi** 是 Z-Link-Net 用户态网络栈的应用二进制接口（Application Binary Interface）与共享内存契约库。它为 `zlstackd` 守护进程、上层应用运行时（`zlwebserver`、`zlquic`）、以及多语言 SDK（C/C++、Go、Rust、Envoy Filter）定义与语言无关的交互契约。
+**zlstack-abi** 是 Z-Link-Net 用户态网络栈的应用二进制接口（Application Binary Interface）与共享内存契约库。它为 `zlstackd` 守护进程、上层应用运行时（`zlwebserver` 经 `zlcore` 间接使用，`zlcore` 直接依赖）、以及多语言 SDK（C/C++、Go、Rust、Envoy Filter）定义与语言无关的交互契约。`zlquic` 不依赖本仓。
 
 ---
 
