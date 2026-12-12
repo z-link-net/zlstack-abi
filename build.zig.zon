@@ -1,0 +1,17 @@
+.{
+    .name = .zlstack_abi,
+    .fingerprint = 0xa9782ddc28918afa,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.16.0",
+
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "include",
+        "tests",
+        "contract",
+        "tools/contract",
+        "tools/workspace",
+    },
+}
