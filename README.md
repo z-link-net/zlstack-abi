@@ -1,81 +1,104 @@
 # zlstack-abi
 
-[![Zig](https://img.shields.io/badge/Zig-0.16.0--dev-orange)](https://ziglang.org/)
-[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
+Z-Link-Net 用户态网络栈的 ABI 与共享内存契约库。定义 C ABI、SHM 布局、句柄 / 事件 / 网络地址类型、UDS IPC 与管理协议报文。
 
-> 状态：CURRENT（2026-12-11 源码核查）。`src/` 30 个 `.zig`、8,694 行；顶层测试 170 项命名
-> + 1 项匿名（静态声明数）；Wiki 15 页；`POOL_LAYOUT_VERSION = 5`。
+使用方：
 
-📚 完整文档索引见 [docs/INDEX.md](docs/INDEX.md)（Repo Wiki）
+- `zlstack` / `zlstackd`
+- `zlcore`（直接依赖）
+- `zlwebserver`（经 `zlcore` 间接使用）
+- `zlstack-sdk` 的 C/C++、Go、Rust、Python、Node.js 绑定与 Envoy filter
 
-**zlstack-abi** 是 Z-Link-Net 用户态网络栈的应用二进制接口（Application Binary Interface）与共享内存契约库。它为 `zlstackd` 守护进程、上层应用运行时（`zlwebserver` 经 `zlcore` 间接使用，`zlcore` 直接依赖）、以及多语言 SDK（C/C++、Go、Rust、Envoy Filter）定义与语言无关的交互契约。`zlquic` 不依赖本仓。
+`zlquic` 不依赖本仓。
 
----
+## 状态
 
-## 🎯 核心能力
+截至 2026-12-12：
 
-- **零拷贝共享内存契约 (SHM Layout & Ring Buffers)**：定义定长槽位 UMEM 缓冲池、SPSC（单生产者单消费者）无锁环形队列与租约生命周期。
-- **紧凑事件与句柄系统 (Handles & Events)**：64 位编码套接字句柄（区分监听端、连接流、Shard ID 与年代代次），以及高效紧凑的事件收割数据结构。
-- **跨语言 C ABI 支持 (`zstack_abi.h`)**：提供标准 C 头文件，开箱即用支持 C、C++、Rust、Go、Python ctypes 以及各类网络代理扩展。
-- **控制面 UDS 协议 (Management & IPC Proto)**：规范应用向 `zlstackd` 注册、协商 SHM 参数、分配 Shard 与建立连接的 IPC 消息报文格式。
-- **双栈网络元数据 (Dual-Stack Network Address)**：打包的 IPv4 / IPv6 统一地址表示，支持零内存分配网络地址转换。
-- **合约常量单一真相源**：`contract/zlstack-contract.json` 为权威清单，
-  `tools/contract/generate.py` 生成 `src/contract_generated.zig`、`include/zstack_abi_contract.h`、
-  `contract/generated/contract-tables.md` 以及 zlstack-sdk 下 Python/Node.js/Rust/Go 四个绑定的常量文件；
-  `generate.py --check` 作为 CI 首阶段门禁。
+- `src/` 下 30 个 `.zig` 文件，共 8,694 行。
+- `zig build test`：Zig 单测 172/172 通过（`src/` 170 个命名 + 1 个匿名，`tests/drift_check.zig` 1 个命名）；同一步骤还编译并运行 C ABI 探针与单仓 `check_style.py`。
+- 文档：`docs/INDEX.md`；`docs/wiki/` 15 页。
 
-### 当前契约版本
+## 契约版本
 
 | 版本轴 | 当前值 |
 |--------|--------|
 | ABI semver | `0.1.0` |
-| SHM 池布局 `POOL_LAYOUT_VERSION` | `5`（合约 `versions.pool_layout`） |
+| SHM 池布局 `POOL_LAYOUT_VERSION` | `5` |
 | 管理面协议 `mgmt` | `1` |
-| `AppControlShm` 控制环 | `1`（固定 32768） / `2`（动态 65536、131072） |
+| `AppControlShm` 控制环 | `1`（固定 32768）/ `2`（动态；默认 65536，最大 131072） |
+| SHM 池头 | `1` |
+| stats 文件 | `1` |
 
-accept 已统一迁入 `AppControlShm` 控制环；旧池内 accept ring 与 `LEGACY_HEADER_SIZE = 3712`
-旧头部常量已删除，观测结构中的 `accept_from_shm_ring` 字段保留为 0 以兼容既有读取方。
+## 契约内容
 
----
+| 范围 | 实现 |
+|------|------|
+| SHM 池与环 | HugePage 共享池；合约默认值为 65536 个 2048 字节 buffer、ring 容量 65536。RX 按 SPMC 使用，TX 按 MPSC 使用，缓冲区分配由 `alloc_lock` 自旋锁保护 |
+| 控制环 | `AppControlShm` 的 Accept / Close 环为 SPSC 无锁环，使用原子读写游标 |
+| 零拷贝 | 数据通过 `ShmDescriptor` 引用共享 buffer；默认 `LendTxMode.copy`。`LendTxMode.zero_copy` 下使用 4096 字节 UMEM chunk 直写，描述符带 `FLAG_LENT` 时由 daemon 零拷贝提交 |
+| 句柄 | 64 位：bit 0-46 为 local index（0 无效），bit 47 为 conn/listener，bit 48-63 为 shard index |
+| 租约 | 64 位 `LeaseId`：slot index / worker id / generation，generation 用于归还时的 ABA 校验 |
+| 事件 | `Event` 固定 64 字节；`ZlstackBuf` 32 字节 |
+| 网络地址 | `IpAddr` 16 字节、`SocketAddr` 32 字节；构造与转换函数不分配内存 |
+| IPC | UDS 二进制报文：注册应用 / worker、bind / connect / accept / close（含批量）、SHM 与 UMEM 协商、TLS 密钥下发、DNS 配置、UDP 所有权 prepare/activate |
+| 管理协议 | `MgmtHeader` 16 字节；消息类型覆盖套接字快照、worker top、conntrack、mirror、dump 等 |
+| C ABI | `include/zstack_abi.h` 与生成的 `include/zstack_abi_contract.h`；`zig build test-abi-c` 编译 C 探针并链接静态库 |
+| 合约生成 | `contract/zlstack-contract.json` 生成 `src/contract_generated.zig`、`include/zstack_abi_contract.h`、`contract/generated/contract-tables.md`，以及 `zlstack-sdk` 下 Python / Node.js / Rust / Go 的常量文件；`generate.py --check` 校验生成物一致 |
 
-## 📁 目录结构
+## 目录
 
-- `include/`：C/C++ 标准外部头文件
-  - `zstack_abi.h`：核心 C ABI 符号、结构体与枚举定义
-- `src/`：Zig 原生 ABI 实现与单元测试
-  - `lib.zig`：顶层导出入口
-  - `shm_pool.zig` & `shm_control.zig`：共享内存池布局与控制环
-  - `lease.zig`：零拷贝 UMEM 缓冲区块租约（Lease）控制
-  - `handle.zig`：统一连接句柄编解码
-  - `event.zig`：事件类型与分发结构
-  - `mgmt_proto.zig`：UDS 管理面通信协议
-  - `net_addr.zig`：IPv4/IPv6 双栈地址抽象
-  - `error.zig`：统一错误码映射
+```
+include/
+├── zstack_abi.h                 # C ABI 头文件
+└── zstack_abi_contract.h        # generate.py 生成
 
----
+src/
+├── lib.zig                      # 导出入口
+├── contract_generated.zig       # generate.py 生成
+├── handle.zig / event.zig / error.zig / config.zig / metadata.zig
+├── ipc.zig / mgmt_proto.zig
+├── shm_pool.zig / shm_pool_types.zig / shm_pool_layout.zig / shm_pool_lend.zig
+├── shm_control.zig / lease.zig
+├── net_addr.zig / tls_offload.zig / udp_ownership.zig / backend_desc.zig
+├── swallowed.zig / c_layout_oracle.zig
+└── *_test.zig
 
-## 🛠️ 构建与测试
+tests/                           # C 探针、drift_check、provider 矩阵与注册兼容检查
+contract/zlstack-contract.json   # 契约清单
+contract/generated/              # 生成的表格文档
+tools/contract/generate.py       # 契约生成器
+tools/contract/lint_literals.py  # 契约字面量审计
+```
 
-### 环境要求
-- [Zig](https://ziglang.org/) `0.16.0-dev`
+## 构建与测试
 
-### 构建
+要求 Zig `>= 0.16.0`（见 `build.zig.zon` 的 `minimum_zig_version`）。
+
 ```bash
+# 构建静态库与头文件
 zig build
-```
 
-### 运行单元测试
-```bash
+# Zig 单测、drift check、C ABI 探针、style check
 zig build test
+
+# 只运行 C/Zig 布局探针
+zig build test-abi-c
 ```
 
-### CI 门禁
-```bash
-./scripts/ci_gate.sh   # 八 stage：合约生成物校验 → diff → 单测 → C 探针 → 边界审计 → 头文件自洽 → provider 矩阵 → 字面量 lint
-```
+`scripts/ci_gate.sh` 共 8 个阶段：
 
----
+0. `generate.py --check` 校验合约生成物
+1. `git diff --check`
+2. `zig build test`
+3. `zig build test-abi-c`
+4. 依赖边界审计：禁止 `src/` 导入 `zlstack`、`zlcore`、`zlink`、`zlquic`、`zlwebserver`
+5. C 头文件独立编译检查
+6. provider 符号矩阵：对照 `zstack_abi.h` 声明与 `../zlstack`、`../zlstack-sdk` 的导出；sibling 仓库缺失时跳过
+7. 跨仓契约字面量审计
 
-## 📄 许可证
+## 文档与许可
 
-本项目采用 [Apache 2.0 许可证](LICENSE)。
+- 文档索引：[docs/INDEX.md](docs/INDEX.md)
+- Wiki 首页：[docs/wiki/Home.md](docs/wiki/Home.md)
+- 许可证：[Apache 2.0](LICENSE)
