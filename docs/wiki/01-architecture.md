@@ -121,7 +121,7 @@ C 头中的 [Threading Model / Pointer Lifetime / Buffer Ownership / Error Handl
 - 事件 `data` 指针生命周期到下次 poll 为止；长期保存须自行 memcpy。
 - `WOULD_BLOCK` 不是真错误，调用方自行决定 spin/yield/retry；错误码永不自动重试。
 
-完整逐函数说明见 [docs/03_api.md](../03_api.md)。
+完整逐函数说明见 [12 运行时 API 参考](12-runtime-api-reference.md)。
 
 ## 8. 相关页面
 

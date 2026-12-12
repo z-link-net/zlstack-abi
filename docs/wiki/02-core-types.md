@@ -70,7 +70,7 @@ bit 48-63 : shard index —— 0-65535
 32    reserved[8] (u32)     32 B 保留区，未来 append 用
 ```
 
-`EventType`（Zig 端 lower_case，C 端 `ZLSTACK_EVENT_*` UPPER_CASE，数值同契约）：
+`EventType`（Zig 端 lower_case，C 端 `ZLSTACK_EVENT_*` UPPER_CASE，数值同契约；C typedef 为 `zlstack_event_type_t`，见 `include/zstack_abi.h`）：
 
 | 值 | 名称 | 语义 |
 |----|------|------|
@@ -170,8 +170,7 @@ cfg.port = 8080;
 cfg.workers = 4;
 ```
 
-> `Handle.encode` 的 `local_id` 形参是 `u64`（源码为准；旧 `01_guide.md` 误写 `u32`，
-> 见 [INDEX 差异提示](../INDEX.md)）。
+> `Handle.encode` 的 `local_id` 形参是 `u64`（源码为准；旧编号文档曾误写 `u32`，该文档已移除）。
 
 ### 6.2 C（消费方 `#include "zstack_abi.h"`，仅取类型契约时不必链接本库）
 

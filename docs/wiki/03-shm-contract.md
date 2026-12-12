@@ -57,7 +57,7 @@ size/align **及每个字段的 offset**（F4：全量折叠而非抽样）。�
   zlcore 的 `mapRegisteredPool` 已调用 `validateMappedPool`，与 ABI opener 同一校验路径；
 - 任何影响共享内存布局的改动必须同步 bump `POOL_LAYOUT_VERSION`；
 - 当前基线（Header 4224B、`layout_hash = 7002059228566075174`、各字段 offset）由
-  [src/shm_layout_test.zig](../src/shm_layout_test.zig) 冻结；有意变更需同 PR 更新基线与迁移说明。
+  [src/shm_layout_test.zig](../../src/shm_layout_test.zig) 冻结；有意变更需同 PR 更新基线与迁移说明。
 
 ## 2. ShmPoolHeader 字段分组
 
