@@ -1,0 +1,97 @@
+{
+  "version": 1,
+  "generated_at": "2026-11-09T03:20:32Z",
+  "note": "Frozen at zero since 2026-11-09; fix violations instead of baselining them.",
+  "projects": {
+    "zlink": {
+      "bare_catch": 0,
+      "catch_unreachable": 0,
+      "debug_print": 0,
+      "snake_function": 0,
+      "test_without_colon": 0,
+      "todo_without_owner": 0,
+      "commented_code": 0
+    },
+    "zlstack": {
+      "bare_catch": 0,
+      "catch_unreachable": 0,
+      "debug_print": 0,
+      "snake_function": 0,
+      "test_without_colon": 0,
+      "todo_without_owner": 0,
+      "commented_code": 0
+    },
+    "zlcore": {
+      "bare_catch": 0,
+      "catch_unreachable": 0,
+      "debug_print": 0,
+      "snake_function": 0,
+      "test_without_colon": 0,
+      "todo_without_owner": 0,
+      "commented_code": 0
+    },
+    "zlquic": {
+      "bare_catch": 0,
+      "catch_unreachable": 0,
+      "debug_print": 0,
+      "snake_function": 0,
+      "test_without_colon": 0,
+      "todo_without_owner": 0,
+      "commented_code": 0
+    },
+    "zlwebserver": {
+      "bare_catch": 0,
+      "catch_unreachable": 0,
+      "debug_print": 0,
+      "snake_function": 0,
+      "test_without_colon": 0,
+      "todo_without_owner": 0,
+      "commented_code": 0
+    },
+    "zlbench": {
+      "bare_catch": 0,
+      "catch_unreachable": 0,
+      "debug_print": 0,
+      "snake_function": 0,
+      "test_without_colon": 0,
+      "todo_without_owner": 0,
+      "commented_code": 0
+    },
+    "zlstack-abi": {
+      "bare_catch": 0,
+      "catch_unreachable": 0,
+      "debug_print": 0,
+      "snake_function": 0,
+      "test_without_colon": 0,
+      "todo_without_owner": 0,
+      "commented_code": 0
+    },
+    "zlstack-sdk": {
+      "bare_catch": 0,
+      "catch_unreachable": 0,
+      "debug_print": 0,
+      "snake_function": 0,
+      "test_without_colon": 0,
+      "todo_without_owner": 0,
+      "commented_code": 0
+    },
+    "zlstack-cli": {
+      "bare_catch": 0,
+      "catch_unreachable": 0,
+      "debug_print": 0,
+      "snake_function": 0,
+      "test_without_colon": 0,
+      "todo_without_owner": 0,
+      "commented_code": 0
+    },
+    "zldns": {
+      "bare_catch": 0,
+      "catch_unreachable": 0,
+      "debug_print": 0,
+      "snake_function": 0,
+      "test_without_colon": 0,
+      "todo_without_owner": 0,
+      "commented_code": 0
+    }
+  }
+}
