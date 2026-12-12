@@ -1,0 +1,151 @@
+{
+  "schema": "zlstack.contract/v1",
+  "versions": {
+    "abi": {
+      "major": 0,
+      "minor": 1,
+      "patch": 0
+    },
+    "pool_layout": 5,
+    "mgmt": 1,
+    "shm_control": 1,
+    "shm_control_dynamic": 2,
+    "shm_pool_header": 1,
+    "stats_file": 1
+  },
+  "paths": {
+    "app_ipc": "/var/run/zlstack.sock",
+    "mgmt": "/var/run/zlstack-mgmt.sock",
+    "proc": "/var/run/zlstack/",
+    "env_app_ipc": "ZLSTACK_IPC_PATH"
+  },
+  "magic": {
+    "ipc": {
+      "text": "ZLST",
+      "value": "0x5A4C5354"
+    },
+    "shm_control": {
+      "text": "ZLSC",
+      "value": "0x5A4C5343"
+    },
+    "mgmt": {
+      "text": "ZLMG",
+      "value": "0x5A4C4D47"
+    },
+    "shm_pool": {
+      "text": "ZLSP",
+      "value": "0x5A4C5350"
+    },
+    "stats_file": {
+      "text": "ZLST",
+      "value": "0x5A4C5354",
+      "note": "KNOWN REUSE of the IPC magic. Do not treat it as namespace proof."
+    }
+  },
+  "ipc": {
+    "messages": {
+      "register_app": 1,
+      "bind_port": 2,
+      "connect_req": 3,
+      "accept_conn": 4,
+      "close_conn": 5,
+      "async_event": 6,
+      "register_async": 7,
+      "bind_port_all": 8,
+      "register_worker": 9,
+      "bind_udp_port": 10,
+      "handoff_takeover": 11,
+      "accept_conn_batch": 12,
+      "close_conn_batch": 13,
+      "share_umem": 14,
+      "set_tls_crypto": 15,
+      "get_dns_config": 16,
+      "bind_udp_auto": 17,
+      "prepare_udp_ownership": 18,
+      "activate_udp_ownership": 19
+    },
+    "accept_batch_max": 64,
+    "close_batch_max": 32,
+    "max_record_bytes": 1024
+  },
+  "capabilities": {
+    "abi_bits": {
+      "zero_copy": 0,
+      "af_xdp": 1,
+      "dpdk": 2,
+      "tls": 3,
+      "http3_quic": 4,
+      "tcp_fast_open": 8,
+      "tcp_sack": 9,
+      "batch_send": 10
+    },
+    "frozen_abi_mask": "0x0000000000000001",
+    "ipc_bits": {
+      "dynamic_ring": 0,
+      "dns_config": 32,
+      "udp_auto": 33,
+      "udp_ownership_prepare": 34,
+      "udp_ownership_activate": 35
+    }
+  },
+  "errors": {
+    "SUCCESS": 0,
+    "WOULD_BLOCK": -1,
+    "BAD_FD": -2,
+    "NO_MEMORY": -3,
+    "INVALID": -4,
+    "NOT_SUPPORTED": -5,
+    "BACKEND_UNAVAILABLE": -6,
+    "CONN_RESET": -7,
+    "TIMED_OUT": -8,
+    "CONN_REFUSED": -9,
+    "ADDR_IN_USE": -10,
+    "CLOSED": -11,
+    "BUFFER_TOO_SMALL": -12,
+    "DNS_NOT_CONFIGURED": -13,
+    "UNKNOWN": -99
+  },
+  "layouts": {
+    "Handle": 8,
+    "Event": 64,
+    "Config": 56,
+    "IpcHeader": 8,
+    "ShmDescriptor": 24,
+    "SocketAddr": 32,
+    "PacketDesc": 8,
+    "TlsCryptoInfo": 80,
+    "AppAcceptEntry": 128,
+    "AppCloseEntry": 32,
+    "ZlstackBuf": 32,
+    "SocketStats": 40
+  },
+  "defaults": {
+    "buffer_count": 65536,
+    "buffer_size": 2048,
+    "ring_capacity": 65536,
+    "control_ring_capacity_v1": 32768,
+    "control_ring_capacity_v2": 65536,
+    "control_ring_capacity_v2_max": 131072,
+    "lend_chunks": 4096,
+    "umem_chunk_size": 4096,
+    "umem_headroom": 256,
+    "max_shm_shards": 4,
+    "max_af_xdp_queues": 4,
+    "lifecycle_ring_capacity": 65536,
+    "udp_sub_ring_capacity": 65536,
+    "max_lend_stack_per_queue": 16384
+  },
+  "events": {
+    "accept_ready": 1,
+    "recv_ready": 2,
+    "send_ready": 3,
+    "closed": 4,
+    "err": 5,
+    "connected": 6,
+    "udp_recv_ready": 7,
+    "reset": 8
+  },
+  "config": {
+    "not_supported": "0xFFFFFFFF"
+  }
+}
