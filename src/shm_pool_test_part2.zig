@@ -750,3 +750,29 @@ test "shm_pool: allocator rejects corrupted shared free stack metadata" {
     try testing.expect(pool.allocBufferWithWatermark(true) == null);
     try testing.expectEqual(@as(usize, 0), pool.allocBufferBatch(&bufs, true));
 }
+
+test "shm_pool: ring operations use trusted geometry when shared header is mutated" {
+    const testing = std.testing;
+    var pool = try testPool(64);
+    defer deinitTestPool(&pool);
+
+    pool.header.ring_capacity = 1;
+    pool.header.ring_mask = 0xFFFF;
+    pool.header.sub_ring_capacity = 1;
+    pool.header.sub_ring_mask = 0xFFFF;
+    pool.header.udp_sub_ring_capacity = 1;
+    pool.header.udp_sub_ring_mask = 0xFFFF;
+    pool.header.lifecycle_ring_capacity = 1;
+    pool.header.lifecycle_ring_mask = 0xFFFF;
+
+    try testing.expectEqual(ShmPool.PushResult.ok, pool.rxPushShardDetailed(0, testDescriptor(7)));
+    var out: [4]ShmDescriptor = undefined;
+    const n = pool.drainRxRingForWorker(null, &out);
+    try testing.expectEqual(@as(usize, 1), n);
+    try testing.expectEqual(@as(u64, 7), out[0].conn_id);
+
+    try testing.expect(pool.txPush(testDescriptor(8)));
+    var got: ShmDescriptor = undefined;
+    try testing.expect(pool.txPop(&got));
+    try testing.expectEqual(@as(u64, 8), got.conn_id);
+}

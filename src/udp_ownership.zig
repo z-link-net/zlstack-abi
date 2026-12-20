@@ -713,6 +713,8 @@ test "udp ownership: real ring partial publication preserves the published prefi
     var pool: shm_pool.ShmPool = undefined;
     pool.header = header;
     pool.udp_rx_ring = &ring;
+    pool.udp_sub_ring_capacity = header.udp_sub_ring_capacity;
+    pool.udp_sub_ring_mask = header.udp_sub_ring_mask;
     var cells = [_]Cell{.{}} ** 4;
     var descs = [_]shm_pool.ShmUdpDesc{std.mem.zeroes(shm_pool.ShmUdpDesc)} ** 3;
     var dummy_header: Header = undefined;

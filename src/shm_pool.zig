@@ -119,6 +119,14 @@ pub const ShmPool = struct {
     control_shm_offset: u64,
     control_capacity: u32 = 0,
     control_version: u32 = 0,
+    ring_capacity: u32 = 0,
+    ring_mask: u32 = 0,
+    sub_ring_capacity: u32 = 0,
+    sub_ring_mask: u32 = 0,
+    udp_sub_ring_capacity: u32 = 0,
+    udp_sub_ring_mask: u32 = 0,
+    lifecycle_ring_capacity: u32 = 0,
+    lifecycle_ring_mask: u32 = 0,
 
     const Self = @This();
 
@@ -353,6 +361,7 @@ pub const ShmPool = struct {
             control_shm_inst.initWithCapacity(control_capacity, control_version);
         }
 
+        const sub_cap_trusted: u32 = @intCast(@max(1, ring_capacity / @as(u32, @intCast(MAX_SHM_SHARDS))));
         const self = Self{
             .fd = fd,
             .hugepage_path = hugepage_path,
@@ -371,6 +380,14 @@ pub const ShmPool = struct {
             .control_shm_offset = @intCast(control_shm_offset),
             .control_capacity = control_capacity,
             .control_version = control_version,
+            .ring_capacity = ring_capacity,
+            .ring_mask = ring_capacity - 1,
+            .sub_ring_capacity = sub_cap_trusted,
+            .sub_ring_mask = sub_cap_trusted - 1,
+            .udp_sub_ring_capacity = DEFAULT_UDP_SUB_RING_CAPACITY,
+            .udp_sub_ring_mask = DEFAULT_UDP_SUB_RING_CAPACITY - 1,
+            .lifecycle_ring_capacity = LIFECYCLE_RING_CAPACITY,
+            .lifecycle_ring_mask = LIFECYCLE_RING_CAPACITY - 1,
         };
 
         if (is_creator) {
@@ -414,9 +431,8 @@ pub const ShmPool = struct {
             header.lifecycle_ring_capacity = LIFECYCLE_RING_CAPACITY;
             header.lifecycle_ring_mask = LIFECYCLE_RING_CAPACITY - 1;
 
-            const sub_cap: u32 = @intCast(@max(1, ring_capacity / @as(u32, @intCast(MAX_SHM_SHARDS))));
-            header.sub_ring_capacity = sub_cap;
-            header.sub_ring_mask = sub_cap - 1;
+            header.sub_ring_capacity = sub_cap_trusted;
+            header.sub_ring_mask = sub_cap_trusted - 1;
             for (&header.rx_sub_rings) |*sr| {
                 sr.write_index = std.atomic.Value(u64).init(0);
                 sr.read_index = std.atomic.Value(u64).init(0);
@@ -771,7 +787,7 @@ pub const ShmPool = struct {
     };
 
     pub fn rxReserve(self: *Self) ?RxReservation {
-        if (self.rxRingOccupancy() >= self.header.ring_capacity) return null;
+        if (self.rxRingOccupancy() >= self.ring_capacity) return null;
         return .{ .pool = self };
     }
 
@@ -795,10 +811,10 @@ pub const ShmPool = struct {
 
         const w = ring.write_index.load(.monotonic);
         const r = ring.read_index.load(.acquire);
-        const cap = self.header.sub_ring_capacity;
+        const cap = self.sub_ring_capacity;
         if (w -% r >= cap) return .ring_full; // Sub-Ring 满
 
-        const slot_idx = s * cap + (w & self.header.sub_ring_mask);
+        const slot_idx = s * cap + (w & self.sub_ring_mask);
         self.rx_ring[slot_idx].desc = desc;
         ring.write_index.store(w + 1, .release);
         return .ok;
@@ -821,13 +837,13 @@ pub const ShmPool = struct {
 
         const w = ring.write_index.load(.monotonic);
         const r = ring.read_index.load(.acquire);
-        const cap = self.header.sub_ring_capacity;
+        const cap = self.sub_ring_capacity;
         const used = w -% r;
         if (used >= cap) return .{ .pushed = 0, .status = .ring_full };
 
         const avail = cap - used;
         const to_push = @min(descs.len, avail);
-        const mask = self.header.sub_ring_mask;
+        const mask = self.sub_ring_mask;
         const base_slot = s * cap;
 
         var k: usize = 0;
@@ -850,8 +866,8 @@ pub const ShmPool = struct {
     /// RX 环批量读取（按 Sub-Ring 分片非阻塞 TryLock 批处理收割，彻底消除队头阻塞）
     pub fn drainRxRingForWorker(self: *Self, caller_worker_id: ?u16, out_descs: []ShmDescriptor) usize {
         if (out_descs.len == 0) return 0;
-        const sub_cap = self.header.sub_ring_capacity;
-        const sub_mask = self.header.sub_ring_mask;
+        const sub_cap = self.sub_ring_capacity;
+        const sub_mask = self.sub_ring_mask;
         const start_shard = if (caller_worker_id) |wid| (wid % MAX_SHM_SHARDS) else 0;
 
         var total_popped: usize = 0;
@@ -883,7 +899,7 @@ pub const ShmPool = struct {
                 while (ri < to_recover) : (ri += 1) {
                     const sidx = s * sub_cap + ((r + ri) & sub_mask);
                     const buf_idx = self.rx_ring[sidx].desc.buf_index;
-                    if (buf_idx != 0 and buf_idx < self.header.buffer_count and
+                    if (buf_idx != 0 and buf_idx < self.ref_counts.len and
                         self.ref_counts[buf_idx].load(.acquire) > 0)
                     {
                         self.releaseBuffer(buf_idx);
@@ -928,7 +944,7 @@ pub const ShmPool = struct {
     /// RX 环占用（所有 sub-ring 占用求和），供 daemon 诊断 app 消费停滞。
     pub fn rxRingOccupancy(self: *const Self) u64 {
         var total: u64 = 0;
-        const cap = @as(u64, self.header.sub_ring_capacity);
+        const cap = @as(u64, self.sub_ring_capacity);
         for (&self.header.rx_sub_rings) |*sr| {
             const w = sr.write_index.load(.monotonic);
             const r = sr.read_index.load(.monotonic);
@@ -948,7 +964,7 @@ pub const ShmPool = struct {
             const r = sr.read_index.load(.monotonic);
             const w = sr.write_index.load(.monotonic);
             if (r == w) continue;
-            const slot_idx = s * self.header.sub_ring_capacity + (r & self.header.sub_ring_mask);
+            const slot_idx = s * self.sub_ring_capacity + (r & self.sub_ring_mask);
             const desc = self.rx_ring[slot_idx].desc;
             sr.read_index.store(r + 1, .release);
             return desc;
@@ -972,13 +988,13 @@ pub const ShmPool = struct {
 
         const w = ring.write_index.load(.monotonic);
         const r = ring.read_index.load(.acquire);
-        const cap = self.header.udp_sub_ring_capacity;
+        const cap = self.udp_sub_ring_capacity;
         const used = w -% r;
         if (used >= cap) return .{ .pushed = 0, .status = .ring_full };
 
         const avail = cap - used;
         const to_push = @min(descs.len, avail);
-        const mask = self.header.udp_sub_ring_mask;
+        const mask = self.udp_sub_ring_mask;
         const base_slot = s * cap;
 
         var k: usize = 0;
@@ -1006,10 +1022,10 @@ pub const ShmPool = struct {
 
         const w = ring.write_index.load(.monotonic);
         const r = ring.read_index.load(.acquire);
-        const cap = self.header.udp_sub_ring_capacity;
+        const cap = self.udp_sub_ring_capacity;
         if (w -% r >= cap) return false; // Sub-Ring 满
 
-        const slot_idx = s * cap + (w & self.header.udp_sub_ring_mask);
+        const slot_idx = s * cap + (w & self.udp_sub_ring_mask);
         self.udp_rx_ring[slot_idx] = desc;
         ring.write_index.store(w + 1, .release);
         return true;
@@ -1018,8 +1034,8 @@ pub const ShmPool = struct {
     /// UDP 专属环批量读取（按 Sub-Ring 分片非阻塞 TryLock 批处理收割，彻底消除队头阻塞）
     pub fn drainUdpSubRingForWorker(self: *Self, caller_worker_id: ?u16, out_descs: []ShmUdpDesc) usize {
         if (out_descs.len == 0) return 0;
-        const sub_cap = self.header.udp_sub_ring_capacity;
-        const sub_mask = self.header.udp_sub_ring_mask;
+        const sub_cap = self.udp_sub_ring_capacity;
+        const sub_mask = self.udp_sub_ring_mask;
         const start_shard = if (caller_worker_id) |wid| (wid % MAX_SHM_SHARDS) else 0;
 
         var total_popped: usize = 0;
@@ -1074,7 +1090,7 @@ pub const ShmPool = struct {
     /// UDP 环占用（所有 sub-ring 占用求和）
     pub fn udpRingOccupancy(self: *const Self) u64 {
         var total: u64 = 0;
-        const cap = @as(u64, self.header.udp_sub_ring_capacity);
+        const cap = @as(u64, self.udp_sub_ring_capacity);
         for (&self.header.udp_rx_sub_rings) |*sr| {
             const w = sr.write_index.load(.monotonic);
             const r = sr.read_index.load(.monotonic);
@@ -1160,7 +1176,7 @@ pub const ShmPool = struct {
 
     /// TX 环写入（多线程 App Workers 并发写入）
     pub fn txPush(self: *Self, desc: ShmDescriptor) bool {
-        const mask = self.header.ring_mask;
+        const mask = self.ring_mask;
         while (true) {
             const w = self.header.tx_write_index.load(.monotonic);
             const slot = &self.tx_ring[w & mask];
@@ -1182,7 +1198,7 @@ pub const ShmPool = struct {
             }
 
             const r = self.header.tx_read_index.load(.monotonic);
-            if (w -% r >= self.header.ring_capacity) return false; // 队列满
+            if (w -% r >= self.ring_capacity) return false; // 队列满
 
             // P2: 槽位未就绪且队列未满 → 存在已预留未填充的生产者；
             // 短自旋避免热旋，若该生产者已永久消失（崩溃）会在此退避等待，
@@ -1200,8 +1216,8 @@ pub const ShmPool = struct {
     /// TX 环批量写入（单次 CAS 预留 N 个槽位，SIMD 批量写入，大幅降低总线锁争用）
     pub fn txPushBatch(self: *Self, descs: []const ShmDescriptor) usize {
         if (descs.len == 0) return 0;
-        const mask = self.header.ring_mask;
-        const cap = self.header.ring_capacity;
+        const mask = self.ring_mask;
+        const cap = self.ring_capacity;
 
         while (true) {
             const w = self.header.tx_write_index.load(.monotonic);
@@ -1262,8 +1278,8 @@ pub const ShmPool = struct {
     /// 共享同一 pid，故写端发布成功后不清零 claimant（清零会误伤并发在途批次），
     /// 仅在此处定稿后清零。返回 true = 已执行回退定稿。
     pub fn repairTxBatchClaimant(self: *Self) bool {
-        const mask = self.header.ring_mask;
-        const cap = self.header.ring_capacity;
+        const mask = self.ring_mask;
+        const cap = self.ring_capacity;
         while (true) {
             const claimant = self.header.tx_batch_claimant.load(.acquire);
             const pid = decodeLockHolderPid(claimant) orelse return false; // 无在途预留
@@ -1303,8 +1319,8 @@ pub const ShmPool = struct {
     /// Cascade Reaper 单独回收，本函数只消除冻结窗口、不动数据。
     /// claimant 存活（正常在途发布）或无在途预留时为 no-op。返回 true = 已执行回退定稿。
     pub fn repairCloseBatchClaimant(self: *Self) bool {
-        const mask = self.header.lifecycle_ring_mask;
-        const cap = self.header.lifecycle_ring_capacity;
+        const mask = self.lifecycle_ring_mask;
+        const cap = self.lifecycle_ring_capacity;
         if (cap == 0) return false;
         while (true) {
             const claimant = self.header.close_batch_claimant.load(.acquire);
@@ -1339,7 +1355,7 @@ pub const ShmPool = struct {
 
     /// TX 环读取（支持多线程并发读取，MPMC 兼容）
     pub fn txPop(self: *Self, out_desc: *ShmDescriptor) bool {
-        const mask = self.header.ring_mask;
+        const mask = self.ring_mask;
         while (true) {
             const r = self.header.tx_read_index.load(.monotonic);
             const slot = &self.tx_ring[r & mask];
@@ -1350,7 +1366,7 @@ pub const ShmPool = struct {
                 if (self.header.tx_read_index.cmpxchgWeak(r, r + 1, .acq_rel, .acquire) == null) {
                     out_desc.* = slot.desc;
                     // 更新 seq 为下一个回绕周期的写位置 (r + capacity)
-                    slot.sequence.store(r + self.header.ring_capacity, .release);
+                    slot.sequence.store(r + self.ring_capacity, .release);
                     return true;
                 }
                 continue;
@@ -1366,8 +1382,8 @@ pub const ShmPool = struct {
     /// TX 环批量读取（单次 CAS 获取连续就绪项，大幅提升消费吞吐）
     pub fn txPopBatch(self: *Self, out_descs: []ShmDescriptor) usize {
         if (out_descs.len == 0) return 0;
-        const mask = self.header.ring_mask;
-        const cap = self.header.ring_capacity;
+        const mask = self.ring_mask;
+        const cap = self.ring_capacity;
         var repair_attempted = false;
 
         while (true) {
@@ -1418,8 +1434,8 @@ pub const ShmPool = struct {
     /// Close 环批量推入（App 侧发起批量关闭）
     pub fn closePushBatch(self: *Self, conn_ids: []const u64) usize {
         if (conn_ids.len == 0) return 0;
-        const mask = self.header.lifecycle_ring_mask;
-        const cap = self.header.lifecycle_ring_capacity;
+        const mask = self.lifecycle_ring_mask;
+        const cap = self.lifecycle_ring_capacity;
         if (cap == 0) return 0;
 
         while (true) {
@@ -1467,8 +1483,8 @@ pub const ShmPool = struct {
     /// Close 环批量弹出（Daemon 侧提取待关闭的连接）
     pub fn closePopBatch(self: *Self, out_conn_ids: []u64) usize {
         if (out_conn_ids.len == 0) return 0;
-        const mask = self.header.lifecycle_ring_mask;
-        const cap = self.header.lifecycle_ring_capacity;
+        const mask = self.lifecycle_ring_mask;
+        const cap = self.lifecycle_ring_capacity;
         if (cap == 0) return 0;
         var repair_attempted = false;
 
