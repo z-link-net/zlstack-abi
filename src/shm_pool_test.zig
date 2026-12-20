@@ -703,4 +703,3 @@ test "shm_pool: exhausted lend generation does not wrap to an old token" {
     try std.testing.expectEqual(head, queue.free_head.load(.acquire));
     try std.testing.expectEqual(@as(u32, 1), queue.free_count.load(.acquire));
 }
-
