@@ -187,3 +187,25 @@ test "shm_control: AppControlShm v2 getCloseEntries dynamic offset addressing" {
     const fallback_close = ctrl.getCloseEntries();
     try testing.expectEqual(v1_expected, @intFromPtr(fallback_close));
 }
+
+test "shm_control: checked operations reject corrupted shared geometry" {
+    var ctrl: AppControlShm = undefined;
+    ctrl.init();
+    var entries: [1]AppAcceptEntry = undefined;
+    entries[0] = std.mem.zeroes(AppAcceptEntry);
+    entries[0].conn_id = 1;
+    try testing.expectEqual(@as(usize, 1), ctrl.pushAcceptBatchChecked(AppControlShm.RING_CAPACITY, &entries));
+    var out: [1]AppCloseEntry = undefined;
+    try testing.expectEqual(@as(usize, 0), ctrl.popCloseBatchChecked(AppControlShm.RING_CAPACITY, shm_control.SHM_ABI_VERSION_1, &out));
+
+    const saved_mask = ctrl.ring_mask;
+    ctrl.ring_mask = 0x0000FFFF;
+    try testing.expectEqual(@as(usize, 0), ctrl.pushAcceptBatchChecked(AppControlShm.RING_CAPACITY, &entries));
+    try testing.expectEqual(@as(usize, 0), ctrl.popCloseBatchChecked(AppControlShm.RING_CAPACITY, shm_control.SHM_ABI_VERSION_1, &out));
+    ctrl.ring_mask = saved_mask;
+
+    ctrl.ring_capacity = 65536;
+    try testing.expectEqual(@as(usize, 0), ctrl.pushAcceptBatchChecked(AppControlShm.RING_CAPACITY, &entries));
+    ctrl.ring_capacity = AppControlShm.RING_CAPACITY;
+    try testing.expect(ctrl.geometryMatches(AppControlShm.RING_CAPACITY, shm_control.SHM_ABI_VERSION_1));
+}

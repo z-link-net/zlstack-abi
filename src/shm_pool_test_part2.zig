@@ -733,3 +733,20 @@ test "shm_pool: exclusive creator refuses to replace a live pool" {
     try std.testing.expectError(error.AlreadyExists, ShmPool.createExclusiveWithControlCapacity(path, 4, 64, 4, shm_control.AppControlShm.RING_CAPACITY, shm_control.SHM_ABI_VERSION_1));
     try std.testing.expectEqual(@as(u32, 2), first.header.free_stack_top);
 }
+
+test "shm_pool: allocator rejects corrupted shared free stack metadata" {
+    const testing = std.testing;
+    var pool = try testPool(8);
+    defer deinitTestPool(&pool);
+
+    pool.header.free_stack_top = 0xFFFF;
+    try testing.expect(pool.allocBufferWithWatermark(false) == null);
+    try testing.expect(pool.allocBufferWithWatermark(true) == null);
+    var bufs: [4]u32 = undefined;
+    try testing.expectEqual(@as(usize, 0), pool.allocBufferBatch(&bufs, true));
+
+    pool.header.free_stack_top = 1;
+    pool.free_stack[0] = 0xFFFF;
+    try testing.expect(pool.allocBufferWithWatermark(true) == null);
+    try testing.expectEqual(@as(usize, 0), pool.allocBufferBatch(&bufs, true));
+}

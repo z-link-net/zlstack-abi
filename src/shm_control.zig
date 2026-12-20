@@ -134,19 +134,30 @@ pub const AppControlShm = extern struct {
         @memset(&self.reserved, 0);
     }
 
+    fn headerGeometryValid(self: *const AppControlShm) bool {
+        if (self.magic != SHM_MAGIC) return false;
+        if (self.abi_version != SHM_ABI_VERSION_1 and self.abi_version != SHM_ABI_VERSION_2) return false;
+        const cap = self.ring_capacity;
+        if (cap < 2 or cap > 131072 or (cap & (cap - 1)) != 0) return false;
+        if (self.ring_mask != cap - 1) return false;
+        if (self.abi_version == SHM_ABI_VERSION_1 and cap != RING_CAPACITY) return false;
+        return true;
+    }
+
+    pub fn geometryMatches(self: *const AppControlShm, expected_capacity: u32, expected_version: u32) bool {
+        if (!self.headerGeometryValid()) return false;
+        return self.ring_capacity == expected_capacity and self.abi_version == expected_version;
+    }
+
     /// 获取运行时实际生效的环容量
     pub inline fn getRingCapacity(self: *const AppControlShm) u32 {
-        if (self.magic == SHM_MAGIC and self.ring_capacity != 0) {
-            return self.ring_capacity;
-        }
+        if (self.headerGeometryValid()) return self.ring_capacity;
         return RING_CAPACITY;
     }
 
     /// 获取运行时实际生效的环绕掩码
     pub inline fn getRingMask(self: *const AppControlShm) u32 {
-        if (self.magic == SHM_MAGIC and self.ring_mask != 0) {
-            return self.ring_mask;
-        }
+        if (self.headerGeometryValid()) return self.ring_mask;
         return RING_MASK;
     }
 
@@ -159,7 +170,7 @@ pub const AppControlShm = extern struct {
     /// v1 静态布局下 close_entries 紧跟 accept_entries；v2 动态容量时按运行时
     /// ring_capacity 重算偏移（两者必须与 calculateTotalSize 同源，否则几何静默错位）。
     pub inline fn getCloseEntries(self: *AppControlShm) [*]AppCloseEntry {
-        if (self.magic == SHM_MAGIC and self.abi_version >= SHM_ABI_VERSION_2) {
+        if (self.headerGeometryValid() and self.abi_version >= SHM_ABI_VERSION_2) {
             // 动态容量必须是 2 的幂（调用方创建时已校验）：保证 accept 区长度与
             // 头部 576 都是 64 的倍数，重算偏移后对齐不变。
             const offset = ACCEPT_PAD_HEADER_SIZE + @as(usize, self.ring_capacity) * @sizeOf(AppAcceptEntry);
@@ -197,6 +208,66 @@ pub const AppControlShm = extern struct {
         const w = self.close_write_index.load(.monotonic);
         const r = self.close_read_index.load(.acquire);
         return w -% r;
+    }
+
+    fn closeEntriesFor(self: *AppControlShm, expected_capacity: u32, expected_version: u32) [*]AppCloseEntry {
+        if (expected_version >= SHM_ABI_VERSION_2) {
+            const offset = ACCEPT_PAD_HEADER_SIZE + @as(usize, expected_capacity) * @sizeOf(AppAcceptEntry);
+            const base: [*]u8 = @ptrCast(@alignCast(self));
+            return @ptrCast(@alignCast(base + offset));
+        }
+        return @ptrCast(&self.close_entries);
+    }
+
+    pub fn isAcceptWatermarkHighChecked(self: *const AppControlShm, expected_capacity: u32, threshold_pct: u8) bool {
+        if (!self.headerGeometryValid() or self.ring_capacity != expected_capacity) return false;
+        const used = self.getAcceptDepth();
+        const threshold = (@as(u64, expected_capacity) * threshold_pct) / 100;
+        return used >= threshold;
+    }
+
+    pub fn pushAcceptBatchChecked(self: *AppControlShm, expected_capacity: u32, entries: []const AppAcceptEntry) usize {
+        if (entries.len == 0) return 0;
+        if (!self.geometryMatches(expected_capacity, self.abi_version)) return 0;
+        const cap = expected_capacity;
+        const mask = cap - 1;
+        const accept_slice = self.getAcceptEntries();
+        const w = self.accept_write_index.load(.monotonic);
+        const r = self.accept_read_index.load(.acquire);
+        const used = w -% r;
+        if (used >= cap) {
+            _ = self.accept_drop_count.fetchAdd(entries.len, .monotonic);
+            return 0;
+        }
+        const available = cap - used;
+        const to_push: usize = @min(entries.len, available);
+        var i: usize = 0;
+        while (i < to_push) : (i += 1) {
+            accept_slice[(w + i) & mask] = entries[i];
+        }
+        self.accept_write_index.store(w + to_push, .release);
+        if (to_push < entries.len) {
+            _ = self.accept_drop_count.fetchAdd(entries.len - to_push, .monotonic);
+        }
+        return to_push;
+    }
+
+    pub fn popCloseBatchChecked(self: *AppControlShm, expected_capacity: u32, expected_version: u32, out: []AppCloseEntry) usize {
+        if (out.len == 0) return 0;
+        if (!self.geometryMatches(expected_capacity, expected_version)) return 0;
+        const mask = expected_capacity - 1;
+        const close_slice = self.closeEntriesFor(expected_capacity, expected_version);
+        const r = self.close_read_index.load(.monotonic);
+        const w = self.close_write_index.load(.acquire);
+        if (r == w) return 0;
+        const available = w -% r;
+        const to_pop: usize = @min(out.len, available);
+        var i: usize = 0;
+        while (i < to_pop) : (i += 1) {
+            out[i] = close_slice[@as(usize, @intCast((r + i) & mask))];
+        }
+        self.close_read_index.store(r + to_pop, .release);
+        return to_pop;
     }
 
     /// Accept 环批量推入 (Worker Shard 独占单生产者)

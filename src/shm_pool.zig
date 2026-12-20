@@ -117,6 +117,8 @@ pub const ShmPool = struct {
     /// 方案 01: 跨进程无锁生命周期控制环 (AppControlShm)
     control_shm: *shm_control.AppControlShm,
     control_shm_offset: u64,
+    control_capacity: u32 = 0,
+    control_version: u32 = 0,
 
     const Self = @This();
 
@@ -367,6 +369,8 @@ pub const ShmPool = struct {
             .buffers = @as([*]u8, @ptrFromInt(buffers_ptr))[0..buffers_size],
             .control_shm = control_shm_inst,
             .control_shm_offset = @intCast(control_shm_offset),
+            .control_capacity = control_capacity,
+            .control_version = control_version,
         };
 
         if (is_creator) {
@@ -494,9 +498,24 @@ pub const ShmPool = struct {
         self.header.alloc_lock_holder.store(0, .monotonic);
     }
 
+    pub fn pushAcceptBatchTrusted(self: *Self, entries: []const shm_control.AppAcceptEntry) usize {
+        if (self.control_capacity == 0) return 0;
+        return self.control_shm.pushAcceptBatchChecked(self.control_capacity, entries);
+    }
+
+    pub fn popCloseBatchTrusted(self: *Self, out: []shm_control.AppCloseEntry) usize {
+        if (self.control_capacity == 0) return 0;
+        return self.control_shm.popCloseBatchChecked(self.control_capacity, self.control_version, out);
+    }
+
+    pub fn isAcceptWatermarkHighTrusted(self: *const Self, threshold_pct: u8) bool {
+        if (self.control_capacity == 0) return false;
+        return self.control_shm.isAcceptWatermarkHighChecked(self.control_capacity, threshold_pct);
+    }
+
     /// 获取内存池实时用量与水位线统计
     pub fn getStats(self: *const Self) ShmPoolStats {
-        const total = self.header.buffer_count -| 1;
+        const total = self.ref_counts.len -| 1;
         // free_stack_top 在 alloc_lock 临界区内被并发修改：saturating 减法
         // 保证无符号瞬时不一致只低估不回绕（监控读侧不另加锁）。
         const free = self.header.free_stack_top;
@@ -527,21 +546,23 @@ pub const ShmPool = struct {
         self.allocLockAcquire();
         defer self.allocLockRelease();
 
-        if (self.header.free_stack_top == 0) return null;
+        if (self.ref_counts.len == 0 or self.free_stack.len != self.ref_counts.len) return null;
+        const top = self.header.free_stack_top;
+        if (top == 0 or top > self.free_stack.len) return null;
 
         // 非紧急分配（如普通数据包）在 Critical 水位线（>85%）时预留 15% buffer 供控制帧使用，防止死锁
         if (!allow_critical) {
-            const total = self.header.buffer_count -| 1;
+            const total = self.ref_counts.len -| 1;
             const critical_reserve = total * 15 / 100;
-            if (self.header.free_stack_top <= critical_reserve) {
+            if (top <= critical_reserve) {
                 return null;
             }
         }
 
-        self.header.free_stack_top -= 1;
-        const buf_idx = self.free_stack[self.header.free_stack_top];
-        if (buf_idx == 0) {
-            self.header.free_stack_top += 1;
+        self.header.free_stack_top = top - 1;
+        const buf_idx = self.free_stack[top - 1];
+        if (buf_idx == 0 or buf_idx >= self.ref_counts.len) {
+            self.header.free_stack_top = top;
             return null;
         }
 
@@ -557,7 +578,7 @@ pub const ShmPool = struct {
 
     /// 增加 Buffer 引用计数
     pub fn retainBuffer(self: *Self, buf_idx: u32) void {
-        if (buf_idx == 0 or buf_idx >= self.header.buffer_count) return;
+        if (buf_idx == 0 or buf_idx >= self.ref_counts.len) return;
         _ = self.ref_counts[buf_idx].fetchAdd(1, .acq_rel);
     }
 
@@ -580,13 +601,13 @@ pub const ShmPool = struct {
 
     /// 减少 Buffer 引用计数，归零时回收到 free stack
     pub fn releaseBuffer(self: *Self, buf_idx: u32) void {
-        if (buf_idx == 0 or buf_idx >= self.header.buffer_count) return;
+        if (buf_idx == 0 or buf_idx >= self.ref_counts.len) return;
         if (self.releaseRefGuarded(buf_idx)) {
             // 引用计数归零，回收 Buffer
             self.allocLockAcquire();
             defer self.allocLockRelease();
 
-            if (self.header.free_stack_top < self.header.buffer_count - 1) {
+            if (self.free_stack.len > 0 and self.header.free_stack_top < self.free_stack.len - 1) {
                 self.free_stack[self.header.free_stack_top] = buf_idx;
                 self.header.free_stack_top += 1;
             }
@@ -595,14 +616,14 @@ pub const ShmPool = struct {
 
     /// 获取对应索引 Buffer 的切片
     pub fn getBufferSlice(self: *const Self, buf_idx: u32) ?[]u8 {
-        // 越界保护：检查 buf_idx 是否在有效范围内
-        if (buf_idx >= self.header.buffer_count) {
-            std.log.err("ShmPool: getBufferSlice out-of-bounds idx={} count={}", .{ buf_idx, self.header.buffer_count });
+        if (self.ref_counts.len == 0 or buf_idx >= self.ref_counts.len) {
+            std.log.err("ShmPool: getBufferSlice out-of-bounds idx={} count={}", .{ buf_idx, self.ref_counts.len });
             return null;
         }
-        const start = @as(usize, buf_idx) * self.header.buffer_size;
-        const end = start + self.header.buffer_size;
-        // 二次检查：确保不超出 buffers 区域
+        const per_buffer = self.buffers.len / self.ref_counts.len;
+        if (per_buffer == 0) return null;
+        const start = @as(usize, buf_idx) * per_buffer;
+        const end = start + per_buffer;
         if (end > self.buffers.len) {
             std.log.err("ShmPool: getBufferSlice buffer overflow idx={} start={} end={} buf_len={}", .{ buf_idx, start, end, self.buffers.len });
             return null;
@@ -1069,25 +1090,31 @@ pub const ShmPool = struct {
         self.allocLockAcquire();
         defer self.allocLockRelease();
 
-        if (self.header.free_stack_top == 0) return 0;
+        if (self.ref_counts.len == 0 or self.free_stack.len != self.ref_counts.len) return 0;
+        const top0 = self.header.free_stack_top;
+        if (top0 == 0 or top0 > self.free_stack.len) return 0;
 
-        var available = self.header.free_stack_top;
+        var available: usize = top0;
         if (!allow_critical) {
-            const total = self.header.buffer_count -| 1;
+            const total = self.ref_counts.len -| 1;
             const critical_reserve = total * 15 / 100;
             if (available <= critical_reserve) return 0;
             available -= critical_reserve;
         }
 
         const count = @min(out_indices.len, available);
-        var i: usize = 0;
-        while (i < count) : (i += 1) {
-            self.header.free_stack_top -= 1;
-            const buf_idx = self.free_stack[self.header.free_stack_top];
-            out_indices[i] = buf_idx;
+        var pushed: usize = 0;
+        while (pushed < count) {
+            const top = self.header.free_stack_top;
+            if (top == 0 or top > self.free_stack.len) break;
+            const buf_idx = self.free_stack[top - 1];
+            if (buf_idx == 0 or buf_idx >= self.ref_counts.len) break;
+            self.header.free_stack_top = top - 1;
+            out_indices[pushed] = buf_idx;
             self.ref_counts[buf_idx].store(1, .release);
+            pushed += 1;
         }
-        return count;
+        return pushed;
     }
 
     /// 批量归还 Buffer（单次获取自旋锁，批量入栈）
@@ -1097,14 +1124,14 @@ pub const ShmPool = struct {
         var free_count: usize = 0;
 
         for (in_indices) |buf_idx| {
-            if (buf_idx == 0 or buf_idx >= self.header.buffer_count) continue;
+            if (buf_idx == 0 or buf_idx >= self.ref_counts.len) continue;
             if (self.releaseRefGuarded(buf_idx)) {
                 to_free[free_count] = buf_idx;
                 free_count += 1;
                 if (free_count == to_free.len) {
                     self.allocLockAcquire();
                     for (to_free[0..free_count]) |idx| {
-                        if (self.header.free_stack_top < self.header.buffer_count - 1) {
+                        if (self.free_stack.len > 0 and self.header.free_stack_top < self.free_stack.len - 1) {
                             self.free_stack[self.header.free_stack_top] = idx;
                             self.header.free_stack_top += 1;
                         }
@@ -1118,7 +1145,7 @@ pub const ShmPool = struct {
         if (free_count > 0) {
             self.allocLockAcquire();
             for (to_free[0..free_count]) |idx| {
-                if (self.header.free_stack_top < self.header.buffer_count - 1) {
+                if (self.free_stack.len > 0 and self.header.free_stack_top < self.free_stack.len - 1) {
                     self.free_stack[self.header.free_stack_top] = idx;
                     self.header.free_stack_top += 1;
                 }
