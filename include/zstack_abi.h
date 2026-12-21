@@ -139,7 +139,7 @@ typedef char zlstack_event_size_check[sizeof(zlstack_event_t) == 64 ? 1 : -1];
  * ZSTACK_MAX_IPC_RECORD_BYTES. reserved must be zero.
  * ============================================================================ */
 
-#define ZSTACK_MAX_IPC_RECORD_BYTES 1024
+#define ZSTACK_MAX_IPC_RECORD_BYTES 4096
 
 typedef struct {
     uint32_t magic;      /* "ZLST" */
@@ -185,6 +185,36 @@ typedef struct {
     int32_t status;                  /* 聚合处理状态 */
     uint32_t closed_count;           /* 成功关闭的连接数 */
 } zstack_ipc_close_batch_resp_t;
+
+/* Accept 响应（v2 追加对端地址/代际；旧布局为前缀） */
+typedef struct {
+    int32_t status;
+    uint64_t conn_id;
+} zstack_ipc_accept_conn_resp_legacy_t;
+
+typedef struct {
+    int32_t status;
+    uint64_t conn_id;
+    uint32_t peer_ip4;
+    uint16_t peer_port;
+    uint16_t peer_family;
+    uint64_t generation;
+    uint8_t peer_ip6[16];
+} zstack_ipc_accept_conn_resp_t;
+
+typedef struct {
+    int32_t status;
+    uint32_t count;
+    uint64_t conn_ids[64];
+    uint8_t queue_ids[64];
+    uint32_t peer_ip4[64];
+    uint16_t peer_port[64];
+    uint64_t generation[64];
+    uint8_t peer_ip6[64][16];
+} zstack_ipc_accept_batch_resp_t;
+
+typedef char zstack_ipc_accept_conn_resp_size_check[sizeof(zstack_ipc_accept_conn_resp_t) == 48 ? 1 : -1];
+typedef char zstack_ipc_accept_batch_resp_size_check[sizeof(zstack_ipc_accept_batch_resp_t) == 2504 ? 1 : -1];
 
 /* ============================================================================
  * Shared Memory Descriptor (SHM Descriptor)

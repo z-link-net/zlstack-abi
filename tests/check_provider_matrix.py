@@ -73,6 +73,16 @@ def zig_exported_functions(path: Path) -> set[str]:
     return set(re.findall(r"export\s+fn\s+(zstack_[A-Za-z0-9_]+)", text))
 
 
+def zig_exported_functions_tree(source_dir: Path) -> set[str]:
+    """收集 provider 源码树（排除测试文件）导出的 zstack_* 符号。"""
+    names: set[str] = set()
+    for path in sorted(source_dir.rglob("*.zig")):
+        if path.name.endswith("_test.zig"):
+            continue
+        names |= zig_exported_functions(path)
+    return names
+
+
 EMBEDDED_LIB = ABI_ROOT.parent / "zlstack" / "zig-out" / "lib" / "libzlstack.so"
 CLIENT_LIB = ABI_ROOT.parent / "zlstack-sdk" / "zig-out" / "lib" / "libzlstack_sdk.so"
 ARTIFACT_PROBE_C = ABI_ROOT / "tests" / "provider_artifact_probe.c"
@@ -154,7 +164,7 @@ def main() -> int:
 
     embedded = zig_exported_functions(
         EMBEDDED_PROVIDER) if have_embedded else set()
-    client = zig_exported_functions(CLIENT_PROVIDER) if have_client else set()
+    client = zig_exported_functions_tree(CLIENT_PROVIDER.parent) if have_client else set()
 
     failures = []
     for name in sorted(declared):

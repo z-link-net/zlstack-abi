@@ -43,7 +43,6 @@ test "contract: magic values match manifest" {
 test "contract: IPC message ids and limits match manifest" {
     try testing.expectEqual(contract.ipc.register_app, @intFromEnum(ipc.IpcMsgType.register_app));
     try testing.expectEqual(contract.ipc.get_dns_config, @intFromEnum(ipc.IpcMsgType.get_dns_config));
-    try testing.expectEqual(contract.ipc.activate_udp_ownership, @intFromEnum(ipc.IpcMsgType.activate_udp_ownership));
     try testing.expectEqual(contract.ipc.accept_batch_max, ipc.ACCEPT_BATCH_MAX);
     try testing.expectEqual(contract.ipc.close_batch_max, ipc.CLOSE_BATCH_MAX);
     try testing.expectEqual(contract.ipc.max_record_bytes, ipc.MAX_IPC_RECORD_BYTES);
@@ -87,8 +86,7 @@ test "contract: IPC capability bits match manifest" {
     try testing.expectEqual(contract.capabilities.ipc.dynamic_ring, ipc.NEG_CAP_DYNAMIC_RING);
     try testing.expectEqual(contract.capabilities.ipc.dns_config, ipc.NEG_CAP_DNS_CONFIG);
     try testing.expectEqual(contract.capabilities.ipc.udp_auto, ipc.NEG_CAP_UDP_AUTO);
-    try testing.expectEqual(contract.capabilities.ipc.udp_ownership_prepare, ipc.NEG_CAP_UDP_OWNERSHIP_PREPARE);
-    try testing.expectEqual(contract.capabilities.ipc.udp_ownership_activate, ipc.NEG_CAP_UDP_OWNERSHIP_ACTIVATE);
+    try testing.expectEqual(contract.capabilities.ipc.peer_passthrough_v2, ipc.NEG_CAP_PEER_PASSTHROUGH_V2);
 }
 
 test "contract: layout sizes match manifest" {

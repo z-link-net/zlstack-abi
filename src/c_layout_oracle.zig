@@ -17,6 +17,8 @@ const structs = .{
     ipc.IpcHeader,
     ipc.CloseBatchReq,
     ipc.CloseBatchResp,
+    ipc.AcceptConnResp,
+    ipc.AcceptBatchResp,
     @import("config.zig").Config,
     lease.ZlstackBuf,
     ipc.ShmDescriptor,

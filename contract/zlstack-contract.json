@@ -60,13 +60,11 @@
       "share_umem": 14,
       "set_tls_crypto": 15,
       "get_dns_config": 16,
-      "bind_udp_auto": 17,
-      "prepare_udp_ownership": 18,
-      "activate_udp_ownership": 19
+      "bind_udp_auto": 17
     },
     "accept_batch_max": 64,
     "close_batch_max": 32,
-    "max_record_bytes": 1024
+    "max_record_bytes": 4096
   },
   "capabilities": {
     "abi_bits": {
@@ -84,8 +82,7 @@
       "dynamic_ring": 0,
       "dns_config": 32,
       "udp_auto": 33,
-      "udp_ownership_prepare": 34,
-      "udp_ownership_activate": 35
+      "peer_passthrough_v2": 36
     }
   },
   "errors": {

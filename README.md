@@ -41,7 +41,7 @@ Z-Link-Net 用户态网络栈的 ABI 与共享内存契约库。定义 C ABI、S
 | 租约 | 64 位 `LeaseId`：slot index / worker id / generation，generation 用于归还时的 ABA 校验 |
 | 事件 | `Event` 固定 64 字节；`ZlstackBuf` 32 字节 |
 | 网络地址 | `IpAddr` 16 字节、`SocketAddr` 32 字节；构造与转换函数不分配内存 |
-| IPC | UDS 二进制报文：注册应用 / worker、bind / connect / accept / close（含批量）、SHM 与 UMEM 协商、TLS 密钥下发、DNS 配置、UDP 所有权 prepare/activate |
+| IPC | UDS 二进制报文：注册应用 / worker、bind / connect / accept / close（含批量）、SHM 与 UMEM 协商、TLS 密钥下发、DNS 配置 |
 | 管理协议 | `MgmtHeader` 16 字节；消息类型覆盖套接字快照、worker top、conntrack、mirror、dump 等 |
 | C ABI | `include/zstack_abi.h` 与生成的 `include/zstack_abi_contract.h`；`zig build test-abi-c` 编译 C 探针并链接静态库 |
 | 合约生成 | `contract/zlstack-contract.json` 生成 `src/contract_generated.zig`、`include/zstack_abi_contract.h`、`contract/generated/contract-tables.md`，以及 `zlstack-sdk` 下 Python / Node.js / Rust / Go 的常量文件；`generate.py --check` 校验生成物一致 |
@@ -60,7 +60,7 @@ src/
 ├── ipc.zig / mgmt_proto.zig
 ├── shm_pool.zig / shm_pool_types.zig / shm_pool_layout.zig / shm_pool_lend.zig
 ├── shm_control.zig / lease.zig
-├── net_addr.zig / tls_offload.zig / udp_ownership.zig / backend_desc.zig
+├── net_addr.zig / tls_offload.zig / backend_desc.zig
 ├── swallowed.zig / c_layout_oracle.zig
 └── *_test.zig
 

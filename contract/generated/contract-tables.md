@@ -53,14 +53,12 @@
 | 15 | `set_tls_crypto` |
 | 16 | `get_dns_config` |
 | 17 | `bind_udp_auto` |
-| 18 | `prepare_udp_ownership` |
-| 19 | `activate_udp_ownership` |
 
 | Limit | Value |
 |---|---|
 | `accept_batch_max` | 64 |
 | `close_batch_max` | 32 |
-| `max_record_bytes` | 1024 |
+| `max_record_bytes` | 4096 |
 
 ## Capability bits
 
@@ -77,8 +75,7 @@
 | IPC | `dynamic_ring` | 0 |
 | IPC | `dns_config` | 32 |
 | IPC | `udp_auto` | 33 |
-| IPC | `udp_ownership_prepare` | 34 |
-| IPC | `udp_ownership_activate` | 35 |
+| IPC | `peer_passthrough_v2` | 36 |
 
 ## Events
 

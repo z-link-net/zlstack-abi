@@ -21,6 +21,15 @@ pub const AppAcceptEntry = extern struct {
     queue_id: u16, // 关联的物理网卡硬件队列索引
     flags: u32 = 0, // 扩展控制标志
     pad: [24]u8 = [_]u8{0} ** 24, // 严格填充至 128 字节 (精确跨 2 条 64B 缓存行)
+
+    /// v2 peer passthrough：复用 padding 前 8 字节承载连接代际（不改变布局哈希）。
+    pub fn setPeerGeneration(self: *AppAcceptEntry, generation: u64) void {
+        std.mem.writeInt(u64, self.pad[0..8], generation, .little);
+    }
+
+    pub fn peerGeneration(self: AppAcceptEntry) u64 {
+        return std.mem.readInt(u64, self.pad[0..8], .little);
+    }
 };
 
 comptime {

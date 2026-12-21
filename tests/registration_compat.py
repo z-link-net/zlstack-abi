@@ -15,7 +15,6 @@ import time
 
 HEADER = struct.Struct("<IBBH")
 RESPONSE = struct.Struct("<i128s4xQQQQQIIQ")
-OWNERSHIP = (1 << 34) | (1 << 35)
 MAGIC = 0x5A4C5354
 UNKNOWN = -99
 
@@ -45,7 +44,7 @@ def legacy_requests(daemon):
                 assert HEADER.unpack_from(data) == (MAGIC, 1, 0, RESPONSE.size), name
                 status, path, size, rx, tx, ctl, ctl_size, abi, cap, caps = RESPONSE.unpack(data[HEADER.size:])
                 assert (status, abi, cap) == (0, version, capacity), (name, status, abi, cap)
-                assert caps & OWNERSHIP == OWNERSHIP and bool(caps & 1) == (version == 2), (name, caps)
+                assert bool(caps & 1) == (version == 2), (name, caps)
                 backing = Path(os.fsdecode(path.split(b"\0", 1)[0]))
                 assert backing.stat().st_size >= size and 0 < rx < tx < ctl < size and ctl + ctl_size <= size
             finally:
@@ -82,14 +81,12 @@ def sdk_attempt(provider, expected_status, expected_fd_delta):
 
 def old_responses(provider):
     cases = (
-        ("legacy", 1, 0, True, 0, 0x5A4C5350, "incompatible daemon registration: UnsupportedUdpOwnershipProtocol"),
-        ("v2-no-ownership", 2, 1, True, 0, 0x5A4C5350, "incompatible daemon registration: UnsupportedUdpOwnershipProtocol"),
-        ("prepare-only", 1, 1 << 34, True, 0, 0x5A4C5350, "incompatible daemon registration: UnsupportedUdpOwnershipProtocol"),
-        ("activate-only", 1, 1 << 35, True, 0, 0x5A4C5350, "incompatible daemon registration: UnsupportedUdpOwnershipProtocol"),
-        ("wrong-layout", 1, OWNERSHIP, True, 0, 0x5A4C5350, "incompatible daemon registration: LayoutMismatch"),
-        ("bad-shm-magic", 2, OWNERSHIP | 1, True, 0, 0xDEADBEEF, None),
-        ("missing-fds", 2, OWNERSHIP | 1, False, 0, 0x5A4C5350, None),
-        ("daemon-error", 2, OWNERSHIP | 1, False, -5, 0x5A4C5350, None),
+        ("legacy", 1, 0, True, 0, 0x5A4C5350, None),
+        ("v2-no-ownership", 2, 1, True, 0, 0x5A4C5350, None),
+        ("wrong-layout", 1, 1, True, 0, 0x5A4C5350, "incompatible daemon registration: LayoutMismatch"),
+        ("bad-shm-magic", 2, 1, True, 0, 0xDEADBEEF, None),
+        ("missing-fds", 2, 1, False, 0, 0x5A4C5350, None),
+        ("daemon-error", 2, 1, False, -5, 0x5A4C5350, None),
     )
     for name, abi_ver, caps, send_fds, resp_status, pool_magic, expected_log in cases:
         with tempfile.TemporaryDirectory(prefix="abi-compat-", dir="/tmp") as scratch:

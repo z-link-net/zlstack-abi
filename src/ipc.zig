@@ -14,10 +14,10 @@ pub const NEG_CAP_DYNAMIC_RING: u64 = contract.capabilities.ipc.dynamic_ring;
 /// 注册响应中的能力位，与 SHM 能力位相互独立。
 pub const NEG_CAP_DNS_CONFIG: u64 = contract.capabilities.ipc.dns_config;
 pub const NEG_CAP_UDP_AUTO: u64 = contract.capabilities.ipc.udp_auto;
-/// 仅允许 prepare 命令；并不启用 UDP 所有权。
-pub const NEG_CAP_UDP_OWNERSHIP_PREPARE: u64 = contract.capabilities.ipc.udp_ownership_prepare;
-/// 允许 activate 命令；与 prepare 能力位相互独立。
-pub const NEG_CAP_UDP_OWNERSHIP_ACTIVATE: u64 = contract.capabilities.ipc.udp_ownership_activate;
+/// PeerAddr v2：AcceptConn/AcceptBatch 响应与控制环 accept 条目携带对端地址/代际。
+/// 客户端在 RegisterAppReq.requested_abi_version 中传 3 请求；旧版 daemon 忽略并回 v2 无该位。
+pub const NEG_CAP_PEER_PASSTHROUGH_V2: u64 = contract.capabilities.ipc.peer_passthrough_v2;
+pub const ABI_VERSION_REQUEST_PEER_PASSTHROUGH_V2: u32 = 3;
 
 /// 返回 C ABI 能力位数值。用于 zl_capabilities()，不可混入 IPC 注册掩码。
 pub inline fn semanticCapMask(cap: metadata.Capability) u64 {
@@ -43,8 +43,6 @@ pub const IpcMsgType = enum(u8) {
     set_tls_crypto = contract.ipc.set_tls_crypto, // 阶段三：下发对称密钥开启网卡硬件 Inline TLS 卸载
     get_dns_config = contract.ipc.get_dns_config,
     bind_udp_auto = contract.ipc.bind_udp_auto,
-    prepare_udp_ownership = contract.ipc.prepare_udp_ownership,
-    activate_udp_ownership = contract.ipc.activate_udp_ownership,
 };
 
 /// IPC 消息头部魔数。单一真相源：contract manifest。
@@ -153,34 +151,6 @@ pub const RegisterAppResp = extern struct {
     negotiated_capabilities: u64 = 0,
 };
 
-/// 显式选择获取一个惰性侧车，并不代表获准将其用于 UDP。
-pub const PrepareUdpOwnershipReq = extern struct {
-    version: u32 = 1,
-    reserved: u32 = 0,
-};
-
-pub const PrepareUdpOwnershipResp = extern struct {
-    status: i32 = 0,
-    version: u32 = 1,
-    entry_count: u32 = 0,
-    reserved: u32 = 0,
-    mapped_bytes: u64 = 0,
-    incarnation: [16]u8 = [_]u8{0} ** 16,
-};
-
-pub const ActivateUdpOwnershipReq = extern struct {
-    version: u32 = 1,
-    reserved: u32 = 0,
-    incarnation: [16]u8 = [_]u8{0} ** 16,
-};
-
-pub const ActivateUdpOwnershipResp = extern struct {
-    status: i32 = 0,
-    version: u32 = 1,
-    reserved: u32 = 0,
-    incarnation: [16]u8 = [_]u8{0} ** 16,
-};
-
 /// 共享 UMEM 借出请求（指定 queue_id，默认 0）（历史任务 15）。
 pub const ShareUmemReq = extern struct {
     queue_id: u32 = 0,
@@ -253,7 +223,24 @@ pub const AcceptConnReq = extern struct {
 pub const AcceptConnResp = extern struct {
     status: i32,
     conn_id: u64,
+    /// 对端 IPv4（网络序字节，与 sockaddr_in.addr 同字节序）；peer_family=2 时有效。
+    peer_ip4: u32 = 0,
+    /// 对端端口（网络序字节，与 PeerAddr.port 一致）。
+    peer_port: u16 = 0,
+    /// 地址族：0=未知（IPv6/旧 daemon），2=AF_INET。
+    peer_family: u16 = 0,
+    /// 连接代际（daemon 单调递增，防 conn_id 复用 ABA）。
+    generation: u64 = 0,
+    /// 对端 IPv6（16 字节网络序）；peer_family=10 时有效。
+    peer_ip6: [16]u8 = [_]u8{0} ** 16,
 };
+
+/// 早期 AcceptConnResp 布局（旧版 daemon 响应长度）。
+pub const AcceptConnRespV1 = extern struct {
+    status: i32,
+    conn_id: u64,
+};
+pub const ACCEPT_CONN_RESP_LEGACY_SIZE: usize = @sizeOf(AcceptConnRespV1);
 
 /// 单次批量 accept 的最大连接数。响应载荷为固定大小数组，
 /// 每个连接附带一对 rx/tx eventfd（经 SCM_RIGHTS 传递，共 2*N 个 fd）。
@@ -273,7 +260,14 @@ pub const AcceptBatchResp = extern struct {
     count: u32,
     conn_ids: [ACCEPT_BATCH_MAX]u64 = [_]u64{0} ** ACCEPT_BATCH_MAX,
     queue_ids: [ACCEPT_BATCH_MAX]u8 = [_]u8{0} ** ACCEPT_BATCH_MAX,
+    /// v2 对端地址/代际（与 conn_ids 索引对齐）；旧 daemon 响应不含这些字段。
+    peer_ip4: [ACCEPT_BATCH_MAX]u32 = [_]u32{0} ** ACCEPT_BATCH_MAX,
+    peer_port: [ACCEPT_BATCH_MAX]u16 = [_]u16{0} ** ACCEPT_BATCH_MAX,
+    generation: [ACCEPT_BATCH_MAX]u64 = [_]u64{0} ** ACCEPT_BATCH_MAX,
+    peer_ip6: [ACCEPT_BATCH_MAX][16]u8 = [_][16]u8{[_]u8{0} ** 16} ** ACCEPT_BATCH_MAX,
 };
+/// v2 之前 AcceptBatchResp 的前缀长度（用于兼容旧版 daemon 响应）。
+pub const ACCEPT_BATCH_RESP_LEGACY_SIZE: usize = @offsetOf(AcceptBatchResp, "peer_ip4");
 
 pub const CloseConnReq = extern struct {
     conn_id: u64,
@@ -285,7 +279,7 @@ pub const CloseConnResp = extern struct {
 
 /// 单次批量 close 的最大连接数。raw 载荷大小：
 /// 4(count) + 4(padding) + 32*8(conn_ids) = 264B，远小于
-/// MAX_IPC_RECORD_BYTES(1024) - IpcHeader。单条 IPC 携带 32 个连接
+/// MAX_IPC_RECORD_BYTES(2048) - IpcHeader。单条 IPC 携带 32 个连接
 /// 替代 32 次逐连接 close_conn（每次一个 sendmsg 内核往返），
 /// 在 FIN 洪峰（批量断连）下根除 UDS 发送队列拥塞。
 /// 旧版/非批处理客户端继续使用 close_conn = 5（向后兼容 fallback）。
@@ -341,8 +335,6 @@ pub fn expectedRequestLen(msg_type: IpcMsgType) ?usize {
         .register_app => @sizeOf(RegisterAppReq),
         .get_dns_config => @sizeOf(GetDnsConfigReq),
         .bind_udp_auto => @sizeOf(BindUdpAutoReq),
-        .prepare_udp_ownership => @sizeOf(PrepareUdpOwnershipReq),
-        .activate_udp_ownership => @sizeOf(ActivateUdpOwnershipReq),
         .bind_port, .bind_port_all, .bind_udp_port => @sizeOf(BindPortReq),
         .connect_req => @sizeOf(ConnectReq),
         .accept_conn => @sizeOf(AcceptConnReq),
@@ -363,8 +355,6 @@ pub fn expectedResponseLen(msg_type: IpcMsgType) ?usize {
         .register_app => @sizeOf(RegisterAppResp),
         .get_dns_config => @sizeOf(GetDnsConfigResp),
         .bind_udp_auto => @sizeOf(BindUdpAutoResp),
-        .prepare_udp_ownership => @sizeOf(PrepareUdpOwnershipResp),
-        .activate_udp_ownership => @sizeOf(ActivateUdpOwnershipResp),
         .bind_port, .bind_port_all, .bind_udp_port => @sizeOf(BindPortResp),
         .connect_req => @sizeOf(ConnectResp),
         .accept_conn => @sizeOf(AcceptConnResp),
@@ -400,8 +390,6 @@ test "ipc: every message has the expected response payload size" {
             .set_tls_crypto => @sizeOf(SetTlsCryptoResp),
             .get_dns_config => @sizeOf(GetDnsConfigResp),
             .bind_udp_auto => @sizeOf(BindUdpAutoResp),
-            .prepare_udp_ownership => @sizeOf(PrepareUdpOwnershipResp),
-            .activate_udp_ownership => @sizeOf(ActivateUdpOwnershipResp),
         };
         try std.testing.expectEqual(expected_len, expectedResponseLen(msg_type));
     }
@@ -437,24 +425,16 @@ test "ipc: automatic UDP bind layout and capability" {
     try std.testing.expectEqual(@as(?usize, 4), expectedRequestLen(.bind_udp_auto));
 }
 
-test "ipc: ownership prepare layout and capability remain distinct" {
-    try std.testing.expectEqual(@as(u8, 18), @intFromEnum(IpcMsgType.prepare_udp_ownership));
-    try std.testing.expectEqual(@as(usize, 8), @sizeOf(PrepareUdpOwnershipReq));
-    try std.testing.expectEqual(@as(usize, 40), @sizeOf(PrepareUdpOwnershipResp));
-    try std.testing.expectEqual(@as(usize, 16), @offsetOf(PrepareUdpOwnershipResp, "mapped_bytes"));
-    try std.testing.expectEqual(@as(usize, 24), @offsetOf(PrepareUdpOwnershipResp, "incarnation"));
-    try std.testing.expectEqual(@as(u64, 0), NEG_CAP_UDP_OWNERSHIP_PREPARE & (NEG_CAP_DYNAMIC_RING | NEG_CAP_DNS_CONFIG | NEG_CAP_UDP_AUTO));
-    try std.testing.expectEqual(@as(?usize, 8), expectedRequestLen(.prepare_udp_ownership));
-    try std.testing.expectEqual(@as(?usize, 40), expectedResponseLen(.prepare_udp_ownership));
-}
-
-test "ipc: ownership activate layout and response remain distinct" {
-    try std.testing.expectEqual(@as(u8, 19), @intFromEnum(IpcMsgType.activate_udp_ownership));
-    try std.testing.expectEqual(@as(usize, 24), @sizeOf(ActivateUdpOwnershipReq));
-    try std.testing.expectEqual(@as(usize, 28), @sizeOf(ActivateUdpOwnershipResp));
-    try std.testing.expectEqual(@as(usize, 8), @offsetOf(ActivateUdpOwnershipReq, "incarnation"));
-    try std.testing.expectEqual(@as(usize, 12), @offsetOf(ActivateUdpOwnershipResp, "incarnation"));
-    try std.testing.expectEqual(@as(u64, 0), NEG_CAP_UDP_OWNERSHIP_ACTIVATE & (NEG_CAP_DYNAMIC_RING | NEG_CAP_DNS_CONFIG | NEG_CAP_UDP_AUTO | NEG_CAP_UDP_OWNERSHIP_PREPARE));
-    try std.testing.expectEqual(@as(?usize, 24), expectedRequestLen(.activate_udp_ownership));
-    try std.testing.expectEqual(@as(?usize, 28), expectedResponseLen(.activate_udp_ownership));
+test "ipc: peer passthrough v2 capability and accept response layout" {
+    try std.testing.expectEqual(@as(u6, 36), contract.capabilities.ipc.peer_passthrough_v2_bit);
+    try std.testing.expectEqual(@as(u64, 1 << 36), NEG_CAP_PEER_PASSTHROUGH_V2);
+    try std.testing.expectEqual(@as(usize, 48), @sizeOf(AcceptConnResp));
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(AcceptConnRespV1));
+    try std.testing.expectEqual(@as(usize, ACCEPT_CONN_RESP_LEGACY_SIZE), @sizeOf(AcceptConnRespV1));
+    try std.testing.expectEqual(@as(usize, 16), @offsetOf(AcceptConnResp, "peer_ip4"));
+    try std.testing.expectEqual(@as(usize, 24), @offsetOf(AcceptConnResp, "generation"));
+    try std.testing.expectEqual(@as(usize, 32), @offsetOf(AcceptConnResp, "peer_ip6"));
+    try std.testing.expectEqual(@as(usize, 584), ACCEPT_BATCH_RESP_LEGACY_SIZE);
+    try std.testing.expect(@sizeOf(AcceptBatchResp) <= MAX_IPC_RECORD_BYTES - @sizeOf(IpcHeader));
+    try std.testing.expectEqual(@as(usize, 2504), @sizeOf(AcceptBatchResp));
 }
