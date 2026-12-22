@@ -16,6 +16,7 @@ const ShmCloseSlot = types.ShmCloseSlot;
 const LendQueueGeometry = types.LendQueueGeometry;
 const POOL_LAYOUT_VERSION = types.POOL_LAYOUT_VERSION;
 const MAX_SHM_SHARDS = types.MAX_SHM_SHARDS;
+const DEFAULT_SHM_SHARDS = types.DEFAULT_SHM_SHARDS;
 const MAX_AF_XDP_QUEUES = types.MAX_AF_XDP_QUEUES;
 const MAX_LEND_STACK_PER_QUEUE = types.MAX_LEND_STACK_PER_QUEUE;
 const LIFECYCLE_RING_CAPACITY = types.LIFECYCLE_RING_CAPACITY;
@@ -41,10 +42,13 @@ pub fn hashFold(acc: *u64, val: u64) void {
     acc.* *%= 0x100000001b3;
 }
 
-pub fn computeLayoutHash() u64 {
+/// 池布局指纹。`shard_count` 参与折叠：动态子环表的长度与区域偏移
+/// 由池创建时的实际 shard 数决定，任何不匹配都必须在映射阶段 fail-closed。
+pub fn computeLayoutHashForShards(shard_count: usize) u64 {
     var h: u64 = 0xcbf29ce484222325;
     hashFold(&h, POOL_LAYOUT_VERSION);
     hashFold(&h, @as(u64, @intCast(MAX_SHM_SHARDS)));
+    hashFold(&h, @as(u64, @intCast(shard_count)));
     hashFold(&h, @as(u64, @intCast(MAX_AF_XDP_QUEUES)));
     hashFold(&h, @as(u64, @intCast(MAX_LEND_STACK_PER_QUEUE)));
     hashFold(&h, @as(u64, LIFECYCLE_RING_CAPACITY));
@@ -75,13 +79,21 @@ pub fn computeLayoutHash() u64 {
     return h;
 }
 
+/// 兼容调用：默认 shard 数（4）的布局指纹。
+pub fn computeLayoutHash() u64 {
+    return computeLayoutHashForShards(DEFAULT_SHM_SHARDS);
+}
+
 /// F3: 共享大页池各区（region）绝对偏移的单一权威源（自 ShmPool 原样迁出）。
 /// 此前该布局推算被手工复刻三处（ABI size 公式、ABI createOrOpen 偏移走位、
 /// zlcore ipc_client），任一 region 增删/重排都可能与另两处静默漂移。
 /// 现由本函数唯一确定：creator/consumer 均调用它，字段顺序与对齐规则集中一处。
-/// 区域顺序（均 64 字节对齐）：header, rx, tx, ref_counts, free_stack, lend_stack,
-///   close_ring, udp_rx_ring, buffers, control_shm。
+/// 区域顺序（均 64 字节对齐）：header, rx_sub_rings, udp_rx_sub_rings,
+///   rx, tx, ref_counts, free_stack, lend_stack, close_ring, udp_rx_ring,
+///   buffers, control_shm。
 pub const PoolRegionOffsets = struct {
+    rx_sub_rings: usize,
+    udp_rx_sub_rings: usize,
     rx_ring: usize,
     tx_ring: usize,
     ref_counts: usize,
@@ -104,6 +116,7 @@ pub const PoolValidationError = error{
     ParamMismatch,
     RingParamMismatch,
     InvalidRingCapacity,
+    InvalidShardCount,
     InvalidBufferParams,
     ShmTooSmall,
     InvalidAlignment,
@@ -119,7 +132,13 @@ pub fn poolRegionOffsets(buffer_count: u32, buffer_size: u32, ring_capacity: u32
 
 /// 校验几何参数并计算区域偏移；非法容量或算术溢出返回明确错误。
 pub fn checkedPoolRegionOffsets(buffer_count: u32, buffer_size: u32, ring_capacity: u32, control_capacity: u32) PoolValidationError!PoolRegionOffsets {
-    return checkedPoolRegionOffsetsWithHeaderSize(buffer_count, buffer_size, ring_capacity, control_capacity, @sizeOf(ShmPoolHeader));
+    return checkedPoolRegionOffsetsWithShards(buffer_count, buffer_size, ring_capacity, control_capacity, DEFAULT_SHM_SHARDS);
+}
+
+/// 按显式 shard_count 校验几何并计算区域偏移。
+pub fn checkedPoolRegionOffsetsWithShards(buffer_count: u32, buffer_size: u32, ring_capacity: u32, control_capacity: u32, shard_count: usize) PoolValidationError!PoolRegionOffsets {
+    if (shard_count == 0 or shard_count > MAX_SHM_SHARDS or (shard_count & (shard_count - 1)) != 0) return error.InvalidShardCount;
+    return checkedPoolRegionOffsetsWithHeaderSize(buffer_count, buffer_size, ring_capacity, control_capacity, shard_count, @sizeOf(ShmPoolHeader));
 }
 
 fn checkedAlignForward(value: usize, alignment: usize) PoolValidationError!usize {
@@ -134,20 +153,23 @@ fn appendPoolRegion(off: *usize, entry_size: usize, count: usize) PoolValidation
     return start;
 }
 
-fn checkedPoolRegionOffsetsWithHeaderSize(buffer_count: u32, buffer_size: u32, ring_capacity: u32, control_capacity: u32, header_size: usize) PoolValidationError!PoolRegionOffsets {
+fn checkedPoolRegionOffsetsWithHeaderSize(buffer_count: u32, buffer_size: u32, ring_capacity: u32, control_capacity: u32, shard_count: usize, header_size: usize) PoolValidationError!PoolRegionOffsets {
     if (buffer_count < 2 or buffer_size == 0) return error.InvalidBufferParams;
-    if (ring_capacity < MAX_SHM_SHARDS or (ring_capacity & (ring_capacity - 1)) != 0) return error.InvalidRingCapacity;
+    if (shard_count == 0 or shard_count > MAX_SHM_SHARDS or (shard_count & (shard_count - 1)) != 0) return error.InvalidShardCount;
+    if (ring_capacity < shard_count or (ring_capacity & (ring_capacity - 1)) != 0) return error.InvalidRingCapacity;
     if (control_capacity == 0 or (control_capacity & (control_capacity - 1)) != 0) return error.InvalidRingCapacity;
 
     const max_lend_entries = @max(buffer_count, try std.math.mul(u32, MAX_AF_XDP_QUEUES, MAX_LEND_STACK_PER_QUEUE));
     var off = try checkedAlignForward(header_size, 64);
+    const rx_sub_rings = try appendPoolRegion(&off, @sizeOf(ShmSubRing), shard_count);
+    const udp_rx_sub_rings = try appendPoolRegion(&off, @sizeOf(ShmSubRing), shard_count);
     const rx_ring = try appendPoolRegion(&off, @sizeOf(ShmSlot), ring_capacity);
     const tx_ring = try appendPoolRegion(&off, @sizeOf(ShmSlot), ring_capacity);
     const ref_counts = try appendPoolRegion(&off, @sizeOf(std.atomic.Value(u32)), buffer_count);
     const free_stack = try appendPoolRegion(&off, @sizeOf(u32), buffer_count);
     const lend_stack = try appendPoolRegion(&off, @sizeOf(u64), max_lend_entries);
     const close_ring = try appendPoolRegion(&off, @sizeOf(ShmCloseSlot), LIFECYCLE_RING_CAPACITY);
-    const udp_count = try std.math.mul(usize, DEFAULT_UDP_SUB_RING_CAPACITY, MAX_SHM_SHARDS);
+    const udp_count = try std.math.mul(usize, DEFAULT_UDP_SUB_RING_CAPACITY, shard_count);
     const udp_rx_ring = try appendPoolRegion(&off, @sizeOf(ShmUdpDesc), udp_count);
     const buffers = try appendPoolRegion(&off, buffer_size, buffer_count);
     const control_shm = off;
@@ -158,6 +180,8 @@ fn checkedPoolRegionOffsetsWithHeaderSize(buffer_count: u32, buffer_size: u32, r
     const control_size = try checkedAlignForward(try std.math.add(usize, control_accept_end, control_close_size), 64);
     off = try std.math.add(usize, off, control_size);
     return .{
+        .rx_sub_rings = rx_sub_rings,
+        .udp_rx_sub_rings = udp_rx_sub_rings,
         .rx_ring = rx_ring,
         .tx_ring = tx_ring,
         .ref_counts = ref_counts,
@@ -189,15 +213,18 @@ pub fn validateMappedPool(mapping: []u8, control_capacity: u32, control_version:
     const header: *const ShmPoolHeader = @ptrCast(@alignCast(mapping.ptr));
     if (header.magic != POOL_MAGIC) return error.InvalidMagic;
     if (header.version != 1) return error.InvalidVersion;
-    if (header.layout_hash == 0 or header.layout_hash != comptime computeLayoutHash()) return error.LayoutMismatch;
+    const shard_count: usize = header.shard_count;
+    if (shard_count == 0 or shard_count > MAX_SHM_SHARDS or (shard_count & (shard_count - 1)) != 0) return error.InvalidShardCount;
+    if (header.layout_hash == 0 or header.layout_hash != computeLayoutHashForShards(shard_count)) return error.LayoutMismatch;
     if (header.pool_size != mapping.len) return error.SizeMismatch;
 
     const buffer_count = header.buffer_count;
     const buffer_size = header.buffer_size;
     const ring_capacity = header.ring_capacity;
-    const reg = try checkedPoolRegionOffsets(buffer_count, buffer_size, ring_capacity, control_capacity);
+    const reg = try checkedPoolRegionOffsetsWithShards(buffer_count, buffer_size, ring_capacity, control_capacity, shard_count);
     if (reg.total_size != mapping.len) return error.SizeMismatch;
-    const sub_capacity = ring_capacity / @as(u32, @intCast(MAX_SHM_SHARDS));
+    if (ring_capacity < shard_count) return error.InvalidRingCapacity;
+    const sub_capacity = ring_capacity / @as(u32, @intCast(shard_count));
     if (header.ring_mask != ring_capacity - 1 or
         header.sub_ring_capacity != sub_capacity or header.sub_ring_mask != sub_capacity - 1 or
         header.lifecycle_ring_capacity != LIFECYCLE_RING_CAPACITY or header.lifecycle_ring_mask != LIFECYCLE_RING_CAPACITY - 1 or

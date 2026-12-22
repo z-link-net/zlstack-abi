@@ -7,7 +7,7 @@
 | Axis | Value |
 |---|---|
 | ABI | 0.1.0 |
-| Pool layout | 5 |
+| Pool layout | 6 |
 | Management | 1 |
 | SHM control | 1 / dynamic 2 |
 | SHM pool header | 1 |
@@ -146,7 +146,7 @@
 | `lend_chunks` | 4096 |
 | `umem_chunk_size` | 4096 |
 | `umem_headroom` | 256 |
-| `max_shm_shards` | 4 |
+| `max_shm_shards` | 16 |
 | `max_af_xdp_queues` | 4 |
 | `lifecycle_ring_capacity` | 65536 |
 | `udp_sub_ring_capacity` | 65536 |

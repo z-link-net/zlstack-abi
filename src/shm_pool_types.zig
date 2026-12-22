@@ -16,7 +16,11 @@ pub const ShmSlot = extern struct {
     desc: ShmDescriptor,
 };
 
+/// 子环数量的硬上限（ABI 契约上限）。实际池使用数量由
+/// `ShmPoolHeader.shard_count` 决定，必须是 2 的幂且位于 1..=MAX_SHM_SHARDS。
 pub const MAX_SHM_SHARDS: usize = contract.defaults.max_shm_shards;
+/// 未显式指定 shard_count 的旧 createOrOpen 调用使用的兼容默认值。
+pub const DEFAULT_SHM_SHARDS: usize = 4;
 
 pub const ShmSubRing = extern struct {
     write_index: std.atomic.Value(u64) align(64),
@@ -129,13 +133,15 @@ pub const ShmPoolHeader = extern struct {
     lifecycle_ring_capacity: u32 align(64),
     lifecycle_ring_mask: u32,
 
-    /// Per-Shard RX SPSC Sub-Rings (Daemon Shard i -> App)（历史任务 18）
-    rx_sub_rings: [MAX_SHM_SHARDS]ShmSubRing align(64),
+    /// v6 动态子环表几何：子环控制块不再内嵌固定长度数组，
+    /// 而是按本字段指定的数量（2 的幂，1..=MAX_SHM_SHARDS）紧随头部
+    /// 在独立 registry/region 中分配，支持 8/16 个 App worker 独立队列。
+    /// 每个 App shard i 拥有专属 RX 与 UDP sub-ring i。
+    shard_count: u32 align(64),
     sub_ring_capacity: u32 align(64),
     sub_ring_mask: u32,
 
-    /// P1 专属 UDP SPSC Sub-Rings (Daemon Shard i -> App UDP)
-    udp_rx_sub_rings: [MAX_SHM_SHARDS]ShmUdpSubRing align(64),
+    /// P1 专属 UDP SPSC Sub-Rings 容量 (Daemon Shard i -> App UDP)
     udp_sub_ring_capacity: u32 align(64),
     udp_sub_ring_mask: u32,
 
@@ -207,6 +213,22 @@ pub const LendQueueGeometry = extern struct {
 /// 双端 need_wakeup 标志位（P1-PERF 2026-09-08）。
 pub const SHM_FLAG_APP_SLEEPING: u32 = 1 << 0;
 pub const SHM_FLAG_DAEMON_SLEEPING: u32 = 1 << 1;
+pub const ShmWakeFlags = struct {
+    pub const APP_SLEEPING: u32 = SHM_FLAG_APP_SLEEPING;
+    pub const DAEMON_SLEEPING: u32 = SHM_FLAG_DAEMON_SLEEPING;
+    pub const APP_WORKER_SLEEPING_SHIFT: u5 = 2;
+    pub const MAX_SLEEP_WORKERS: usize = MAX_SHM_SHARDS;
+    pub const APP_WORKER_SLEEPING_MASK: u32 =
+        ((@as(u32, 1) << @intCast(MAX_SLEEP_WORKERS)) - 1) << APP_WORKER_SLEEPING_SHIFT;
+    pub const APP_TX_PENDING: u32 = 1 << 18;
+    pub const DAEMON_WAKE_AWARE: u32 = 1 << 19;
+
+    pub fn appWorkerSleepingBit(worker_index: usize) ?u32 {
+        if (worker_index >= MAX_SLEEP_WORKERS) return null;
+        const shift: u5 = @intCast(@as(usize, APP_WORKER_SLEEPING_SHIFT) + worker_index);
+        return @as(u32, 1) << shift;
+    }
+};
 /// 池布局指纹（FNV-1a 64）（P0-ABI-2026-10）。
 /// 折叠所有跨进程几何常量与关键类型布局；任何影响共享内存布局的
 /// 改动（含刻意 bump）必须同步 bump POOL_LAYOUT_VERSION。

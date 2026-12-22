@@ -68,7 +68,7 @@ test "P1 ShmPool: 专属 UDP SPSC Sub-Ring 批量读写" {
     for (0..batch_count) |i| {
         var d = test_desc;
         d.slot_id = @intCast(i + 100);
-        _ = pool.udpPushShard(i % shm_pool.MAX_SHM_SHARDS, d);
+        _ = pool.udpPushShard(i % shm_pool.DEFAULT_SHM_SHARDS, d);
     }
     try testing.expectEqual(@as(u64, batch_count), pool.udpRingOccupancy());
 

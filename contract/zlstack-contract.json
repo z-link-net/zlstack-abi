@@ -6,7 +6,7 @@
       "minor": 1,
       "patch": 0
     },
-    "pool_layout": 5,
+    "pool_layout": 6,
     "mgmt": 1,
     "shm_control": 1,
     "shm_control_dynamic": 2,
@@ -126,7 +126,7 @@
     "lend_chunks": 4096,
     "umem_chunk_size": 4096,
     "umem_headroom": 256,
-    "max_shm_shards": 4,
+    "max_shm_shards": 16,
     "max_af_xdp_queues": 4,
     "lifecycle_ring_capacity": 65536,
     "udp_sub_ring_capacity": 65536,

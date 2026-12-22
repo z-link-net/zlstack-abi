@@ -233,10 +233,10 @@ test "shm_pool: observed shared locks include allocator and each ring direction"
     try std.testing.expect(!pool.hasObservedSharedLock());
     const locks = [_]*std.atomic.Value(bool){
         &pool.header.alloc_lock,
-        &pool.header.rx_sub_rings[0].push_lock,
-        &pool.header.rx_sub_rings[0].drain_lock,
-        &pool.header.udp_rx_sub_rings[0].push_lock,
-        &pool.header.udp_rx_sub_rings[0].drain_lock,
+        &pool.rx_sub_rings[0].push_lock,
+        &pool.rx_sub_rings[0].drain_lock,
+        &pool.udp_rx_sub_rings[0].push_lock,
+        &pool.udp_rx_sub_rings[0].drain_lock,
     };
     for (locks) |lock| {
         lock.store(true, .release);
@@ -254,18 +254,18 @@ test "shm_pool: breakStuck lock helpers clear cross-process lock words" {
     defer deinitTestPool(&pool);
 
     pool.header.alloc_lock.store(true, .release);
-    pool.header.rx_sub_rings[0].push_lock.store(true, .release);
-    pool.header.rx_sub_rings[0].drain_lock.store(true, .release);
-    pool.header.udp_rx_sub_rings[0].push_lock.store(true, .release);
+    pool.rx_sub_rings[0].push_lock.store(true, .release);
+    pool.rx_sub_rings[0].drain_lock.store(true, .release);
+    pool.udp_rx_sub_rings[0].push_lock.store(true, .release);
 
     // 无主持锁（holder=0）：breakStuckPoolLocks 应判定为可救援并清零，返回 true。
     try std.testing.expect(pool.breakStuckPoolLocks());
     pool.breakStuckShardLocks();
 
     try std.testing.expect(!pool.header.alloc_lock.load(.acquire));
-    try std.testing.expect(!pool.header.rx_sub_rings[0].push_lock.load(.acquire));
-    try std.testing.expect(!pool.header.rx_sub_rings[0].drain_lock.load(.acquire));
-    try std.testing.expect(!pool.header.udp_rx_sub_rings[0].push_lock.load(.acquire));
+    try std.testing.expect(!pool.rx_sub_rings[0].push_lock.load(.acquire));
+    try std.testing.expect(!pool.rx_sub_rings[0].drain_lock.load(.acquire));
+    try std.testing.expect(!pool.udp_rx_sub_rings[0].push_lock.load(.acquire));
 }
 
 test "shm_pool: rxPushShardDetailed distinguishes ok/ring_full/lock_contended (B0)" {
@@ -285,9 +285,9 @@ test "shm_pool: rxPushShardDetailed distinguishes ok/ring_full/lock_contended (B
     // ring_full：环满后再写
     try std.testing.expectEqual(ShmPool.PushResult.ring_full, pool.rxPushShardDetailed(0, testDescriptor(999)));
     // lock_contended：持锁时 tryLockBounded 失败（即使环满也先判锁）
-    pool.header.rx_sub_rings[0].push_lock.store(true, .release);
+    pool.rx_sub_rings[0].push_lock.store(true, .release);
     try std.testing.expectEqual(ShmPool.PushResult.lock_contended, pool.rxPushShardDetailed(0, testDescriptor(1000)));
-    pool.header.rx_sub_rings[0].push_lock.store(false, .release);
+    pool.rx_sub_rings[0].push_lock.store(false, .release);
 }
 
 test "shm_pool: rxPushShardBatch empty batch is a no-op (B1)" {
@@ -298,7 +298,7 @@ test "shm_pool: rxPushShardBatch empty batch is a no-op (B1)" {
     const res = pool.rxPushShardBatch(0, empty);
     try std.testing.expectEqual(@as(usize, 0), res.pushed);
     try std.testing.expectEqual(ShmPool.PushResult.ok, res.status);
-    try std.testing.expectEqual(@as(u64, 0), pool.header.rx_sub_rings[0].write_index.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), pool.rx_sub_rings[0].write_index.load(.monotonic));
 }
 
 test "shm_pool: rxPushShardBatch full push preserves order and advances write_index (B1)" {
@@ -310,7 +310,7 @@ test "shm_pool: rxPushShardBatch full push preserves order and advances write_in
     const res = pool.rxPushShardBatch(0, &descs);
     try std.testing.expectEqual(@as(usize, 8), res.pushed);
     try std.testing.expectEqual(ShmPool.PushResult.ok, res.status);
-    try std.testing.expectEqual(@as(u64, 8), pool.header.rx_sub_rings[0].write_index.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 8), pool.rx_sub_rings[0].write_index.load(.monotonic));
     var out: [8]ShmDescriptor = undefined;
     const n = pool.drainRxRingForWorker(null, &out);
     try std.testing.expectEqual(@as(usize, 8), n);
@@ -333,7 +333,7 @@ test "shm_pool: rxPushShardBatch partial push reports ring_full with committed p
     const res = pool.rxPushShardBatch(0, &descs);
     try std.testing.expectEqual(@as(usize, 2), res.pushed);
     try std.testing.expectEqual(ShmPool.PushResult.ring_full, res.status);
-    try std.testing.expectEqual(@as(u64, cap), pool.header.rx_sub_rings[0].write_index.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, cap), pool.rx_sub_rings[0].write_index.load(.monotonic));
     var out: [32]ShmDescriptor = undefined;
     const n = pool.drainRxRingForWorker(null, &out);
     try std.testing.expectEqual(@as(usize, cap), n);
@@ -355,7 +355,7 @@ test "shm_pool: rxPushShardBatch on full ring pushes nothing (B1)" {
     const res = pool.rxPushShardBatch(0, &descs);
     try std.testing.expectEqual(@as(usize, 0), res.pushed);
     try std.testing.expectEqual(ShmPool.PushResult.ring_full, res.status);
-    try std.testing.expectEqual(@as(u64, cap), pool.header.rx_sub_rings[0].write_index.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, cap), pool.rx_sub_rings[0].write_index.load(.monotonic));
 }
 
 test "shm_pool: rxPushShardBatch lock_contended precedes ring_full (B1)" {
@@ -364,19 +364,19 @@ test "shm_pool: rxPushShardBatch lock_contended precedes ring_full (B1)" {
     defer deinitTestPool(&pool);
     var descs: [3]ShmDescriptor = undefined;
     for (&descs, 0..) |*d, k| d.* = testDescriptor(4000 + k);
-    pool.header.rx_sub_rings[0].push_lock.store(true, .release);
+    pool.rx_sub_rings[0].push_lock.store(true, .release);
     const res = pool.rxPushShardBatch(0, &descs);
     try std.testing.expectEqual(@as(usize, 0), res.pushed);
     try std.testing.expectEqual(ShmPool.PushResult.lock_contended, res.status);
-    pool.header.rx_sub_rings[0].push_lock.store(false, .release);
+    pool.rx_sub_rings[0].push_lock.store(false, .release);
     const res2 = pool.rxPushShardBatch(0, &descs);
     try std.testing.expectEqual(@as(usize, 3), res2.pushed);
     try std.testing.expectEqual(ShmPool.PushResult.ok, res2.status);
 }
 
-test "shm_pool: rxPushShardBatch maps shard_idx modulo MAX_SHM_SHARDS (B1)" {
-    // 分片映射：shard_idx % MAX_SHM_SHARDS(=4)，shard 0/4 同落 sub-ring 0，shard 1 落 sub-ring 1。
-    // 证实 flushAppDelivery 批量分组键须为 projectedShard % MAX_SHM_SHARDS。
+test "shm_pool: rxPushShardBatch maps shard_idx modulo pool shard_count (B1)" {
+    // 兼容默认 shard_count=4：shard 0/4 同落 sub-ring 0，shard 1 落 sub-ring 1；
+    // 动态池则按各自 header.shard_count 取模。
     var pool = try testPool(64);
     defer deinitTestPool(&pool);
     var d0: [2]ShmDescriptor = .{ testDescriptor(5000), testDescriptor(5001) };
@@ -385,12 +385,12 @@ test "shm_pool: rxPushShardBatch maps shard_idx modulo MAX_SHM_SHARDS (B1)" {
     const r4 = pool.rxPushShardBatch(4, &d4);
     try std.testing.expectEqual(@as(usize, 2), r0.pushed);
     try std.testing.expectEqual(@as(usize, 2), r4.pushed);
-    try std.testing.expectEqual(@as(u64, 4), pool.header.rx_sub_rings[0].write_index.load(.monotonic));
-    try std.testing.expectEqual(@as(u64, 0), pool.header.rx_sub_rings[1].write_index.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 4), pool.rx_sub_rings[0].write_index.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), pool.rx_sub_rings[1].write_index.load(.monotonic));
     var d1: [1]ShmDescriptor = .{testDescriptor(5004)};
     const r1 = pool.rxPushShardBatch(1, &d1);
     try std.testing.expectEqual(@as(usize, 1), r1.pushed);
-    try std.testing.expectEqual(@as(u64, 1), pool.header.rx_sub_rings[1].write_index.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 1), pool.rx_sub_rings[1].write_index.load(.monotonic));
 }
 
 test "shm_pool: repairTxBatchClaimant trims dead claimant's unpublished tail" {
@@ -533,9 +533,9 @@ test "shm_pool: poolRegionOffsets is the single source of truth for mapped layou
     );
 
     // 偏移单调递增 + 64 对齐（header 之后起）。
-    const seq = [_]usize{ reg.rx_ring, reg.tx_ring, reg.ref_counts, reg.free_stack, reg.lend_stack, reg.close_ring, reg.udp_rx_ring, reg.buffers, reg.control_shm };
+    const seq = [_]usize{ reg.rx_sub_rings, reg.udp_rx_sub_rings, reg.rx_ring, reg.tx_ring, reg.ref_counts, reg.free_stack, reg.lend_stack, reg.close_ring, reg.udp_rx_ring, reg.buffers, reg.control_shm };
     var prev_hdr = std.mem.alignForward(usize, @sizeOf(parent.ShmPoolHeader), 64);
-    try std.testing.expectEqual(prev_hdr, reg.rx_ring);
+    try std.testing.expectEqual(prev_hdr, reg.rx_sub_rings);
     for (seq) |off| {
         try std.testing.expectEqual(@as(usize, 0), off % 64);
         try std.testing.expect(off >= prev_hdr);
@@ -582,7 +582,7 @@ test "shm_pool: drain index anomaly recovery releases pending buffers (no leak)"
 
     const free_before = pool.header.free_stack_top;
     // 注入异常：shard 0 写游标跳到 read + sub_cap + 2（diff > sub_cap=2）。
-    const sub = &pool.header.rx_sub_rings[0];
+    const sub = &pool.rx_sub_rings[0];
     const r = sub.read_index.load(.monotonic);
     sub.write_index.store(r + pool.header.sub_ring_capacity + 2, .release);
 
@@ -775,4 +775,47 @@ test "shm_pool: ring operations use trusted geometry when shared header is mutat
     var got: ShmDescriptor = undefined;
     try testing.expect(pool.txPop(&got));
     try testing.expectEqual(@as(u64, 8), got.conn_id);
+}
+
+test "shm_pool: dynamic shard table supports 8 dedicated RX/UDP sub-rings without 4-shard aliasing" {
+    const path = "/dev/shm/zlstack_abi_dynamic_shards8_test";
+    _ = std.os.linux.unlink(path);
+    var pool = try ShmPool.createOrOpenWithShards(path, 64, 64, 64, 8, true);
+    defer {
+        pool.unlink();
+        pool.close();
+    }
+    try std.testing.expectEqual(@as(usize, 8), pool.rx_sub_rings.len);
+    try std.testing.expectEqual(@as(usize, 8), pool.udp_rx_sub_rings.len);
+    try std.testing.expectEqual(@as(u32, 8), pool.header.shard_count);
+    try std.testing.expectEqual(@as(u32, 8), pool.sub_ring_capacity);
+    try std.testing.expectEqual(@as(usize, 8 * parent.DEFAULT_UDP_SUB_RING_CAPACITY), pool.udp_rx_ring.len);
+
+    try std.testing.expect(pool.rxPushShard(7, testDescriptor(700)));
+    try std.testing.expectEqual(@as(u64, 1), pool.rx_sub_rings[7].write_index.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), pool.rx_sub_rings[3].write_index.load(.monotonic));
+    var out: [2]ShmDescriptor = undefined;
+    try std.testing.expectEqual(@as(usize, 1), pool.drainRxRingForWorker(7, &out));
+    try std.testing.expectEqual(@as(u64, 700), out[0].conn_id);
+
+    var udp_desc = std.mem.zeroes(parent.ShmUdpDesc);
+    udp_desc.slot_id = 9;
+    udp_desc.dst_port = 9443;
+    try std.testing.expect(pool.udpPushShard(7, udp_desc));
+    var udp_out: [1]parent.ShmUdpDesc = undefined;
+    try std.testing.expectEqual(@as(usize, 1), pool.drainUdpSubRingForWorker(7, &udp_out));
+    try std.testing.expectEqual(@as(u16, 9443), udp_out[0].dst_port);
+    try std.testing.expectEqual(@as(u64, 0), pool.udp_rx_sub_rings[3].write_index.load(.monotonic));
+
+    // 布局哈希按实际 shard 数区分。
+    try std.testing.expect(pool.header.layout_hash == parent.computeLayoutHashForShards(8));
+    try std.testing.expect(pool.header.layout_hash != parent.computeLayoutHash());
+}
+
+test "shm_pool: checked geometry rejects invalid shard counts" {
+    const control_capacity = shm_control.AppControlShm.RING_CAPACITY;
+    for ([_]usize{ 0, 3, 5, parent.MAX_SHM_SHARDS + 1 }) |shards| {
+        try std.testing.expectError(error.InvalidShardCount, ShmPool.checkedPoolRegionOffsetsWithShards(4, 64, 64, control_capacity, shards));
+    }
+    try std.testing.expectError(error.InvalidRingCapacity, ShmPool.checkedPoolRegionOffsetsWithShards(4, 64, 4, control_capacity, 8));
 }

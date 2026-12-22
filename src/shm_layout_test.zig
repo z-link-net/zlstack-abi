@@ -10,7 +10,7 @@ const shm_pool = @import("shm_pool.zig");
 
 test "shm layout: ShmPoolHeader size and key offsets are frozen" {
     const H = shm_pool.ShmPoolHeader;
-    try testing.expectEqual(@as(usize, 4224), @sizeOf(H));
+    try testing.expectEqual(@as(usize, 2240), @sizeOf(H));
     try testing.expectEqual(@as(usize, 64), @alignOf(H));
 
     try testing.expectEqual(@as(usize, 0), @offsetOf(H, "magic"));
@@ -41,23 +41,22 @@ test "shm layout: ShmPoolHeader size and key offsets are frozen" {
     try testing.expectEqual(@as(usize, 1344), @offsetOf(H, "close_read_index"));
     try testing.expectEqual(@as(usize, 1408), @offsetOf(H, "lifecycle_ring_capacity"));
     try testing.expectEqual(@as(usize, 1412), @offsetOf(H, "lifecycle_ring_mask"));
-    try testing.expectEqual(@as(usize, 1472), @offsetOf(H, "rx_sub_rings"));
-    try testing.expectEqual(@as(usize, 2496), @offsetOf(H, "sub_ring_capacity"));
-    try testing.expectEqual(@as(usize, 2500), @offsetOf(H, "sub_ring_mask"));
-    try testing.expectEqual(@as(usize, 2560), @offsetOf(H, "udp_rx_sub_rings"));
-    try testing.expectEqual(@as(usize, 3584), @offsetOf(H, "udp_sub_ring_capacity"));
-    try testing.expectEqual(@as(usize, 3588), @offsetOf(H, "udp_sub_ring_mask"));
-    try testing.expectEqual(@as(usize, 3648), @offsetOf(H, "lend_tx_mode"));
-    try testing.expectEqual(@as(usize, 3712), @offsetOf(H, "session_lookup_hits"));
-    try testing.expectEqual(@as(usize, 3776), @offsetOf(H, "session_lookup_misses"));
-    try testing.expectEqual(@as(usize, 3840), @offsetOf(H, "session_inserts"));
-    try testing.expectEqual(@as(usize, 3904), @offsetOf(H, "session_evictions"));
-    try testing.expectEqual(@as(usize, 3968), @offsetOf(H, "layout_hash"));
-    try testing.expectEqual(@as(usize, 4032), @offsetOf(H, "alloc_lock_holder"));
-    try testing.expectEqual(@as(usize, 4096), @offsetOf(H, "tx_batch_claimant"));
-    try testing.expectEqual(@as(usize, 4160), @offsetOf(H, "close_batch_claimant"));
-    try testing.expectEqual(@as(usize, 4168), @offsetOf(H, "_hdr_pad"));
-    try testing.expectEqual(@as(usize, 4224), @offsetOf(H, "_hdr_pad") + 56);
+    try testing.expectEqual(@as(usize, 1472), @offsetOf(H, "shard_count"));
+    try testing.expectEqual(@as(usize, 1536), @offsetOf(H, "sub_ring_capacity"));
+    try testing.expectEqual(@as(usize, 1540), @offsetOf(H, "sub_ring_mask"));
+    try testing.expectEqual(@as(usize, 1600), @offsetOf(H, "udp_sub_ring_capacity"));
+    try testing.expectEqual(@as(usize, 1604), @offsetOf(H, "udp_sub_ring_mask"));
+    try testing.expectEqual(@as(usize, 1664), @offsetOf(H, "lend_tx_mode"));
+    try testing.expectEqual(@as(usize, 1728), @offsetOf(H, "session_lookup_hits"));
+    try testing.expectEqual(@as(usize, 1792), @offsetOf(H, "session_lookup_misses"));
+    try testing.expectEqual(@as(usize, 1856), @offsetOf(H, "session_inserts"));
+    try testing.expectEqual(@as(usize, 1920), @offsetOf(H, "session_evictions"));
+    try testing.expectEqual(@as(usize, 1984), @offsetOf(H, "layout_hash"));
+    try testing.expectEqual(@as(usize, 2048), @offsetOf(H, "alloc_lock_holder"));
+    try testing.expectEqual(@as(usize, 2112), @offsetOf(H, "tx_batch_claimant"));
+    try testing.expectEqual(@as(usize, 2176), @offsetOf(H, "close_batch_claimant"));
+    try testing.expectEqual(@as(usize, 2184), @offsetOf(H, "_hdr_pad"));
+    try testing.expectEqual(@as(usize, 2240), @offsetOf(H, "_hdr_pad") + 56);
 }
 
 test "shm layout: ring and slot layouts are frozen" {
@@ -132,6 +131,6 @@ test "shm layout: AppControlShm layout is frozen" {
 }
 
 test "shm layout: layout hash baseline is frozen" {
-    try testing.expectEqual(@as(u64, 5), shm_pool.POOL_LAYOUT_VERSION);
-    try testing.expectEqual(@as(u64, 7002059228566075174), shm_pool.computeLayoutHash());
+    try testing.expectEqual(@as(u64, 6), shm_pool.POOL_LAYOUT_VERSION);
+    try testing.expectEqual(@as(u64, 15488981634538804591), shm_pool.computeLayoutHash());
 }

@@ -18,7 +18,7 @@
 | 版本轴 | 当前位置 | 语义 | 何时 bump |
 |--------|----------|------|-----------|
 | **ABI semver** | `0.1.0`（三处同步：`metadata.zig`、`build.zig.zon`、C 头 `ZLSTACK_ABI_VERSION_*`） | 面向 C/SDK 用户的**符号契约**稳定性 | 见 §2 规则表 |
-| **SHM 池布局版本** | `POOL_LAYOUT_VERSION = 5`（`shm_pool_types.zig`，取自合约 `versions.pool_layout`） | daemon↔app **共享内存二进制布局**兼容性 | 任何影响池布局的字段/常量/对齐改动 |
+| **SHM 池布局版本** | `POOL_LAYOUT_VERSION = 6`（`shm_pool_types.zig`，取自合约 `versions.pool_layout`） | daemon↔app **共享内存二进制布局**兼容性 | 任何影响池布局的字段/常量/对齐改动 |
 | **控制环 ABI 版本** | `SHM_ABI_VERSION_1`（固定 32768）/ `SHM_ABI_VERSION_2`（动态 65536/131072）（`shm_control.zig`） | `AppControlShm` accept/close 环的**容量寻址模式** | 需要动态环容量时按能力位协商，非破坏式 |
 
 > 关键区分：**ABI semver 不变不代表 SHM 布局可随意改**。两个进程即使链接同一
@@ -45,10 +45,19 @@
 
 ## 3. SHM 池布局版本与 layout_hash 迁移
 
-当前 `POOL_LAYOUT_VERSION = 5`（合约 `contract/zlstack-contract.json` 的 `versions.pool_layout`，
+当前 `POOL_LAYOUT_VERSION = 6`（合约 `contract/zlstack-contract.json` 的 `versions.pool_layout`，
 `shm_pool_types.zig` 直接取该值）。v1 → v5 期间的布局断点包括：删除池内 accept ring
 （accept 统一迁入 `AppControlShm`）、移除 `LEGACY_HEADER_SIZE = 3712` 旧头部常量。
 因此「pool layout = 1」的旧描述与当前源码不符。
+
+v5 → v6 断点（动态子环表，消除固定 4 sub-ring 共享数组）：`ShmPoolHeader` 中
+`rx_sub_rings[4]` / `udp_rx_sub_rings[4]` 两个固定数组被删除，替换为 `shard_count`
+及独立 SHM region 中的动态表；`ShmPoolHeader` 大小由 4224B 收缩到 2240B，
+`udp_rx_ring` 按 `shard_count × DEFAULT_UDP_SUB_RING_CAPACITY` 分配；布局指纹改为
+`computeLayoutHashForShards(shard_count)`（默认 4 shard 兼容入口仍为 `computeLayoutHash()`）。
+daemon 按 `nextPowerOfTwo(max(app_shard_count, min(worker_count, MAX_SHM_SHARDS)))`
+创建池，zlcore/zlwebserver 从映射头读取实际 `shard_count` 并建立每 worker 专属消费映射。
+旧 v5 池必须在停机排空后删除并由新版本重建。
 
 `ShmPoolHeader.layout_hash` 是 FNV-1a 64 位指纹（offset basis `0xcbf29ce484222325`、
 prime `0x100000001b3`），由 `computeLayoutHash()` 折叠：`POOL_LAYOUT_VERSION`、

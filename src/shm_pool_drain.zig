@@ -6,19 +6,20 @@ const __shm_pool_types = @import("shm_pool_types.zig");
 
 const ShmDescriptor = ipc.ShmDescriptor;
 const ShmUdpDesc = __shm_pool_types.ShmUdpDesc;
-const MAX_SHM_SHARDS = __shm_pool_types.MAX_SHM_SHARDS;
 
 pub fn drainRxRingForWorker(self: anytype, caller_worker_id: ?u16, out_descs: []ShmDescriptor) usize {
     if (out_descs.len == 0) return 0;
+    const shard_count = self.rx_sub_rings.len;
+    if (shard_count == 0) return 0;
     const sub_cap = self.sub_ring_capacity;
     const sub_mask = self.sub_ring_mask;
-    const start_shard = if (caller_worker_id) |wid| (wid % MAX_SHM_SHARDS) else 0;
+    const start_shard = if (caller_worker_id) |wid| (wid % shard_count) else 0;
 
     var total_popped: usize = 0;
     var step: usize = 0;
-    while (step < MAX_SHM_SHARDS and total_popped < out_descs.len) : (step += 1) {
-        const s = (start_shard + step) % MAX_SHM_SHARDS;
-        const sub_ring = &self.header.rx_sub_rings[s];
+    while (step < shard_count and total_popped < out_descs.len) : (step += 1) {
+        const s = (start_shard + step) % shard_count;
+        const sub_ring = &self.rx_sub_rings[s];
 
         // 非阻塞 tryLock: 保证同一时刻只有一个 worker 收割该 sub-ring
         if (sub_ring.drain_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
@@ -70,15 +71,17 @@ pub fn drainRxRingForWorker(self: anytype, caller_worker_id: ?u16, out_descs: []
 
 pub fn drainUdpSubRingForWorker(self: anytype, caller_worker_id: ?u16, out_descs: []ShmUdpDesc) usize {
     if (out_descs.len == 0) return 0;
+    const shard_count = self.udp_rx_sub_rings.len;
+    if (shard_count == 0) return 0;
     const sub_cap = self.udp_sub_ring_capacity;
     const sub_mask = self.udp_sub_ring_mask;
-    const start_shard = if (caller_worker_id) |wid| (wid % MAX_SHM_SHARDS) else 0;
+    const start_shard = if (caller_worker_id) |wid| (wid % shard_count) else 0;
 
     var total_popped: usize = 0;
     var step: usize = 0;
-    while (step < MAX_SHM_SHARDS and total_popped < out_descs.len) : (step += 1) {
-        const s = (start_shard + step) % MAX_SHM_SHARDS;
-        const sub_ring = &self.header.udp_rx_sub_rings[s];
+    while (step < shard_count and total_popped < out_descs.len) : (step += 1) {
+        const s = (start_shard + step) % shard_count;
+        const sub_ring = &self.udp_rx_sub_rings[s];
 
         // 非阻塞 tryLock: 保证同一时刻只有一个 worker 收割该 sub-ring
         if (sub_ring.drain_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {

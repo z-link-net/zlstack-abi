@@ -348,19 +348,19 @@ test "shm_pool: aggregate RX ring capacity covers every shard" {
     // 逐分片验证 push/drain。
     var pool = try testPool(4);
     defer deinitTestPool(&pool);
-    for (0..parent.MAX_SHM_SHARDS) |shard| {
+    for (0..parent.DEFAULT_SHM_SHARDS) |shard| {
         try std.testing.expect(pool.rxPushShard(shard, testDescriptor(300 + shard)));
     }
     var out: [4]ShmDescriptor = undefined;
     try std.testing.expectEqual(@as(usize, 4), pool.drainRxRingForWorker(null, &out));
-    for (0..parent.MAX_SHM_SHARDS) |shard| {
+    for (0..parent.DEFAULT_SHM_SHARDS) |shard| {
         try std.testing.expectEqual(@as(u64, 300 + shard), out[shard].conn_id);
     }
-    for (0..parent.MAX_SHM_SHARDS) |shard| {
+    for (0..parent.DEFAULT_SHM_SHARDS) |shard| {
         try std.testing.expect(pool.rxPushShard(shard, testDescriptor(400 + shard)));
     }
     try std.testing.expectEqual(@as(usize, 4), pool.drainRxRingForWorker(null, &out));
-    for (0..parent.MAX_SHM_SHARDS) |shard| {
+    for (0..parent.DEFAULT_SHM_SHARDS) |shard| {
         try std.testing.expectEqual(@as(u64, 400 + shard), out[shard].conn_id);
     }
 }

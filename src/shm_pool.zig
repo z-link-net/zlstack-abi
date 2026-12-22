@@ -57,6 +57,7 @@ pub inline fn unpackHead(head: u64) struct { tag: u32, chunk: u32 } {
 
 pub const ShmSlot = __shm_pool_types.ShmSlot;
 pub const MAX_SHM_SHARDS = __shm_pool_types.MAX_SHM_SHARDS;
+pub const DEFAULT_SHM_SHARDS = __shm_pool_types.DEFAULT_SHM_SHARDS;
 pub const ShmSubRing = __shm_pool_types.ShmSubRing;
 pub const UdpDescFlags = __shm_pool_types.UdpDescFlags;
 pub const ShmUdpDesc = __shm_pool_types.ShmUdpDesc;
@@ -72,6 +73,7 @@ pub const MAX_LEND_STACK_PER_QUEUE = __shm_pool_types.MAX_LEND_STACK_PER_QUEUE;
 pub const LendQueueGeometry = __shm_pool_types.LendQueueGeometry;
 pub const SHM_FLAG_APP_SLEEPING = __shm_pool_types.SHM_FLAG_APP_SLEEPING;
 pub const SHM_FLAG_DAEMON_SLEEPING = __shm_pool_types.SHM_FLAG_DAEMON_SLEEPING;
+pub const ShmWakeFlags = __shm_pool_types.ShmWakeFlags;
 
 /// alloc_lock 持锁者身份编码：高 32 位 pid（bitcast），低 32 位（P1-ABI-2026-10）
 /// 为 creator 启动魔数（当前恒 0；保留供后续救援协议扩展）。0 = 无主/空闲。
@@ -87,6 +89,7 @@ pub inline fn decodeLockHolderPid(holder: u64) ?i32 {
 pub const POOL_LAYOUT_VERSION = __shm_pool_types.POOL_LAYOUT_VERSION;
 const hashFold = __shm_pool_layout.hashFold;
 pub const computeLayoutHash = __shm_pool_layout.computeLayoutHash;
+pub const computeLayoutHashForShards = __shm_pool_layout.computeLayoutHashForShards;
 pub const processIsAlive = __shm_pool_layout.processIsAlive;
 
 pub const LendTxMode = __shm_pool_types.LendTxMode;
@@ -103,6 +106,9 @@ pub const ShmPool = struct {
     header: *ShmPoolHeader,
 
     // 内存区域指针
+    /// 动态 per-shard RX / UDP 子环控制块（长度 = header.shard_count）。
+    rx_sub_rings: []ShmSubRing,
+    udp_rx_sub_rings: []ShmUdpSubRing,
     rx_ring: []ShmSlot,
     tx_ring: []ShmSlot,
     ref_counts: []std.atomic.Value(u32),
@@ -113,7 +119,7 @@ pub const ShmPool = struct {
     lend_stack: []u64,
     /// 连接关闭无锁环（accept 已统一走 AppControlShm）（历史任务 17）
     close_ring: []ShmCloseSlot,
-    /// 专属 UDP RX 描述符数组（4 Shards * 16384 槽位）（P1）
+    /// 专属 UDP RX 描述符数组（shard_count * DEFAULT_UDP_SUB_RING_CAPACITY）
     udp_rx_ring: []ShmUdpDesc,
     /// 方案 01: 跨进程无锁生命周期控制环 (AppControlShm)
     control_shm: *shm_control.AppControlShm,
@@ -197,6 +203,7 @@ pub const ShmPool = struct {
     pub const PoolValidationError = __shm_pool_layout.PoolValidationError;
     pub const poolRegionOffsets = __shm_pool_layout.poolRegionOffsets;
     pub const checkedPoolRegionOffsets = __shm_pool_layout.checkedPoolRegionOffsets;
+    pub const checkedPoolRegionOffsetsWithShards = __shm_pool_layout.checkedPoolRegionOffsetsWithShards;
     pub const validateMappedPool = __shm_pool_layout.validateMappedPool;
     pub const calculateRequiredSize = __shm_pool_layout.calculateRequiredSize;
     pub const calculateRequiredSizeWithControlCapacity = __shm_pool_layout.calculateRequiredSizeWithControlCapacity;
@@ -239,7 +246,32 @@ pub const ShmPool = struct {
         is_creator: bool,
         allocator: std.mem.Allocator,
     ) !Self {
-        return openWithOptions(path, buffer_count, buffer_size, ring_capacity, control_capacity, control_version, is_creator, false, allocator);
+        return openWithOptions(path, buffer_count, buffer_size, ring_capacity, control_capacity, control_version, DEFAULT_SHM_SHARDS, is_creator, false, allocator);
+    }
+
+    /// 显式 shard_count 的 createOrOpen（动态子环表）。
+    pub fn createOrOpenWithShards(
+        path: []const u8,
+        buffer_count: u32,
+        buffer_size: u32,
+        ring_capacity: u32,
+        shard_count: usize,
+        is_creator: bool,
+    ) !Self {
+        return createOrOpenWithControlCapacityAndShards(path, buffer_count, buffer_size, ring_capacity, shm_control.AppControlShm.RING_CAPACITY, shm_control.SHM_ABI_VERSION_1, shard_count, is_creator);
+    }
+
+    pub fn createOrOpenWithControlCapacityAndShards(
+        path: []const u8,
+        buffer_count: u32,
+        buffer_size: u32,
+        ring_capacity: u32,
+        control_capacity: u32,
+        control_version: u32,
+        shard_count: usize,
+        is_creator: bool,
+    ) !Self {
+        return openWithOptions(path, buffer_count, buffer_size, ring_capacity, control_capacity, control_version, shard_count, is_creator, false, std.heap.c_allocator);
     }
 
     /// 创建一个新池，不打开也不截断已存在的路径。
@@ -251,7 +283,20 @@ pub const ShmPool = struct {
         control_capacity: u32,
         control_version: u32,
     ) !Self {
-        return openWithOptions(path, buffer_count, buffer_size, ring_capacity, control_capacity, control_version, true, true, std.heap.c_allocator);
+        return openWithOptions(path, buffer_count, buffer_size, ring_capacity, control_capacity, control_version, DEFAULT_SHM_SHARDS, true, true, std.heap.c_allocator);
+    }
+
+    /// 显式 shard_count 的独占创建入口（生产 daemon 使用）。
+    pub fn createExclusiveWithControlCapacityAndShards(
+        path: []const u8,
+        buffer_count: u32,
+        buffer_size: u32,
+        ring_capacity: u32,
+        control_capacity: u32,
+        control_version: u32,
+        shard_count: usize,
+    ) !Self {
+        return openWithOptions(path, buffer_count, buffer_size, ring_capacity, control_capacity, control_version, shard_count, true, true, std.heap.c_allocator);
     }
 
     fn openWithOptions(
@@ -261,12 +306,13 @@ pub const ShmPool = struct {
         ring_capacity: u32,
         control_capacity: u32,
         control_version: u32,
+        shard_count: usize,
         is_creator: bool,
         exclusive: bool,
         allocator: std.mem.Allocator,
     ) !Self {
         // 创建参数与外部映射使用同一 checked 布局源，异常几何必须返回错误。
-        var reg = try checkedPoolRegionOffsets(buffer_count, buffer_size, ring_capacity, control_capacity);
+        var reg = try checkedPoolRegionOffsetsWithShards(buffer_count, buffer_size, ring_capacity, control_capacity, shard_count);
         try validateControlParams(control_capacity, control_version);
         const mapped_size = reg.total_size;
         const max_lend_entries = reg.max_lend_entries;
@@ -340,11 +386,14 @@ pub const ShmPool = struct {
         if (!is_creator) {
             if (header.buffer_count != buffer_count or header.buffer_size != buffer_size) return error.ParamMismatch;
             if (header.ring_capacity != ring_capacity) return error.RingParamMismatch;
+            if (header.shard_count != shard_count) return error.ParamMismatch;
         }
         const base_addr = @intFromPtr(mmap_ptr.ptr);
 
         // 计算偏移量：开源 1.0 正式废弃零 hash 旧池回退兼容，
         // 所有 region 偏移统一以 ShmPoolHeader 官方结构对齐计算。
+        const rx_sub_rings_ptr = base_addr + reg.rx_sub_rings;
+        const udp_rx_sub_rings_ptr = base_addr + reg.udp_rx_sub_rings;
         const rx_ring_ptr = base_addr + reg.rx_ring;
         const tx_ring_ptr = base_addr + reg.tx_ring;
         const ref_counts_ptr = base_addr + reg.ref_counts;
@@ -362,20 +411,22 @@ pub const ShmPool = struct {
             control_shm_inst.initWithCapacity(control_capacity, control_version);
         }
 
-        const sub_cap_trusted: u32 = @intCast(@max(1, ring_capacity / @as(u32, @intCast(MAX_SHM_SHARDS))));
+        const sub_cap_trusted: u32 = @intCast(ring_capacity / shard_count);
         const self = Self{
             .fd = fd,
             .hugepage_path = hugepage_path,
             .path_allocator = allocator,
             .mapped_size = mapped_size,
             .header = header,
+            .rx_sub_rings = @as([*]ShmSubRing, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(rx_sub_rings_ptr)))))[0..shard_count],
+            .udp_rx_sub_rings = @as([*]ShmSubRing, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(udp_rx_sub_rings_ptr)))))[0..shard_count],
             .rx_ring = @as([*]ShmSlot, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(rx_ring_ptr)))))[0..ring_capacity],
             .tx_ring = @as([*]ShmSlot, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(tx_ring_ptr)))))[0..ring_capacity],
             .ref_counts = @as([*]std.atomic.Value(u32), @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(ref_counts_ptr)))))[0..buffer_count],
             .free_stack = @as([*]u32, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(free_stack_ptr)))))[0..buffer_count],
             .lend_stack = @as([*]u64, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(lend_stack_ptr)))))[0..max_lend_entries],
             .close_ring = @as([*]ShmCloseSlot, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(close_ring_ptr)))))[0..LIFECYCLE_RING_CAPACITY],
-            .udp_rx_ring = @as([*]ShmUdpDesc, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(udp_rx_ring_ptr)))))[0 .. DEFAULT_UDP_SUB_RING_CAPACITY * MAX_SHM_SHARDS],
+            .udp_rx_ring = @as([*]ShmUdpDesc, @ptrCast(@alignCast(@as([*]u8, @ptrFromInt(udp_rx_ring_ptr)))))[0 .. DEFAULT_UDP_SUB_RING_CAPACITY * shard_count],
             .buffers = @as([*]u8, @ptrFromInt(buffers_ptr))[0..buffers_size],
             .control_shm = control_shm_inst,
             .control_shm_offset = @intCast(control_shm_offset),
@@ -395,7 +446,8 @@ pub const ShmPool = struct {
             header.magic = POOL_MAGIC;
             header.version = 1;
             header.pool_size = mapped_size;
-            header.layout_hash = computeLayoutHash();
+            header.shard_count = @intCast(shard_count);
+            header.layout_hash = computeLayoutHashForShards(shard_count);
             header.alloc_lock_holder = std.atomic.Value(u64).init(0);
             header.tx_batch_claimant = std.atomic.Value(u64).init(0);
             header.close_batch_claimant = std.atomic.Value(u64).init(0);
@@ -434,7 +486,7 @@ pub const ShmPool = struct {
 
             header.sub_ring_capacity = sub_cap_trusted;
             header.sub_ring_mask = sub_cap_trusted - 1;
-            for (&header.rx_sub_rings) |*sr| {
+            for (self.rx_sub_rings) |*sr| {
                 sr.write_index = std.atomic.Value(u64).init(0);
                 sr.read_index = std.atomic.Value(u64).init(0);
                 sr.drain_lock = std.atomic.Value(bool).init(false);
@@ -443,7 +495,7 @@ pub const ShmPool = struct {
 
             header.udp_sub_ring_capacity = DEFAULT_UDP_SUB_RING_CAPACITY;
             header.udp_sub_ring_mask = DEFAULT_UDP_SUB_RING_CAPACITY - 1;
-            for (&header.udp_rx_sub_rings) |*sr| {
+            for (self.udp_rx_sub_rings) |*sr| {
                 sr.write_index = std.atomic.Value(u64).init(0);
                 sr.read_index = std.atomic.Value(u64).init(0);
                 sr.drain_lock = std.atomic.Value(bool).init(false);
@@ -684,10 +736,10 @@ pub const ShmPool = struct {
     /// 它只能检测观察到的竞争，不能建立静默状态。
     pub fn hasObservedSharedLock(self: *const Self) bool {
         if (self.header.alloc_lock.load(.acquire)) return true;
-        for (&self.header.rx_sub_rings) |*sr| {
+        for (self.rx_sub_rings) |*sr| {
             if (sr.push_lock.load(.acquire) or sr.drain_lock.load(.acquire)) return true;
         }
-        for (&self.header.udp_rx_sub_rings) |*sr| {
+        for (self.udp_rx_sub_rings) |*sr| {
             if (sr.push_lock.load(.acquire) or sr.drain_lock.load(.acquire)) return true;
         }
         return false;
@@ -727,11 +779,11 @@ pub const ShmPool = struct {
     /// 已死的写入最多留下一个未发布的 slot（sequence 模式下单消费者只读到
     /// 最后发布位，不会读到半成品）。
     pub fn breakStuckShardLocks(self: *Self) void {
-        for (&self.header.rx_sub_rings) |*sr| {
+        for (self.rx_sub_rings) |*sr| {
             sr.push_lock.store(false, .release);
             sr.drain_lock.store(false, .release);
         }
-        for (&self.header.udp_rx_sub_rings) |*sr| {
+        for (self.udp_rx_sub_rings) |*sr| {
             sr.push_lock.store(false, .release);
             sr.drain_lock.store(false, .release);
         }
@@ -801,8 +853,8 @@ pub const ShmPool = struct {
     /// 按 Shard 写入专属 RX Sub-Ring (MPSC: 多生产者原子锁互斥，单消费者无锁)
     /// 返回三态结果：ok / ring_full / lock_contended (Z-4)
     pub fn rxPushShardDetailed(self: *Self, shard_idx: usize, desc: ShmDescriptor) PushResult {
-        const s = shard_idx % MAX_SHM_SHARDS;
-        const ring = &self.header.rx_sub_rings[s];
+        const s = shard_idx % self.rx_sub_rings.len;
+        const ring = &self.rx_sub_rings[s];
 
         // 修复 B2: 多个写者（IO worker、UDS 冲刷、App 转发）并发写入时加锁，防止丢描述符与覆写
         // P2: 复用 SpinLock 的有界自旋 + yield 退避，持锁者崩溃时不再 100% 热旋
@@ -829,8 +881,8 @@ pub const ShmPool = struct {
     /// 批量写入专属 RX Sub-Ring (Z-1 / O1): 单次持锁写入整批，摊销自旋锁开销
     pub fn rxPushShardBatch(self: *Self, shard_idx: usize, descs: []const ShmDescriptor) struct { pushed: usize, status: PushResult } {
         if (descs.len == 0) return .{ .pushed = 0, .status = .ok };
-        const s = shard_idx % MAX_SHM_SHARDS;
-        const ring = &self.header.rx_sub_rings[s];
+        const s = shard_idx % self.rx_sub_rings.len;
+        const ring = &self.rx_sub_rings[s];
 
         const push_guard = SpinLock{ .state = &ring.push_lock };
         if (!push_guard.tryLockBounded(4096)) return .{ .pushed = 0, .status = .lock_contended };
@@ -861,7 +913,7 @@ pub const ShmPool = struct {
 
     /// 兼容全局 rxPush：按 conn_id 自动投影到专属 Shard Sub-Ring
     pub fn rxPush(self: *Self, desc: ShmDescriptor) bool {
-        return self.rxPushShard(@as(usize, @intCast(desc.conn_id % MAX_SHM_SHARDS)), desc);
+        return self.rxPushShard(@as(usize, @intCast(desc.conn_id % self.rx_sub_rings.len)), desc);
     }
 
     /// RX 环批量读取（按 Sub-Ring 分片非阻塞 TryLock 批处理收割，彻底消除队头阻塞）
@@ -890,7 +942,7 @@ pub const ShmPool = struct {
     pub fn rxRingOccupancy(self: *const Self) u64 {
         var total: u64 = 0;
         const cap = @as(u64, self.sub_ring_capacity);
-        for (&self.header.rx_sub_rings) |*sr| {
+        for (self.rx_sub_rings) |*sr| {
             const w = sr.write_index.load(.monotonic);
             const r = sr.read_index.load(.monotonic);
             const diff = w -% r;
@@ -901,8 +953,7 @@ pub const ShmPool = struct {
 
     /// 强制回收最旧未消费的 RX 槽位（防死锁）。
     pub fn forceReclaimRxSlot(self: *Self) ?ShmDescriptor {
-        for (0..MAX_SHM_SHARDS) |s| {
-            const sr = &self.header.rx_sub_rings[s];
+        for (self.rx_sub_rings, 0..) |*sr, s| {
             if (sr.drain_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) continue;
             defer sr.drain_lock.store(false, .release);
 
@@ -924,8 +975,8 @@ pub const ShmPool = struct {
     /// 批量写入专属 UDP RX Sub-Ring: 单次持锁写入整批，摊销自旋锁开销
     pub fn udpPushShardBatch(self: *Self, shard_idx: usize, descs: []const ShmUdpDesc) struct { pushed: usize, status: PushResult } {
         if (descs.len == 0) return .{ .pushed = 0, .status = .ok };
-        const s = shard_idx % MAX_SHM_SHARDS;
-        const ring = &self.header.udp_rx_sub_rings[s];
+        const s = shard_idx % self.udp_rx_sub_rings.len;
+        const ring = &self.udp_rx_sub_rings[s];
 
         const push_guard = SpinLock{ .state = &ring.push_lock };
         if (!push_guard.tryLockBounded(4096)) return .{ .pushed = 0, .status = .lock_contended };
@@ -956,8 +1007,8 @@ pub const ShmPool = struct {
 
     /// 按 Shard 写入专属 UDP RX Sub-Ring (MPSC: 多生产者原子锁互斥，单消费者无锁)
     pub fn udpPushShard(self: *Self, shard_idx: usize, desc: ShmUdpDesc) bool {
-        const s = shard_idx % MAX_SHM_SHARDS;
-        const ring = &self.header.udp_rx_sub_rings[s];
+        const s = shard_idx % self.udp_rx_sub_rings.len;
+        const ring = &self.udp_rx_sub_rings[s];
 
         // P2: 复用 SpinLock 退避语义（同 rxPushShard），崩溃恢复见 breakStuckShardLocks
         const push_guard = SpinLock{ .state = &ring.push_lock };
@@ -998,7 +1049,7 @@ pub const ShmPool = struct {
     pub fn udpRingOccupancy(self: *const Self) u64 {
         var total: u64 = 0;
         const cap = @as(u64, self.udp_sub_ring_capacity);
-        for (&self.header.udp_rx_sub_rings) |*sr| {
+        for (self.udp_rx_sub_rings) |*sr| {
             const w = sr.write_index.load(.monotonic);
             const r = sr.read_index.load(.monotonic);
             const diff = w -% r;

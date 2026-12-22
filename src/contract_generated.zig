@@ -8,7 +8,7 @@ pub const abi_version = struct {
     pub const patch: u32 = 0;
 };
 
-pub const pool_layout_version: u64 = 5;
+pub const pool_layout_version: u64 = 6;
 pub const mgmt_version: u16 = 1;
 pub const shm_control_version: u32 = 1;
 pub const shm_control_dynamic_version: u32 = 2;
@@ -148,7 +148,7 @@ pub const defaults = struct {
     pub const lend_chunks: u32 = 4096;
     pub const umem_chunk_size: u32 = 4096;
     pub const umem_headroom: u32 = 256;
-    pub const max_shm_shards: u32 = 4;
+    pub const max_shm_shards: u32 = 16;
     pub const max_af_xdp_queues: u32 = 4;
     pub const lifecycle_ring_capacity: u32 = 65536;
     pub const udp_sub_ring_capacity: u32 = 65536;
