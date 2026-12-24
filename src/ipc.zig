@@ -5,6 +5,7 @@ const std = @import("std");
 const metadata = @import("metadata.zig");
 const shm_control = @import("shm_control.zig");
 const contract = @import("contract_generated.zig");
+const shm_pool_types = @import("shm_pool_types.zig");
 
 /// IPC 注册掩码与 zl_capabilities() 属于不同协议。bit 0 在这里表示
 /// 动态控制环，在 C ABI 能力掩码中表示零拷贝类型契约。
@@ -18,6 +19,14 @@ pub const NEG_CAP_UDP_AUTO: u64 = contract.capabilities.ipc.udp_auto;
 /// 客户端在 RegisterAppReq.requested_abi_version 中传 3 请求；旧版 daemon 忽略并回 v2 无该位。
 pub const NEG_CAP_PEER_PASSTHROUGH_V2: u64 = contract.capabilities.ipc.peer_passthrough_v2;
 pub const ABI_VERSION_REQUEST_PEER_PASSTHROUGH_V2: u32 = 3;
+/// Stage3-① per-worker RX 唤醒 eventfd：客户端在 RegisterAppReq.requested_abi_version
+/// 中传 4 请求；daemon 为每个 worker 创建 eventfd，随 register_app 响应
+/// （SCM_RIGHTS，fd 顺序 rx/tx/worker0..workerN-1）下发并回置该位。
+/// 旧 daemon 忽略版本 4 并保持 2 fd/无该位；未知位必须忽略。
+pub const NEG_CAP_WORKER_RX_EFD: u64 = contract.capabilities.ipc.worker_rx_efd;
+pub const ABI_VERSION_REQUEST_WORKER_RX_EFD: u32 = 4;
+/// register_app 响应可携带的 worker RX eventfd 上限（= 睡眠位图 worker 上限）。
+pub const MAX_WORKER_RX_EFDS: usize = shm_pool_types.MAX_SHM_SHARDS;
 
 /// 返回 C ABI 能力位数值。用于 zl_capabilities()，不可混入 IPC 注册掩码。
 pub inline fn semanticCapMask(cap: metadata.Capability) u64 {

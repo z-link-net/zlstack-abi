@@ -76,6 +76,7 @@
 | IPC | `dns_config` | 32 |
 | IPC | `udp_auto` | 33 |
 | IPC | `peer_passthrough_v2` | 36 |
+| IPC | `worker_rx_efd` | 34 |
 
 ## Events
 

@@ -82,7 +82,8 @@
       "dynamic_ring": 0,
       "dns_config": 32,
       "udp_auto": 33,
-      "peer_passthrough_v2": 36
+      "peer_passthrough_v2": 36,
+      "worker_rx_efd": 34
     }
   },
   "errors": {

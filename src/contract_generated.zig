@@ -87,6 +87,8 @@ pub const capabilities = struct {
         pub const udp_auto: u64 = 1 << 33;
         pub const peer_passthrough_v2_bit: u6 = 36;
         pub const peer_passthrough_v2: u64 = 1 << 36;
+        pub const worker_rx_efd_bit: u6 = 34;
+        pub const worker_rx_efd: u64 = 1 << 34;
     };
 };
 
