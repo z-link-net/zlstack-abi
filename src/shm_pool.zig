@@ -559,7 +559,7 @@ pub const ShmPool = struct {
     /// 上一任持有者，supervisor 仅在 lock 位为 true 时消费它。
     fn allocLockAcquire(self: *Self) void {
         self.getLock().lock();
-        self.header.alloc_lock_holder.store(encodeLockHolder(std.c.getpid()), .release);
+        self.header.alloc_lock_holder.store(encodeLockHolder(__shm_pool_types.lockHolderPid()), .release);
     }
 
     fn allocLockRelease(self: *Self) void {
@@ -689,7 +689,7 @@ pub const ShmPool = struct {
             std.log.err("ShmPool: getBufferSlice out-of-bounds idx={} count={}", .{ buf_idx, self.ref_counts.len });
             return null;
         }
-        const per_buffer = self.buffers.len / self.ref_counts.len;
+        const per_buffer: usize = @as(usize, self.header.buffer_size);
         if (per_buffer == 0) return null;
         const start = @as(usize, buf_idx) * per_buffer;
         const end = start + per_buffer;
@@ -1144,7 +1144,7 @@ pub const ShmPool = struct {
             if (seq == w) {
                 // F11: 与 txPushBatch 对称——CAS 预留前置本进程 pid，单槽 claim→publish
                 // 之间崩溃同样留下死槽；消费端 repairTxBatchClaimant 观察到 claimant 已死即可定稿。
-                self.header.tx_batch_claimant.store(encodeLockHolder(std.c.getpid()), .release);
+                self.header.tx_batch_claimant.store(encodeLockHolder(__shm_pool_types.lockHolderPid()), .release);
                 // 尝试 CAS 抢占该写位置
                 if (self.header.tx_write_index.cmpxchgWeak(w, w + 1, .acq_rel, .acquire) == null) {
                     slot.desc = desc;
@@ -1198,7 +1198,7 @@ pub const ShmPool = struct {
             // （多生产者线程同属一个 App 进程），单 pid 字段即可归属预留区间。
             // 若发布过程中进程崩溃，消费端在停滞点观察到 claimant 已死即可
             // 惰性定稿死槽（见 repairTxBatchClaimant），消除永久冻结窗口。
-            self.header.tx_batch_claimant.store(encodeLockHolder(std.c.getpid()), .release);
+            self.header.tx_batch_claimant.store(encodeLockHolder(__shm_pool_types.lockHolderPid()), .release);
             if (self.header.tx_write_index.cmpxchgWeak(w, w + to_push, .acq_rel, .acquire) == null) {
                 var i: u32 = 0;
                 while (i < to_push) : (i += 1) {
@@ -1412,7 +1412,7 @@ pub const ShmPool = struct {
             }
 
             // F1: CAS 预留前记录本进程为批量预留者，崩溃后由消费端惰性定稿（见 repairCloseBatchClaimant）。
-            self.header.close_batch_claimant.store(encodeLockHolder(std.c.getpid()), .release);
+            self.header.close_batch_claimant.store(encodeLockHolder(__shm_pool_types.lockHolderPid()), .release);
             if (self.header.close_write_index.cmpxchgWeak(w, w + to_push, .acq_rel, .acquire) == null) {
                 var i: u32 = 0;
                 while (i < to_push) : (i += 1) {

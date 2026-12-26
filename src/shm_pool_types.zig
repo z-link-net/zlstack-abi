@@ -284,3 +284,18 @@ pub const ShmPoolStats = struct {
     usage_ratio: f32,
     watermark: WatermarkLevel,
 };
+
+/// §12.70: 锁持有者/claimant 仅记录本进程 pid，首次读取后缓存——glibc
+/// 2.25+ getpid() 已取消用户态缓存，每次调用都是一次 syscall（c200 实测
+/// 每次 shm 分配加锁的 holder 写入触发 ~9.3k/s getpid syscall）。
+/// 运行期服务在启动后不 fork；fork 仅出现在测试辅助路径，子进程若
+/// 首次使用前已由父进程缓存则会继承父 pid（仅影响崩溃诊断身份）。
+var cached_lock_holder_pid: std.atomic.Value(i32) = std.atomic.Value(i32).init(0);
+
+pub inline fn lockHolderPid() i32 {
+    const cached = cached_lock_holder_pid.load(.monotonic);
+    if (cached != 0) return cached;
+    const pid: i32 = @intCast(std.os.linux.getpid());
+    cached_lock_holder_pid.store(pid, .monotonic);
+    return pid;
+}
