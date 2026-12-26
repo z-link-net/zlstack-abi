@@ -6,7 +6,7 @@
       "minor": 1,
       "patch": 0
     },
-    "pool_layout": 6,
+    "pool_layout": 7,
     "mgmt": 1,
     "shm_control": 1,
     "shm_control_dynamic": 2,

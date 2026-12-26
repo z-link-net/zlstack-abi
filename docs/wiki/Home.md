@@ -14,7 +14,7 @@
   `include/zstack_abi_contract.h`、`contract/generated/contract-tables.md`，以及
   zlstack-sdk 下 Python / Node.js / Rust / Go 四个绑定的常量文件；
   `generate.py --check` 在 CI 首阶段校验生成物是否落后于清单。
-- **SHM 池布局版本**：`POOL_LAYOUT_VERSION = 6`（取自合约 `versions.pool_layout`）。
+- **SHM 池布局版本**：`POOL_LAYOUT_VERSION = 7`（取自合约 `versions.pool_layout`）。
 - **accept 环已统一**：旧池内 accept ring 删除，accept 全部经 `AppControlShm` 控制环
   （`accept_from_shm_ring` 观测字段保留为 0）。
 - 多语言绑定常量由清单生成，避免各语言手抄。

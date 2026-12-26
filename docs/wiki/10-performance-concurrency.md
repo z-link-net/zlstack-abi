@@ -14,7 +14,7 @@
 
 | 位置 | align(64) 字段 |
 |------|----------------|
-| `ShmPoolHeader` | `rx_write/read_index`、`tx_write/read_index`、`accept_*`、`close_*`、`alloc_lock`、`flags`、`app_sleeping_count`、`lend_free_head`、`umem_size` 等 |
+| `ShmPoolHeader` | `rx_write/read_index`、`tx_write/read_index`、`accept_*`、`close_*`、`alloc_lock`、`flags`、`app_sleeping_count`（legacy）、`app_sleep_slots[17]`（v7，每槽一行）、`lend_free_head`、`umem_size` 等 |
 | `AppControlShm` | `accept_write_index` / `accept_read_index` / `accept_drop_count` / `close_write_index` / `close_read_index` / `close_drop_count` / `app_sleeping_count` / `daemon_sleeping_flags`（每个各占一行，offset 见 [03 §5.2](03-shm-contract.md#52-环头部与协商元数据)） |
 | `ShmSlot` | `sequence: atomic(u64) align(64)`（Disruptor 序列号） |
 | `lease.SlotMutex` | comptime 断言 `@sizeOf(SlotMutex) == 64`——每把分片锁独占一行 |
@@ -53,9 +53,10 @@
 
 ## 4. 唤醒与自旋开销控制
 
-- **need_wakeup**：header `flags`（`SHM_FLAG_APP_SLEEPING` / `DAEMON_SLEEPING`）
-  与 `app_sleeping_count` 构成双端睡眠状态；**仅当对端可能睡眠时**才写 eventfd，
-  高吞吐常态下消除每轮唤醒 syscall。
+- **need_wakeup**：v7 起 app 睡眠状态由 header 末尾 `app_sleep_slots[17]` 承载（每 worker
+  独立 cacheline，写侧仅 `store(.seq_cst)`，无 `flags`/`app_sleeping_count` locked RMW）；
+  与 `DAEMON_SLEEPING`/`APP_TX_PENDING` 兼容位共同构成双端唤醒状态，**仅当对端可能睡眠时**
+  才写 eventfd，高吞吐常态下消除每轮唤醒 syscall。
 - **有界自旋**：push 路径用 `tryLockBounded(max_spins)`，超阈值返回 false
   转化为**背压**，避免生产者持锁崩溃时消费端热旋烧核。
 - **布局指纹零运行时成本**：`computeLayoutHash()` 是 `comptime` 求值，

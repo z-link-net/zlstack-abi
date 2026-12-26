@@ -39,6 +39,7 @@ comptime {
 // 此处统一 re-export，保持本模块的公开名字与可见性不变。
 const __shm_pool_types = @import("shm_pool_types.zig");
 const __shm_pool_drain = @import("shm_pool_drain.zig");
+const __shm_pool_repair = @import("shm_pool_repair.zig");
 const __shm_pool_layout = @import("shm_pool_layout.zig");
 
 pub const INVALID_CHUNK_U32 = __shm_pool_types.INVALID_CHUNK_U32;
@@ -74,6 +75,13 @@ pub const LendQueueGeometry = __shm_pool_types.LendQueueGeometry;
 pub const SHM_FLAG_APP_SLEEPING = __shm_pool_types.SHM_FLAG_APP_SLEEPING;
 pub const SHM_FLAG_DAEMON_SLEEPING = __shm_pool_types.SHM_FLAG_DAEMON_SLEEPING;
 pub const ShmWakeFlags = __shm_pool_types.ShmWakeFlags;
+pub const ShmSleepSlot = __shm_pool_types.ShmSleepSlot;
+pub const MAX_SLEEP_WORK_SLOTS = __shm_pool_types.MAX_SLEEP_WORK_SLOTS;
+pub const SHM_SLEEP_GLOBAL_SLOT = __shm_pool_types.SHM_SLEEP_GLOBAL_SLOT;
+pub const SHM_SLEEP_SLOT_COUNT = __shm_pool_types.SHM_SLEEP_SLOT_COUNT;
+pub const appSleepSlot = __shm_pool_types.appSleepSlot;
+pub const appSleepingAny = __shm_pool_types.appSleepingAny;
+pub const appSleepingFor = __shm_pool_types.appSleepingFor;
 
 /// alloc_lock 持锁者身份编码：高 32 位 pid（bitcast），低 32 位（P1-ABI-2026-10）
 /// 为 creator 启动魔数（当前恒 0；保留供后续救援协议扩展）。0 = 无主/空闲。
@@ -462,6 +470,10 @@ pub const ShmPool = struct {
             header.alloc_lock = std.atomic.Value(bool).init(false);
             header.flags = std.atomic.Value(u32).init(0);
             header.app_sleeping_count = std.atomic.Value(u32).init(0);
+            for (&header.app_sleep_slots) |*slot| {
+                slot.sleeping = std.atomic.Value(u32).init(0);
+                slot._pad = [_]u8{0} ** slot._pad.len;
+            }
             header.lend_free_head = std.atomic.Value(u64).init(INVALID_LENT_CHUNK);
             header.lend_chunk_base = 0;
             header.lend_chunk_count = 0;
@@ -1227,88 +1239,14 @@ pub const ShmPool = struct {
         }
     }
 
-    /// 崩溃冻结窗口惰性定稿（P1-ABI-2026-10）。
-    /// 消费端观察到「队列非空但队首槽位未就绪」时调用：若 tx_batch_claimant
-    /// 记录的生产者进程已确认死亡，则把 tx_write_index 回退到最后一个连续就绪
-    /// 位置（截断未发布的死槽尾），使队列恢复可消费；崩溃者已分配但未发布的
-    /// buffer 由 Cascade Reaper 单独回收，本函数只消除冻结窗口、不动数据。
-    /// claimant 存活（正常在途发布）或无在途预留时为 no-op。多线程同进程生产者
-    /// 共享同一 pid，故写端发布成功后不清零 claimant（清零会误伤并发在途批次），
-    /// 仅在此处定稿后清零。返回 true = 已执行回退定稿。
+    /// 崩溃冻结窗口惰性定稿（TX 环，实现见 shm_pool_repair.zig）。
     pub fn repairTxBatchClaimant(self: *Self) bool {
-        const mask = self.ring_mask;
-        const cap = self.ring_capacity;
-        while (true) {
-            const claimant = self.header.tx_batch_claimant.load(.acquire);
-            const pid = decodeLockHolderPid(claimant) orelse return false; // 无在途预留
-            if (processIsAlive(pid)) return false; // claimant 存活：正常在途，不可动
-            const r = self.header.tx_read_index.load(.acquire);
-            const w = self.header.tx_write_index.load(.monotonic);
-            if (r == w) { // 已被消费/本就空：仅清 claimant
-                _ = self.header.tx_batch_claimant.cmpxchgWeak(claimant, 0, .release, .acquire);
-                return false;
-            }
-            // 统计从读游标起的连续就绪前缀
-            const avail = w -% r;
-            const to_check: u32 = @intCast(@min(avail, @as(u64, cap)));
-            var ready: u32 = 0;
-            while (ready < to_check) : (ready += 1) {
-                const pos = r + ready;
-                const slot = &self.tx_ring[pos & mask];
-                if (slot.sequence.load(.acquire) != pos + 1) break;
-            }
-            const new_w = r +% ready;
-            if (new_w == w) return false; // 全部就绪（可能刚发布完），无需回退
-            // CAS 回退：若失败说明有并发推进写游标（claimant 实际存活或在发布），重试。
-            if (self.header.tx_write_index.cmpxchgWeak(w, new_w, .acq_rel, .acquire) != null) {
-                continue;
-            }
-            _ = self.header.tx_batch_claimant.cmpxchgWeak(claimant, 0, .release, .acquire);
-            std.log.warn("ShmPool: repaired tx freeze window — trimmed write_index {} -> {} (dead claimant pid {})", .{ w, new_w, pid });
-            return true;
-        }
+        return __shm_pool_repair.repairTxBatchClaimant(self);
     }
 
-    /// P1-ABI-2026-10 F1：Close 批量环崩溃冻结窗口惰性定稿。
-    /// 与 repairTxBatchClaimant 完全同构，作用域为 Close 环（App 生产 / Daemon 消费）：
-    /// 消费端观察到「队列非空但队首槽位未就绪」时调用；若 close_batch_claimant
-    /// 记录的生产者进程已确认死亡，则把 close_write_index 回退到最后一个连续就绪
-    /// 位置（截断未发布的死槽尾），使队列恢复可消费；崩溃者遗留的连接由
-    /// Cascade Reaper 单独回收，本函数只消除冻结窗口、不动数据。
-    /// claimant 存活（正常在途发布）或无在途预留时为 no-op。返回 true = 已执行回退定稿。
+    /// Close 批量环崩溃冻结窗口惰性定稿（实现见 shm_pool_repair.zig）。
     pub fn repairCloseBatchClaimant(self: *Self) bool {
-        const mask = self.lifecycle_ring_mask;
-        const cap = self.lifecycle_ring_capacity;
-        if (cap == 0) return false;
-        while (true) {
-            const claimant = self.header.close_batch_claimant.load(.acquire);
-            const pid = decodeLockHolderPid(claimant) orelse return false; // 无在途预留
-            if (processIsAlive(pid)) return false; // claimant 存活：正常在途，不可动
-            const r = self.header.close_read_index.load(.acquire);
-            const w = self.header.close_write_index.load(.monotonic);
-            if (r == w) { // 已被消费/本就空：仅清 claimant
-                _ = self.header.close_batch_claimant.cmpxchgWeak(claimant, 0, .release, .acquire);
-                return false;
-            }
-            // 统计从读游标起的连续就绪前缀
-            const avail = w -% r;
-            const to_check: u32 = @intCast(@min(avail, @as(u64, cap)));
-            var ready: u32 = 0;
-            while (ready < to_check) : (ready += 1) {
-                const pos = r + ready;
-                const slot = &self.close_ring[pos & mask];
-                if (slot.sequence.load(.acquire) != pos + 1) break;
-            }
-            const new_w = r +% ready;
-            if (new_w == w) return false; // 全部就绪（可能刚发布完），无需回退
-            // CAS 回退：若失败说明有并发推进写游标（claimant 实际存活或在发布），重试。
-            if (self.header.close_write_index.cmpxchgWeak(w, new_w, .acq_rel, .acquire) != null) {
-                continue;
-            }
-            _ = self.header.close_batch_claimant.cmpxchgWeak(claimant, 0, .release, .acquire);
-            std.log.warn("ShmPool: repaired close freeze window — trimmed write_index {} -> {} (dead claimant pid {})", .{ w, new_w, pid });
-            return true;
-        }
+        return __shm_pool_repair.repairCloseBatchClaimant(self);
     }
 
     /// TX 环读取（支持多线程并发读取，MPMC 兼容）

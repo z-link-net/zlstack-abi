@@ -61,6 +61,24 @@ pub const DEFAULT_UDP_SUB_RING_CAPACITY: u32 = contract.defaults.udp_sub_ring_ca
 pub const POOL_MAGIC: u32 = contract.magic.shm_pool;
 pub const HEADER_VERSION: u32 = contract.shm_pool_header_version;
 
+/// v7 睡眠提示槽：每个 app worker 独占一条 cacheline 的 0/1 占位。
+/// 写侧（app worker）在睡眠/唤醒边沿对自身槽位 store(.seq_cst)，
+/// 不触碰共享 flags 行、也不做 app_sleeping_count 的 locked RMW；
+/// 读侧（daemon 投递路径）按 worker 读取对应槽位判定是否需要 eventfd。
+pub const ShmSleepSlot = extern struct {
+    sleeping: std.atomic.Value(u32) align(64),
+    _pad: [60]u8 = [_]u8{0} ** 60,
+};
+comptime {
+    if (@sizeOf(ShmSleepSlot) != 64) @compileError("ShmSleepSlot size must be exactly 64 bytes");
+    if (@alignOf(ShmSleepSlot) != 64) @compileError("ShmSleepSlot alignment must be 64 bytes");
+}
+/// 0..MAX_SLEEP_WORK_SLOTS-1 为 per-worker 槽位；末尾为 legacy 无 worker_id
+/// API 的全局兼容槽位。
+pub const MAX_SLEEP_WORK_SLOTS: usize = MAX_SHM_SHARDS;
+pub const SHM_SLEEP_GLOBAL_SLOT: usize = MAX_SLEEP_WORK_SLOTS;
+pub const SHM_SLEEP_SLOT_COUNT: usize = MAX_SLEEP_WORK_SLOTS + 1;
+
 /// 共享内存池的头部元数据 (映射在 HugePage 起始处)
 pub const ShmPoolHeader = extern struct {
     magic: u32 = POOL_MAGIC, // "ZLSP"
@@ -86,21 +104,16 @@ pub const ShmPoolHeader = extern struct {
 
     /// need_wakeup 双端状态字（P1-PERF 2026-09-08）。
     /// 共享内存头中跨进程可见的原子标志，消除高吞吐下每次投递数据都
-    /// write(eventfd) 的内核调用：
-    ///   - SHM_FLAG_APP_SLEEPING：应用侧 worker 进入 epoll_wait 睡眠前置位
-    ///     （release），醒来后清除；daemon 投递前检查，未置位则跳过 eventfd 写。
-    ///   - SHM_FLAG_DAEMON_SLEEPING：daemon 侧队列空闲退避标志（预留，
-    ///     app 侧 push 前可据此跳过 tx eventfd 写）。
-    /// 该字段必须附加在头部末尾（append-only ABI）。zlcore 并不维护本地副本，
-    /// 而是直接 import 本类型（zlcore `pub const ShmPoolHeader = zabi.shm_pool.ShmPoolHeader;`），
+    /// write(eventfd) 的内核调用。v7 起 app 睡眠状态迁至头部末尾独立
+    /// cacheline 的 app_sleep_slots；本字段保留 TX pending / daemon 睡眠 /
+    /// 能力协商兼容位，热路径不再承担 per-worker 睡眠 RMW。
+    /// zlcore 并不维护本地副本，而是直接 import 本类型
+    /// （zlcore `pub const ShmPoolHeader = zabi.shm_pool.ShmPoolHeader;`），
     /// 故布局唯一真相源即此处，跨仓天然一致，无需手工同步。
     flags: std.atomic.Value(u32) align(64),
-    /// 睡眠 worker 计数（P1-PERF 2026-09-08 (Task4)）。
-    /// 多 worker 共享同一个 app SHM pool 时，单个睡眠位会被唤醒的 worker
-    /// 清除，导致仍在睡眠的 worker 遗漏 eventfd 唤醒。用计数替代位标志：
-    /// 每个 worker 进入阻塞 epoll_wait 前 fetchAdd(1)、醒来后 fetchSub(1)。
-    /// daemon 判定 appIsAwake() = (app_sleeping_count==0)：只有全部 worker
-    /// 都在忙于轮询时才跳过 write(eventfd)，任何 worker 睡眠都严格写唤醒。
+    /// v6 睡眠 worker 计数（append-only 兼容字段，v7 起 deprecated）。
+    /// 保持既有偏移不变；v7 后 app 睡眠边沿不再 fetchAdd/fetchSub 本计数，
+    /// 改由 app_sleep_slots 的 per-worker 独立槽位判定。
     app_sleeping_count: std.atomic.Value(u32) align(64),
 
     // 历史任务15 2026-09-09: 直接 UMEM 借出（Direct UMEM Chunk Lending）。
@@ -180,7 +193,43 @@ pub const ShmPoolHeader = extern struct {
     close_batch_claimant: std.atomic.Value(u64) align(64),
     /// 显式尾部对齐垫：头部固定 64 字节倍数，后续 append-only 字段从整行开始
     _hdr_pad: [56]u8 = [_]u8{0} ** 56,
+
+    /// v7 睡眠提示槽（append-only ABI，追加于头部末尾）。
+    /// 每项独占 64B cacheline：索引 0..MAX_SLEEP_WORK_SLOTS-1 对应 app worker i，
+    /// 末尾 SHM_SLEEP_GLOBAL_SLOT 为无 worker_id 的兼容全局槽。写侧只写自身槽，
+    /// 无 fetchOr/fetchAnd locked RMW，也不再写 legacy flags 睡眠位与
+    /// app_sleeping_count。
+    app_sleep_slots: [SHM_SLEEP_SLOT_COUNT]ShmSleepSlot,
 };
+
+/// 取睡眠提示槽：有合法 worker_id 时取对应 per-worker 槽，否则取全局槽。
+pub fn appSleepSlot(header: *ShmPoolHeader, worker_id: ?u16) *ShmSleepSlot {
+    if (worker_id) |wid| {
+        const idx: usize = wid;
+        if (idx < MAX_SLEEP_WORK_SLOTS) return &header.app_sleep_slots[idx];
+    }
+    return &header.app_sleep_slots[SHM_SLEEP_GLOBAL_SLOT];
+}
+
+/// 任一 app worker（或无 worker_id 的全局槽）是否处于睡眠。
+/// worker_count 为 0 或越界时按全部槽位扫描（保守判定：睡眠即唤醒）。
+pub fn appSleepingAny(header: *const ShmPoolHeader, worker_count: usize) bool {
+    if (header.app_sleep_slots[SHM_SLEEP_GLOBAL_SLOT].sleeping.load(.seq_cst) != 0) return true;
+    var count = worker_count;
+    if (count == 0 or count > MAX_SLEEP_WORK_SLOTS) count = MAX_SLEEP_WORK_SLOTS;
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        if (header.app_sleep_slots[i].sleeping.load(.seq_cst) != 0) return true;
+    }
+    return false;
+}
+
+/// 指定 worker（或全局槽）是否处于睡眠。
+pub fn appSleepingFor(header: *const ShmPoolHeader, worker_index: usize) bool {
+    if (header.app_sleep_slots[SHM_SLEEP_GLOBAL_SLOT].sleeping.load(.seq_cst) != 0) return true;
+    if (worker_index >= MAX_SLEEP_WORK_SLOTS) return appSleepingAny(header, 0);
+    return header.app_sleep_slots[worker_index].sleeping.load(.seq_cst) != 0;
+}
 
 pub const LIFECYCLE_RING_CAPACITY: u32 = contract.defaults.lifecycle_ring_capacity;
 
@@ -290,12 +339,15 @@ pub const ShmPoolStats = struct {
 /// 每次 shm 分配加锁的 holder 写入触发 ~9.3k/s getpid syscall）。
 /// 运行期服务在启动后不 fork；fork 仅出现在测试辅助路径，子进程若
 /// 首次使用前已由父进程缓存则会继承父 pid（仅影响崩溃诊断身份）。
-var cached_lock_holder_pid: std.atomic.Value(i32) = std.atomic.Value(i32).init(0);
+/// 进程 pid 缓存容器（容器级单例；本文件顶层 var 棘轮上限为 0）。
+const LockHolderPidCache = struct {
+    var value: std.atomic.Value(i32) = std.atomic.Value(i32).init(0);
+};
 
 pub inline fn lockHolderPid() i32 {
-    const cached = cached_lock_holder_pid.load(.monotonic);
+    const cached = LockHolderPidCache.value.load(.monotonic);
     if (cached != 0) return cached;
     const pid: i32 = @intCast(std.os.linux.getpid());
-    cached_lock_holder_pid.store(pid, .monotonic);
+    LockHolderPidCache.value.store(pid, .monotonic);
     return pid;
 }

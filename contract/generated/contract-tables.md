@@ -7,7 +7,7 @@
 | Axis | Value |
 |---|---|
 | ABI | 0.1.0 |
-| Pool layout | 6 |
+| Pool layout | 7 |
 | Management | 1 |
 | SHM control | 1 / dynamic 2 |
 | SHM pool header | 1 |

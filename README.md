@@ -24,7 +24,7 @@ Z-Link-Net 用户态网络栈的 ABI 与共享内存契约库。定义 C ABI、S
 | 版本轴 | 当前值 |
 |--------|--------|
 | ABI semver | `0.1.0` |
-| SHM 池布局 `POOL_LAYOUT_VERSION` | `5` |
+| SHM 池布局 `POOL_LAYOUT_VERSION` | `7` |
 | 管理面协议 `mgmt` | `1` |
 | `AppControlShm` 控制环 | `1`（固定 32768）/ `2`（动态；默认 65536，最大 131072） |
 | SHM 池头 | `1` |

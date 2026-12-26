@@ -10,7 +10,7 @@ const shm_pool = @import("shm_pool.zig");
 
 test "shm layout: ShmPoolHeader size and key offsets are frozen" {
     const H = shm_pool.ShmPoolHeader;
-    try testing.expectEqual(@as(usize, 2240), @sizeOf(H));
+    try testing.expectEqual(@as(usize, 3328), @sizeOf(H));
     try testing.expectEqual(@as(usize, 64), @alignOf(H));
 
     try testing.expectEqual(@as(usize, 0), @offsetOf(H, "magic"));
@@ -57,6 +57,19 @@ test "shm layout: ShmPoolHeader size and key offsets are frozen" {
     try testing.expectEqual(@as(usize, 2176), @offsetOf(H, "close_batch_claimant"));
     try testing.expectEqual(@as(usize, 2184), @offsetOf(H, "_hdr_pad"));
     try testing.expectEqual(@as(usize, 2240), @offsetOf(H, "_hdr_pad") + 56);
+    try testing.expectEqual(@as(usize, 2240), @offsetOf(H, "app_sleep_slots"));
+    try testing.expectEqual(@as(usize, 2240) + shm_pool.SHM_SLEEP_SLOT_COUNT * 64, @sizeOf(H));
+}
+
+test "shm layout: v7 sleep slot layout is frozen" {
+    const Slot = shm_pool.ShmSleepSlot;
+    try testing.expectEqual(@as(usize, 64), @sizeOf(Slot));
+    try testing.expectEqual(@as(usize, 64), @alignOf(Slot));
+    try testing.expectEqual(@as(usize, 0), @offsetOf(Slot, "sleeping"));
+    try testing.expectEqual(@as(usize, 4), @offsetOf(Slot, "_pad"));
+    try testing.expectEqual(@as(usize, 16), shm_pool.MAX_SLEEP_WORK_SLOTS);
+    try testing.expectEqual(@as(usize, 16), shm_pool.SHM_SLEEP_GLOBAL_SLOT);
+    try testing.expectEqual(@as(usize, 17), shm_pool.SHM_SLEEP_SLOT_COUNT);
 }
 
 test "shm layout: ring and slot layouts are frozen" {
@@ -131,6 +144,6 @@ test "shm layout: AppControlShm layout is frozen" {
 }
 
 test "shm layout: layout hash baseline is frozen" {
-    try testing.expectEqual(@as(u64, 6), shm_pool.POOL_LAYOUT_VERSION);
-    try testing.expectEqual(@as(u64, 15488981634538804591), shm_pool.computeLayoutHash());
+    try testing.expectEqual(@as(u64, 7), shm_pool.POOL_LAYOUT_VERSION);
+    try testing.expectEqual(@as(u64, 10807942269617648500), shm_pool.computeLayoutHash());
 }
