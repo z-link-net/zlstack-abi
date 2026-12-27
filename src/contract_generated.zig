@@ -31,6 +31,8 @@ pub const magic = struct {
     pub const mgmt_text = "ZLMG";
     pub const shm_pool: u32 = 0x5A4C5350;
     pub const shm_pool_text = "ZLSP";
+    pub const shard_direct: u32 = 0x5A4C5344;
+    pub const shard_direct_text = "ZLSD";
     pub const stats_file: u32 = 0x5A4C5354;
     pub const stats_file_text = "ZLST";
 };
@@ -53,6 +55,7 @@ pub const ipc = struct {
     pub const set_tls_crypto: u8 = 15;
     pub const get_dns_config: u8 = 16;
     pub const bind_udp_auto: u8 = 17;
+    pub const shard_direct_attach: u8 = 18;
     pub const accept_batch_max: usize = 64;
     pub const close_batch_max: usize = 32;
     pub const max_record_bytes: usize = 4096;
@@ -89,6 +92,8 @@ pub const capabilities = struct {
         pub const peer_passthrough_v2: u64 = 1 << 36;
         pub const worker_rx_efd_bit: u6 = 34;
         pub const worker_rx_efd: u64 = 1 << 34;
+        pub const shard_direct_bit: u6 = 35;
+        pub const shard_direct: u64 = 1 << 35;
     };
 };
 
@@ -155,4 +160,8 @@ pub const defaults = struct {
     pub const lifecycle_ring_capacity: u32 = 65536;
     pub const udp_sub_ring_capacity: u32 = 65536;
     pub const max_lend_stack_per_queue: u32 = 16384;
+    pub const shard_direct_layout_version: u32 = 1;
+    pub const shard_direct_max_lanes: u32 = 64;
+    pub const shard_direct_ring_capacity: u32 = 256;
+    pub const shard_direct_slot_bytes: u32 = 128;
 };

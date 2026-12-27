@@ -46,6 +46,7 @@ pub const lease = @import("lease.zig");
 pub const tls_offload = @import("tls_offload.zig");
 pub const net_addr = @import("net_addr.zig");
 pub const shm_control = @import("shm_control.zig");
+pub const shard_direct_shm = @import("shard_direct_shm.zig");
 pub const contract = @import("contract_generated.zig");
 
 // 阶段三新增：统一 IPv4/IPv6 双栈网络地址抽象
@@ -108,6 +109,7 @@ test "lib: lib re-exports all v1 types" {
     _ = @import("lease.zig");
     _ = @import("shm_control_test.zig");
     _ = shm_control;
+    _ = shard_direct_shm;
 }
 
 // ============================================================================

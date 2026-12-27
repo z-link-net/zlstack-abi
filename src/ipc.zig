@@ -25,6 +25,10 @@ pub const ABI_VERSION_REQUEST_PEER_PASSTHROUGH_V2: u32 = 3;
 /// 旧 daemon 忽略版本 4 并保持 2 fd/无该位；未知位必须忽略。
 pub const NEG_CAP_WORKER_RX_EFD: u64 = contract.capabilities.ipc.worker_rx_efd;
 pub const ABI_VERSION_REQUEST_WORKER_RX_EFD: u32 = 4;
+/// Shard-Direct 独立数据面 region：客户端在 RegisterAppReq.requested_abi_version 中传 5
+/// 请求能力；在能力位回置后再发 shard_direct_attach 获取 region。未实现前 daemon 不宣告该位。
+pub const NEG_CAP_SHARD_DIRECT: u64 = contract.capabilities.ipc.shard_direct;
+pub const ABI_VERSION_REQUEST_SHARD_DIRECT: u32 = 5;
 /// register_app 响应可携带的 worker RX eventfd 上限（= 睡眠位图 worker 上限）。
 pub const MAX_WORKER_RX_EFDS: usize = shm_pool_types.MAX_SHM_SHARDS;
 
@@ -52,6 +56,7 @@ pub const IpcMsgType = enum(u8) {
     set_tls_crypto = contract.ipc.set_tls_crypto, // 阶段三：下发对称密钥开启网卡硬件 Inline TLS 卸载
     get_dns_config = contract.ipc.get_dns_config,
     bind_udp_auto = contract.ipc.bind_udp_auto,
+    shard_direct_attach = contract.ipc.shard_direct_attach,
 };
 
 /// IPC 消息头部魔数。单一真相源：contract manifest。
@@ -338,6 +343,35 @@ pub const SetTlsCryptoResp = extern struct {
     status: i32,
 };
 
+/// Shard-Direct 独立 region attach 请求（在 register_app 协商能力位后发送）。
+pub const ShardDirectAttachReq = extern struct {
+    requested_layout_version: u32 = contract.defaults.shard_direct_layout_version,
+    ring_capacity: u32 = 0, // 0 = 使用布局默认
+    flags: u32 = 0,
+    reserved: u32 = 0,
+};
+
+/// Shard-Direct attach 响应；成功时附带 region memfd。
+pub const ShardDirectAttachResp = extern struct {
+    status: i32 = 0,
+    worker_count: u16 = 0,
+    shard_count: u16 = 0,
+    lane_count: u32 = 0,
+    ring_capacity: u32 = 0,
+    slot_stride: u32 = 0,
+    reserved0: u32 = 0,
+    region_size: u64 = 0,
+    layout_hash: u64 = 0,
+    lanes_offset: u64 = 0,
+    slots_offset: u64 = 0,
+    reserved1: u64 = 0,
+};
+
+comptime {
+    if (@sizeOf(ShardDirectAttachReq) != 16) @compileError("ShardDirectAttachReq must be 16 bytes");
+    if (@sizeOf(ShardDirectAttachResp) != 64) @compileError("ShardDirectAttachResp must be 64 bytes");
+}
+
 /// 返回受支持 v1 命令的精确请求载荷字节数。
 pub fn expectedRequestLen(msg_type: IpcMsgType) ?usize {
     return switch (msg_type) {
@@ -354,6 +388,7 @@ pub fn expectedRequestLen(msg_type: IpcMsgType) ?usize {
         .handoff_takeover => @sizeOf(HandoffTakeoverReq),
         .share_umem => @sizeOf(ShareUmemReq),
         .set_tls_crypto => @sizeOf(SetTlsCryptoReq),
+        .shard_direct_attach => @sizeOf(ShardDirectAttachReq),
         .async_event, .register_async => null,
     };
 }
@@ -374,6 +409,7 @@ pub fn expectedResponseLen(msg_type: IpcMsgType) ?usize {
         .handoff_takeover => @sizeOf(HandoffTakeoverResp),
         .share_umem => @sizeOf(ShareUmemResp),
         .set_tls_crypto => @sizeOf(SetTlsCryptoResp),
+        .shard_direct_attach => @sizeOf(ShardDirectAttachResp),
         .async_event => @sizeOf(AsyncEvent),
         .register_async => null,
     };
@@ -399,9 +435,19 @@ test "ipc: every message has the expected response payload size" {
             .set_tls_crypto => @sizeOf(SetTlsCryptoResp),
             .get_dns_config => @sizeOf(GetDnsConfigResp),
             .bind_udp_auto => @sizeOf(BindUdpAutoResp),
+            .shard_direct_attach => @sizeOf(ShardDirectAttachResp),
         };
         try std.testing.expectEqual(expected_len, expectedResponseLen(msg_type));
     }
+}
+
+test "ipc: shard direct attach layout and capability constants" {
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(ShardDirectAttachReq));
+    try std.testing.expectEqual(@as(usize, 64), @sizeOf(ShardDirectAttachResp));
+    try std.testing.expectEqual(@as(u8, 18), contract.ipc.shard_direct_attach);
+    try std.testing.expectEqual(@as(u6, 35), contract.capabilities.ipc.shard_direct_bit);
+    try std.testing.expectEqual(@as(u64, 1) << 35, NEG_CAP_SHARD_DIRECT);
+    try std.testing.expectEqual(@as(u32, 5), ABI_VERSION_REQUEST_SHARD_DIRECT);
 }
 
 test "ipc: negotiated capability registry is consistent" {
