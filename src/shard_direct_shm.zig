@@ -234,6 +234,28 @@ pub fn laneControlPtr(region: []u8, layout: Layout, lane_index: usize) *ShardDir
     return @ptrCast(@alignCast(region.ptr + offset));
 }
 
+/// 每个 Shard 的跨进程唤醒字：复用一个 app_tx_submit lane 控制块的
+/// reserved 区域第 4 个 cacheline（offset 192），不改变 256B lane 布局
+/// 与 layout hash，也不与 write/read/capacity 热字段共享 cacheline。
+/// 仅用于 futex WAIT/WAKE（共享映射，非 private）。
+pub fn shardWakeSeqPtr(region: []u8, layout: Layout, shard: u16) ?*std.atomic.Value(u32) {
+    if (shard >= layout.shard_count) return null;
+    const lane_index = @as(usize, shard) * 2 + @intFromEnum(LaneKind.app_tx_submit);
+    if (lane_index >= layout.lane_count) return null;
+    const lane = laneControlPtr(region, layout, lane_index);
+    return @ptrCast(@alignCast(&lane.reserved[40]));
+}
+
+/// 历史唤醒认领位的保留地址（不改变布局/哈希）。独立布尔位无法区分睡眠周期，
+/// 迟到认领会抑制新周期的必要 WAKE；当前生产者不得据此跳过通知。
+pub fn shardWakeClaimedPtr(region: []u8, layout: Layout, shard: u16) ?*std.atomic.Value(u32) {
+    if (shard >= layout.shard_count) return null;
+    const lane_index = @as(usize, shard) * 2 + @intFromEnum(LaneKind.app_tx_submit);
+    if (lane_index >= layout.lane_count) return null;
+    const lane = laneControlPtr(region, layout, lane_index);
+    return @ptrCast(@alignCast(&lane.reserved[44]));
+}
+
 pub fn slotDescPtr(region: []u8, layout: Layout, lane_index: usize, position: u64) *ShardDirectSubmitDesc {
     const slot_index = lane_index * @as(usize, layout.ring_capacity) + @as(usize, @intCast(position & layout.ring_mask));
     const offset = layout.slots_offset + slot_index * @as(usize, layout.slot_stride);
@@ -307,6 +329,29 @@ test "shard_direct_shm: frozen header lane and descriptor layout" {
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(ShardDirectRegionHeader, "app_generation"));
     try std.testing.expectEqual(@as(usize, 40), @offsetOf(ShardDirectRegionHeader, "lanes_offset"));
     try std.testing.expectEqual(@as(usize, 64), @offsetOf(ShardDirectRegionHeader, "layout_hash"));
+}
+
+test "shard_direct_shm: shard wake seq lives in dedicated lane cache line" {
+    const layout = try computeLayout(2, 3, 64);
+    const region = try std.testing.allocator.alignedAlloc(u8, std.mem.Alignment.fromByteUnits(64), layout.total_size);
+    defer std.testing.allocator.free(region);
+    @memset(region, 0);
+    const wake0 = shardWakeSeqPtr(region, layout, 0) orelse return error.TestUnexpectedResult;
+    const wake1 = shardWakeSeqPtr(region, layout, 1) orelse return error.TestUnexpectedResult;
+    const claimed0 = shardWakeClaimedPtr(region, layout, 0) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(wake0 != wake1);
+    try std.testing.expect(claimed0 != wake0);
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(wake0) % 64);
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(wake1) % 64);
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(claimed0) % 4);
+    try std.testing.expect(shardWakeSeqPtr(region, layout, 3) == null);
+    try std.testing.expect(shardWakeClaimedPtr(region, layout, 3) == null);
+    try std.testing.expectEqual(@as(u32, 0), wake0.load(.acquire));
+    _ = wake0.fetchAdd(1, .release);
+    try std.testing.expectEqual(@as(u32, 1), wake0.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), wake1.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), claimed0.swap(1, .acq_rel));
+    try std.testing.expectEqual(@as(u32, 1), claimed0.swap(1, .acq_rel));
 }
 
 test "shard_direct_shm: submit descriptor carries optional enqueue timestamp in reserved bytes" {
