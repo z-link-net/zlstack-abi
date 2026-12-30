@@ -9,6 +9,46 @@ extern int64_t zl_abi_probe_value(uint32_t index);
 #define FIELD(T, F) {#T "." #F, offsetof(T, F)}
 #define VALUE(V) {#V, (V)}
 
+/* Independent C11 views of the attach wire records and v1 region. */
+typedef struct {
+    uint32_t requested_layout_version, ring_capacity, flags, reserved;
+} shard_attach_req_t;
+
+typedef struct {
+    int32_t status;
+    uint16_t worker_count, shard_count;
+    uint32_t lane_count, ring_capacity, slot_stride, reserved0;
+    uint64_t region_size, layout_hash, lanes_offset, slots_offset, reserved1;
+} shard_attach_resp_t;
+
+typedef struct {
+    uint64_t conn_id;
+    uint32_t submit_seq, generation, buf_index, buf_offset, len;
+    uint16_t worker_index, shard_index, flags;
+    uint8_t kind, _reserved0, _reserved1[28];
+} shard_submit_t;
+
+typedef struct {
+    _Alignas(64) _Atomic(uint64_t) write_index;
+    _Alignas(64) _Atomic(uint64_t) read_index;
+    _Alignas(64) uint32_t capacity;
+    uint32_t mask;
+    uint16_t worker_index, shard_index;
+    uint8_t kind, flags, _pad0[2];
+    uint64_t epoch;
+    uint8_t reserved[104];
+} shard_lane_t;
+
+typedef struct {
+    _Alignas(64) uint32_t magic;
+    uint32_t layout_version, lane_count, slot_stride;
+    uint16_t worker_count, shard_count;
+    uint32_t ring_capacity, ring_mask;
+    uint16_t app_id, _reserved0;
+    uint64_t app_generation, lanes_offset, slots_offset, region_size, layout_hash;
+    uint8_t reserved[56];
+} shard_header_t;
+
 static const struct { const char *name; int64_t value; } checks[] = {
     TYPE(zlstack_event_t),
     FIELD(zlstack_event_t, event_type), FIELD(zlstack_event_t, listener_id_lo32),
@@ -67,6 +107,33 @@ static const struct { const char *name; int64_t value; } checks[] = {
     TYPE(zlstack_app_close_entry_t),
     FIELD(zlstack_app_close_entry_t, conn_id), FIELD(zlstack_app_close_entry_t, shard_id),
     FIELD(zlstack_app_close_entry_t, flags), FIELD(zlstack_app_close_entry_t, pad),
+    TYPE(shard_attach_req_t),
+    FIELD(shard_attach_req_t, requested_layout_version), FIELD(shard_attach_req_t, ring_capacity),
+    FIELD(shard_attach_req_t, flags), FIELD(shard_attach_req_t, reserved),
+    TYPE(shard_attach_resp_t),
+    FIELD(shard_attach_resp_t, status), FIELD(shard_attach_resp_t, worker_count),
+    FIELD(shard_attach_resp_t, shard_count), FIELD(shard_attach_resp_t, lane_count),
+    FIELD(shard_attach_resp_t, ring_capacity), FIELD(shard_attach_resp_t, slot_stride),
+    FIELD(shard_attach_resp_t, reserved0), FIELD(shard_attach_resp_t, region_size),
+    FIELD(shard_attach_resp_t, layout_hash), FIELD(shard_attach_resp_t, lanes_offset),
+    FIELD(shard_attach_resp_t, slots_offset), FIELD(shard_attach_resp_t, reserved1),
+    TYPE(shard_submit_t),
+    FIELD(shard_submit_t, conn_id), FIELD(shard_submit_t, submit_seq), FIELD(shard_submit_t, generation),
+    FIELD(shard_submit_t, buf_index), FIELD(shard_submit_t, buf_offset), FIELD(shard_submit_t, len),
+    FIELD(shard_submit_t, worker_index), FIELD(shard_submit_t, shard_index), FIELD(shard_submit_t, flags),
+    FIELD(shard_submit_t, kind), FIELD(shard_submit_t, _reserved0), FIELD(shard_submit_t, _reserved1),
+    TYPE(shard_lane_t),
+    FIELD(shard_lane_t, write_index), FIELD(shard_lane_t, read_index), FIELD(shard_lane_t, capacity),
+    FIELD(shard_lane_t, mask), FIELD(shard_lane_t, worker_index), FIELD(shard_lane_t, shard_index),
+    FIELD(shard_lane_t, kind), FIELD(shard_lane_t, flags), FIELD(shard_lane_t, _pad0),
+    FIELD(shard_lane_t, epoch), FIELD(shard_lane_t, reserved),
+    TYPE(shard_header_t),
+    FIELD(shard_header_t, magic), FIELD(shard_header_t, layout_version), FIELD(shard_header_t, lane_count),
+    FIELD(shard_header_t, slot_stride), FIELD(shard_header_t, worker_count), FIELD(shard_header_t, shard_count),
+    FIELD(shard_header_t, ring_capacity), FIELD(shard_header_t, ring_mask), FIELD(shard_header_t, app_id),
+    FIELD(shard_header_t, _reserved0), FIELD(shard_header_t, app_generation), FIELD(shard_header_t, lanes_offset),
+    FIELD(shard_header_t, slots_offset), FIELD(shard_header_t, region_size), FIELD(shard_header_t, layout_hash),
+    FIELD(shard_header_t, reserved),
     TYPE(zlstack_error_t), TYPE(zlstack_handle_t), TYPE(zlstack_listener_t),
     TYPE(zlstack_conn_t), TYPE(zlstack_udp_t), TYPE(zlstack_event_type_t),
     TYPE(zstack_shutdown_cb_t), TYPE(zstack_log_cb_t),
@@ -97,6 +164,9 @@ static const struct { const char *name; int64_t value; } checks[] = {
     VALUE(ZLSTACK_MAX_LEND_STACK_PER_QUEUE), VALUE(ZLSTACK_LIFECYCLE_RING_CAPACITY),
     VALUE(ZLSTACK_DEFAULT_UDP_SUB_RING_CAPACITY), VALUE(ZLSTACK_INVALID_CHUNK_U32),
     VALUE(ZLSTACK_ACCEPT_PAD_HEADER_SIZE), VALUE(ZLSTACK_INVALID_LEASE_ID),
+    VALUE(ZLSTACK_IPC_MSG_SHARD_DIRECT_ATTACH), VALUE(ZLSTACK_NEG_CAP_SHARD_DIRECT),
+    VALUE(ZLSTACK_DEFAULT_SHARD_DIRECT_LAYOUT_VERSION), VALUE(ZLSTACK_DEFAULT_SHARD_DIRECT_MAX_LANES),
+    VALUE(ZLSTACK_DEFAULT_SHARD_DIRECT_RING_CAPACITY), VALUE(ZLSTACK_DEFAULT_SHARD_DIRECT_SLOT_BYTES),
 };
 
 int main(void) {

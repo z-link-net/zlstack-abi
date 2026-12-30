@@ -11,6 +11,7 @@ const backend_desc = @import("backend_desc.zig");
 const tls_offload = @import("tls_offload.zig");
 const shm_control = @import("shm_control.zig");
 const shm_pool = @import("shm_pool.zig");
+const shard_direct = @import("shard_direct_shm.zig");
 
 const structs = .{
     event.Event,
@@ -27,6 +28,11 @@ const structs = .{
     tls_offload.TlsCryptoInfo,
     shm_control.AppAcceptEntry,
     shm_control.AppCloseEntry,
+    ipc.ShardDirectAttachReq,
+    ipc.ShardDirectAttachResp,
+    shard_direct.ShardDirectSubmitDesc,
+    shard_direct.ShardDirectLaneControl,
+    shard_direct.ShardDirectRegionHeader,
 };
 const primitives = .{
     c_int,                                     u64,                                                           u64, u64, u64, event.EventType,
@@ -94,6 +100,12 @@ const constants = .{
     @as(i64, shm_pool.INVALID_CHUNK_U32),
     @as(i64, @intCast(shm_control.AppControlShm.ACCEPT_PAD_HEADER_SIZE)),
     @as(i64, @intCast(lease.INVALID_LEASE_ID)),
+    @intFromEnum(ipc.IpcMsgType.shard_direct_attach),
+    ipc.NEG_CAP_SHARD_DIRECT,
+    shard_direct.LAYOUT_VERSION,
+    shard_direct.MAX_LANES,
+    shard_direct.DEFAULT_RING_CAPACITY,
+    shard_direct.SLOT_BYTES,
 };
 const count = blk: {
     var n: usize = constants.len + 2 * primitives.len;
