@@ -20,13 +20,15 @@
 偏移 0 ┌──────────────────────────┐
        │ ShmPoolHeader            │  magic "ZLSP"，append-only 扩展
        ├──────────────────────────┤  以下每个 region 起始 64 字节对齐
+       │ rx_sub_rings [ShmSubRing × shard_count]    │ Per-Shard RX 子环控制块
+       │ udp_rx_sub_rings [ShmSubRing × shard_count]│ Per-Shard UDP 子环控制块
        │ rx_ring   [ShmSlot × ring_capacity]        │ Daemon → App（数据 RX）
        │ tx_ring   [ShmSlot × ring_capacity]        │ App → Daemon（数据 TX）
        │ ref_counts [atomic u32 × buffer_count]     │ Buffer 引用计数
        │ free_stack [u32 × buffer_count]            │ 空闲 Buffer 栈
        │ lend_stack [u64 × max_lend_entries]        │ UMEM 借出 Treiber 栈 next 链
        │ close_ring  [ShmCloseSlot  × 65536]        │ 生命周期：关闭请求
-       │ udp_rx_ring [ShmUdpDesc × 65536×4]         │ UDP 专属 RX 描述符
+       │ udp_rx_ring [ShmUdpDesc × 65536×shard_count]│ UDP 专属 RX 描述符
        │ buffers     [buffer_count × buffer_size]   │ 定长数据槽位区
        │ control_shm [AppControlShm]                │ 无锁生命周期控制环（§5）
        └──────────────────────────┘ 总大小向上取 2 MB 大页对齐
@@ -36,7 +38,7 @@
 
 | 常量 | 值 | C 宏 |
 |------|-----|------|
-| `MAX_SHM_SHARDS` | 4 | `ZLSTACK_MAX_SHM_SHARDS` |
+| `MAX_SHM_SHARDS` | 16 | `ZLSTACK_MAX_SHM_SHARDS`（硬上限；实际池数量由 `header.shard_count` 决定，2 的幂） |
 | `MAX_AF_XDP_QUEUES` | 4 | `ZLSTACK_MAX_AF_XDP_QUEUES` |
 | `MAX_LEND_STACK_PER_QUEUE` | 16384 | `ZLSTACK_MAX_LEND_STACK_PER_QUEUE` |
 | `LIFECYCLE_RING_CAPACITY` | 65536 | `ZLSTACK_LIFECYCLE_RING_CAPACITY` |
@@ -49,15 +51,18 @@
 
 ### 布局指纹（fail-closed 的跨进程版本守卫）
 
-`ShmPoolHeader.layout_hash`（append-only 字段）由 `computeLayoutHash()` 计算：
-FNV-1a 64 位，折叠 `POOL_LAYOUT_VERSION`、全部几何常量、11 个关键类型的
-size/align **及每个字段的 offset**（F4：全量折叠而非抽样）。规则：
+`ShmPoolHeader.layout_hash`（append-only 字段）由 `computeLayoutHashForShards(shard_count)` 计算
+（`computeLayoutHash()` 保留为默认 4 shard 的兼容入口）：
+FNV-1a 64 位，折叠 `POOL_LAYOUT_VERSION`、`MAX_SHM_SHARDS`、实际 `shard_count`、全部几何常量、
+11 个关键类型的 size/align **及每个字段的 offset**（F4：全量折叠而非抽样）。规则：
 
 - creator 初始化时写入指纹；ABI `ShmPool` opener 对任何不匹配值（包括零）**拒绝映射**；
   zlcore 的 `mapRegisteredPool` 已调用 `validateMappedPool`，与 ABI opener 同一校验路径；
 - 任何影响共享内存布局的改动必须同步 bump `POOL_LAYOUT_VERSION`；
-- 当前基线（Header 4224B、`layout_hash = 7002059228566075174`、各字段 offset）由
+- 当前基线（`POOL_LAYOUT_VERSION = 7`、Header 3328B、默认 4 shard 的
+  `layout_hash = 10807942269617648500`、各字段 offset）由
   [src/shm_layout_test.zig](../../src/shm_layout_test.zig) 冻结；有意变更需同 PR 更新基线与迁移说明。
+- v7 追加 `app_sleep_slots[17]`（每项 64B cacheline，offset 2240..3328），既有字段 offset 不变。
 
 ## 2. ShmPoolHeader 字段分组
 
@@ -69,10 +74,10 @@ Header 为 `extern struct`，全部跨进程同步字段是 `std.atomic.Value` �
 | 身份 | `magic`("ZLSP") `version` `pool_size` `buffer_count` `buffer_size` | 池元信息 |
 | 主环游标 | `rx_write/read_index`、`tx_write/read_index`、`ring_capacity/mask` | 聚合 RX/TX 环 |
 | 分配器 | `alloc_lock`、`free_stack_top`、`alloc_lock_holder` | Buffer 分配自旋锁 + 持锁者身份（§6 崩溃救援） |
-| 唤醒优化 | `flags`（`SHM_FLAG_APP_SLEEPING/DAEMON_SLEEPING`）、`app_sleeping_count` | need_wakeup：仅当有 worker 睡眠时才写 eventfd |
+| 唤醒优化 | `flags`（`DAEMON_SLEEPING`/`APP_TX_PENDING`/`DAEMON_WAKE_AWARE`）、legacy `app_sleeping_count`、`app_sleep_slots[17]`（v7） | need_wakeup：v7 起 app 睡眠状态用每 worker 独占 cacheline 槽位，写侧无 flags/count RMW；旧 flags 睡眠位与计数保留 offset 但 deprecated |
 | UMEM 借出 | `lend_free_head`、`lend_chunk_base/count`、`umem_chunk_size`、`umem_size`、`lend_queues[4]`、`lend_queue_count` | 见 §3 |
 | 生命周期环 | `close_write/read_index`、`lifecycle_ring_capacity/mask` | 池内 close ring；accept 在 `AppControlShm`（§4） |
-| 分片子环 | `rx_sub_rings[4]`、`sub_ring_capacity/mask`、`udp_rx_sub_rings[4]`、`udp_sub_ring_capacity/mask` | Per-Shard SPSC 子环 |
+| 分片子环 | `shard_count`、`sub_ring_capacity/mask`、`udp_sub_ring_capacity/mask`；子环控制块为紧随头部的动态 region `rx_sub_rings[]` / `udp_rx_sub_rings[]` | Per-Shard SPSC 子环（v6 起消除固定 4 数组，支持 1..=16） |
 | TX 模式 | `lend_tx_mode` | Lend Arbiter 水位仲裁：`copy`（保守默认）/ `zero_copy`（§3.3） |
 | 统计暴露 | `session_lookup_hits/misses`、`session_inserts/evictions` | daemon 每秒快照，app 只读 |
 | 崩溃修复 | `layout_hash`、`tx_batch_claimant`、`close_batch_claimant` | 批量预留者 pid（§6） |

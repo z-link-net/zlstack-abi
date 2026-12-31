@@ -143,4 +143,3 @@ pub fn runQuietChild(comptime Child: anytype, path: []const u8) !void {
     try std.testing.expect(std.os.linux.W.IFEXITED(status));
     try std.testing.expectEqual(@as(u8, 0), std.os.linux.W.EXITSTATUS(status));
 }
-

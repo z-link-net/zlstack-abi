@@ -43,10 +43,10 @@ pub const backend_desc = @import("backend_desc.zig");
 pub const mgmt_proto = @import("mgmt_proto.zig");
 pub const lease = @import("lease.zig");
 /// 所有权表基础设施；当前没有 daemon 协商使用它。
-pub const udp_ownership = @import("udp_ownership.zig");
 pub const tls_offload = @import("tls_offload.zig");
 pub const net_addr = @import("net_addr.zig");
 pub const shm_control = @import("shm_control.zig");
+pub const shard_direct_shm = @import("shard_direct_shm.zig");
 pub const contract = @import("contract_generated.zig");
 
 // 阶段三新增：统一 IPv4/IPv6 双栈网络地址抽象
@@ -104,12 +104,12 @@ test "lib: lib re-exports all v1 types" {
     _ = @import("shm_pool.zig");
     _ = @import("ipc.zig");
     _ = @import("shm_udp_test.zig");
-    _ = udp_ownership;
     _ = @import("mgmt_proto.zig");
     _ = @import("backend_desc_test.zig");
     _ = @import("lease.zig");
     _ = @import("shm_control_test.zig");
     _ = shm_control;
+    _ = shard_direct_shm;
 }
 
 // ============================================================================

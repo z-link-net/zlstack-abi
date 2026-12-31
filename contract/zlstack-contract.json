@@ -6,7 +6,7 @@
       "minor": 1,
       "patch": 0
     },
-    "pool_layout": 5,
+    "pool_layout": 7,
     "mgmt": 1,
     "shm_control": 1,
     "shm_control_dynamic": 2,
@@ -36,6 +36,10 @@
       "text": "ZLSP",
       "value": "0x5A4C5350"
     },
+    "shard_direct": {
+      "text": "ZLSD",
+      "value": "0x5A4C5344"
+    },
     "stats_file": {
       "text": "ZLST",
       "value": "0x5A4C5354",
@@ -61,12 +65,11 @@
       "set_tls_crypto": 15,
       "get_dns_config": 16,
       "bind_udp_auto": 17,
-      "prepare_udp_ownership": 18,
-      "activate_udp_ownership": 19
+      "shard_direct_attach": 18
     },
     "accept_batch_max": 64,
     "close_batch_max": 32,
-    "max_record_bytes": 1024
+    "max_record_bytes": 4096
   },
   "capabilities": {
     "abi_bits": {
@@ -84,8 +87,9 @@
       "dynamic_ring": 0,
       "dns_config": 32,
       "udp_auto": 33,
-      "udp_ownership_prepare": 34,
-      "udp_ownership_activate": 35
+      "peer_passthrough_v2": 36,
+      "worker_rx_efd": 34,
+      "shard_direct": 35
     }
   },
   "errors": {
@@ -129,11 +133,15 @@
     "lend_chunks": 4096,
     "umem_chunk_size": 4096,
     "umem_headroom": 256,
-    "max_shm_shards": 4,
+    "max_shm_shards": 16,
     "max_af_xdp_queues": 4,
     "lifecycle_ring_capacity": 65536,
     "udp_sub_ring_capacity": 65536,
-    "max_lend_stack_per_queue": 16384
+    "max_lend_stack_per_queue": 16384,
+    "shard_direct_layout_version": 1,
+    "shard_direct_max_lanes": 64,
+    "shard_direct_ring_capacity": 256,
+    "shard_direct_slot_bytes": 128
   },
   "events": {
     "accept_ready": 1,

@@ -7,7 +7,7 @@
 | Axis | Value |
 |---|---|
 | ABI | 0.1.0 |
-| Pool layout | 5 |
+| Pool layout | 7 |
 | Management | 1 |
 | SHM control | 1 / dynamic 2 |
 | SHM pool header | 1 |
@@ -30,6 +30,7 @@
 | `shm_control` | `ZLSC` | `0x5A4C5343` |
 | `mgmt` | `ZLMG` | `0x5A4C4D47` |
 | `shm_pool` | `ZLSP` | `0x5A4C5350` |
+| `shard_direct` | `ZLSD` | `0x5A4C5344` |
 | `stats_file` | `ZLST` | `0x5A4C5354` |
 
 ## IPC messages
@@ -53,14 +54,13 @@
 | 15 | `set_tls_crypto` |
 | 16 | `get_dns_config` |
 | 17 | `bind_udp_auto` |
-| 18 | `prepare_udp_ownership` |
-| 19 | `activate_udp_ownership` |
+| 18 | `shard_direct_attach` |
 
 | Limit | Value |
 |---|---|
 | `accept_batch_max` | 64 |
 | `close_batch_max` | 32 |
-| `max_record_bytes` | 1024 |
+| `max_record_bytes` | 4096 |
 
 ## Capability bits
 
@@ -77,8 +77,9 @@
 | IPC | `dynamic_ring` | 0 |
 | IPC | `dns_config` | 32 |
 | IPC | `udp_auto` | 33 |
-| IPC | `udp_ownership_prepare` | 34 |
-| IPC | `udp_ownership_activate` | 35 |
+| IPC | `peer_passthrough_v2` | 36 |
+| IPC | `worker_rx_efd` | 34 |
+| IPC | `shard_direct` | 35 |
 
 ## Events
 
@@ -149,8 +150,12 @@
 | `lend_chunks` | 4096 |
 | `umem_chunk_size` | 4096 |
 | `umem_headroom` | 256 |
-| `max_shm_shards` | 4 |
+| `max_shm_shards` | 16 |
 | `max_af_xdp_queues` | 4 |
 | `lifecycle_ring_capacity` | 65536 |
 | `udp_sub_ring_capacity` | 65536 |
 | `max_lend_stack_per_queue` | 16384 |
+| `shard_direct_layout_version` | 1 |
+| `shard_direct_max_lanes` | 64 |
+| `shard_direct_ring_capacity` | 256 |
+| `shard_direct_slot_bytes` | 128 |
