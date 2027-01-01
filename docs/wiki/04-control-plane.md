@@ -181,7 +181,7 @@ FLAG_LENT=32 / FLAG_UDP=64`。`FLAG_LENT` 置位时 `buf_index` 语义变为
 
 ## 2. 管理/遥测协议（mgmt_proto）
 
-供 `zlstackd`（服务端）与 `zlstack-cli`（客户端）共享，保证 100% 二进制兼容。
+供 `zlstackd`（服务端）与 `zlstack-cli`（客户端）共享，保证二进制兼容（由契约生成与布局探针校验）。
 
 > **F9 契约边界**：这是 **Zig↔Zig 纯内部协议**，结构不在
 > [zstack_abi.h](../../include/zstack_abi.h) 中声明，因此**不纳入 C↔Zig 布局

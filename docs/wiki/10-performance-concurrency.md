@@ -40,7 +40,7 @@
 - **容量必须为 2 的幂**：`createOrOpenWithControlCapacity` 对非法容量返回
   `error.InvalidRingCapacity`；掩码 `capacity-1` 取代取模做环形回绕。
 - 池总大小按 **2 MB 大页**向上对齐（`alignForward(off, 2*1024*1024)`），
-  `calculateRequiredSize*` 与 creator/opener 映射指针严格同源，杜绝边界外映射。
+  `calculateRequiredSize*` 与 creator/opener 映射指针严格同源，避免边界外映射。
 
 ## 3. 无锁同步语义
 
@@ -54,7 +54,7 @@
 | Shard-Direct `app_tx_submit` / `app_result_release` | SPSC（按 `(worker, shard)` 坐标归属，无 CAS 抢占） | 写/读游标 `.release` / `.acquire` | 游标单调，槽位 `index & mask`；跨进程唤醒用 lane reserved 第 4 行 `wake_seq` + futex |
 
 双重归还防护（借出路径 O(1)）：`free_count ≤ chunk_count` 不变式 +
-「栈顶即待归还块 → 幂等丢弃」，杜绝自环节点导致的 pop 无限循环。
+「栈顶即待归还块 → 幂等丢弃」，避免自环节点导致的 pop 无限循环。
 
 ## 4. 唤醒与自旋开销控制
 

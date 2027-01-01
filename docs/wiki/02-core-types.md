@@ -53,7 +53,7 @@ bit 48-63 : shard index —— 0-65535
 | -99 | `UNKNOWN` | `ZLSTACK_ERROR_UNKNOWN` | 兜底，永不复用 |
 
 `Error.fromZigError(anyerror) Error` 是 Zig `anyerror` → ABI 错误码的**唯一映射入口**
-（未命中已知变体一律落到 `UNKNOWN`），杜绝平行错误枚举。
+（未命中已知变体一律落到 `UNKNOWN`），避免平行错误枚举。
 
 ## 3. Event — 64 字节事件结构
 

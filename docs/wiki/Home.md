@@ -32,11 +32,11 @@
 |------|------|-----------|
 | 零拷贝共享内存契约 | 定长槽位 UMEM 缓冲池、SPSC 无锁环形队列与租约生命周期；Shard-Direct 独立 region | [03 共享内存契约](03-shm-contract.md) |
 | 紧凑事件与句柄系统 | 64 位编码套接字句柄、高效紧凑事件收割结构 | [02 核心类型](02-core-types.md) |
-| 跨语言 C ABI 支持 | 标准 C 头文件，开箱即用 C/C++/Rust/Go/Python | [07 集成指南](07-integration.md) |
+| 跨语言 C ABI 支持 | 标准 C 头文件；提供 C/C++/Rust/Go/Python 绑定 | [07 集成指南](07-integration.md) |
 | 控制面 UDS 协议 | 注册/协商/绑定/连接 IPC 消息报文格式 | [04 控制面协议](04-control-plane.md) |
 | 双栈网络元数据 | IPv4/IPv6 统一地址表示，零内存分配转换 | [05 网络与卸载](05-net-tls-offload.md) |
 | Inline TLS 卸载 | 硬件线速 TLS 加解密契约（含国密 SM4-GCM、后量子 ML-KEM） | [05 §3](05-net-tls-offload.md#3-inline-tls-硬件卸载tls_offload) |
-| 布局防漂移体系 | 四层防线 + 八 stage CI 门禁，编译期到运行时全链路锁定 | [06 防漂移](06-drift-protection.md) |
+| 布局防漂移体系 | 四层防线 + 八 stage CI 门禁，编译期到运行时逐层校验锁定 | [06 防漂移](06-drift-protection.md) |
 | 合约单一真相源 | `contract/zlstack-contract.json` 生成 Zig/C/4 语言绑定常量，`--check` 防漂移 | [06 §4](06-drift-protection.md) |
 | 崩溃一致性 | 持锁死亡/批量 claim 崩溃/借出泄漏的自动回收机制 | [03 §6](03-shm-contract.md#6-崩溃一致性机制汇总) |
 
