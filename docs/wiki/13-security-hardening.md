@@ -87,7 +87,7 @@ Daemon: expectedRequestLen(msg_type) == len ? accept : reject
 
 - 每种 `IpcMsgType`（1-15）有**精确的期望载荷长度**；
 - 长度不匹配 → 拒绝处理（fail-closed），不降级为「尽力解析」；
-- `MAX_IPC_RECORD_BYTES = 1024`：单条控制记录上限，超长报文直接拒绝。
+- `MAX_IPC_RECORD_BYTES = 4096`：单条控制记录上限（含 `AcceptBatchResp` v2 2504 B），超长报文直接拒绝。
 
 ### 3.2 fd 传递安全
 
@@ -166,14 +166,22 @@ daemon (creator)                           app (opener)
 
 - 指纹折叠 `POOL_LAYOUT_VERSION`、全部几何常量、11 个关键类型的
   size/align 及每个字段 offset（F4 全量折叠）；
-- 上述判断适用于 ABI `ShmPool` opener；`zlcore` 独立 IPC 映射路径不使用该检查，
-  仍保留旧偏移分支。部署时必须同批升级并重建池（见 09 §3）。
+- 上述判断适用于 ABI `ShmPool` opener；`zlcore` 的 IPC 注册映射路径已改为调用
+  `ShmPool.validateMappedPool`，与 opener 使用同一 fail-closed 校验。部署时仍须
+  同批升级并重建池（见 09 §3）。
+- Shard-Direct region 使用独立布局版本与 `layout_hash`：daemon 在 `shard_direct_attach`
+  响应中返回几何/偏移/hash，客户端 mmap 后调用 `validateHeader` 并逐项比对响应，
+  不匹配即卸载关闭（fail-closed）；region 创建受 `MAX_LANES=64` 与 region 尺寸上限
+  （daemon 侧 64 MiB）约束。
 
 ### 6.2 能力位协商安全
 
 - 旧版 daemon/app 对未知能力位**必须忽略**（append-only 协商纪律）；
 - `NEG_CAP_DYNAMIC_RING` 与 `SHM_CAP_DYNAMIC_RING` 同一数值来源，
   经 `RegisterAppResp.negotiated_capabilities` 交换；
+- `NEG_CAP_SHARD_DIRECT`（bit35）必须由 `requested_abi_version >= 5` 请求；
+  未回置该位时新客户端不得发送 `shard_direct_attach`，当前 zlcore/zlstack 则直接
+  拒绝注册/初始化（旧数据面已移除）；
 - 未知位被忽略保证旧应用对新 daemon 安全（前向兼容）。
 
 ## 7. 依赖边界审计

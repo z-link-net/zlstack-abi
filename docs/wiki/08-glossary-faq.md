@@ -6,7 +6,7 @@
 |------|------|
 | **ABI 契约层** | 只定义跨进程/跨语言二进制布局与常量，不含运行时行为的库（本仓） |
 | **单一真相源 (SSOT)** | 每个公共类型只允许一处定义，下游仅可 type alias 或函数映射 |
-| **Handle** | 64 位编码句柄：`local(+1) | type bit | shard`，0 为 INVALID 哨兵 |
+| **Handle** | 64 位编码句柄：`local(+1) \| type bit \| shard`，0 为 INVALID 哨兵 |
 | **Lease / 租约** | 零拷贝缓冲区块的借用凭证，`LeaseId` 内嵌 generation 防槽位复用 ABA |
 | **UMEM chunk** | AF_XDP 用户内存池中的 4 KB 定长块；载荷前有 256 B headroom |
 | **借出 (Lending)** | daemon 把 UMEM chunk 直接借给 app 直写，TX 环只回 `FLAG_LENT` 描述符，实现零拷贝发包 |
@@ -104,7 +104,7 @@ A: 三层拦截：IPC 注册协商 `negotiated_abi_version`；SHM opener 校验
 v2 动态容量）分支寻址。设计目标是「启动即失败」而非静默错乱。
 
 **Q: 为什么 close 批量上限是 32、accept 是 64？**
-A: close 受 `MAX_IPC_RECORD_BYTES=1024` 载荷预算约束（264 B 留有裕量）；
+A: close 受 `MAX_IPC_RECORD_BYTES=4096` 载荷预算约束（264 B 远低于上限）；
 accept 受 SCM_RIGHTS 单条 cmsg fd 上限约束（64 连接 × 2 eventfd = 128 fd < ~253）。
 权衡记录见 [ipc.zig](../../src/ipc.zig) 注释与
 [04 §1.4](04-control-plane.md#14-批量与-fd-传递要点)。

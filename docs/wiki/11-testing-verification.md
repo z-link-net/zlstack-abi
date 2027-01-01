@@ -11,13 +11,14 @@
 | 层 | 目标/文件 | 触发命令 | 成功特征 |
 |----|-----------|----------|----------|
 | L2 Zig 单测 | `src/lib.zig`（及同目录 `*_test.zig`） | `zig build test` | 全部 test 通过 |
-| L2 漂移单测（Zig 侧） | `tests/drift_check.zig`（import `zlstack_abi`） | `zig build test` | 断言 reset=8 / 记录上限 1024 / ShmDescriptor flags |
-| L3 C↔Zig 布局探针 | `tests/abi_layout_probe.c` + `src/c_layout_oracle.zig` | `zig build test-abi-c` | `ABI_C_PROBE_PASS checks=168 pointer_bits=64` |
+| L2 漂移单测（Zig 侧） | `tests/drift_check.zig`（import `zlstack_abi`） | `zig build test` | 断言 reset=8 / 记录上限 4096 / ShmDescriptor flags |
+| L3 C↔Zig 布局探针 | `tests/abi_layout_probe.c` + `src/c_layout_oracle.zig` | `zig build test-abi-c` | `ABI_C_PROBE_PASS checks=258 pointer_bits=64`（2026-12-30 实测；含 Shard-Direct attach/region 结构） |
 | L3 元数据探针 | `tests/c_abi_metadata.c` | `zig build test-abi-c` | `P3 C ABI Metadata test passed` |
 | L3 漂移报告（C 侧） | `tests/drift_check.c` | `zig build test-abi-c` | 打印 size/offset 与 expected 对照 |
 | 负向夹具 ① | `abi_layout_negative`（`-DEXPECT_BAD_LAYOUT`） | `zig build test-abi-c` | **必须**退出码 1（`expectExitCode(1)`） |
 | 负向夹具 ② | `tests/check_missing_provider.py` | `zig build test-abi-c`（仅 native） | `ABI_MISSING_PROVIDER_REJECTED ...` |
-| L4 八 stage 门禁 | `scripts/ci_gate.sh` | `./scripts/ci_gate.sh` | 八 stage 全 PASS |
+| 注册兼容性夹具 | `tests/registration_compat.py` | 见脚本 usage / CI | 校验注册能力协商与 Shard-Direct attach + mmap 校验路径 |
+| L4 八 stage 门禁 | `scripts/ci_gate.sh` | `./scripts/ci_gate.sh` | 八 stage 全 PASS（0..7） |
 
 > `zig build test` **依赖** `test-abi-c`（[build.zig](../../build.zig) 末尾
 > `test_step.dependOn(c_probe_step)`），所以跑 `test` 就等价于「Zig 单测 + 全部 C 探针」。
@@ -108,7 +109,8 @@ A: 正常。独立 checkout 本仓（无 sibling）时矩阵校验降级 SKIP �
 只有 `--strict`（三方同父目录 CI job）才强制 provider 在场。
 
 **Q: 探针 `checks` 数字变了说明什么？**
-A: oracle 覆盖项变化。若你有意增删了受检常量/结构，需要同步更新 oracle 常量表；
+A: oracle 覆盖项变化（当前 2026-12-30 实测 `checks=258`）。若你有意增删了受检常量/结构，
+需要同步更新 oracle 常量表（含 Shard-Direct 的 attach/region 结构与常量）；
 若无意，说明布局被改动而遗漏同步——应视为漂移警报。
 
 **Q: 头文件自洽编译（stage 6）为何单独跑？**

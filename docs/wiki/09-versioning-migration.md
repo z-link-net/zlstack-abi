@@ -11,15 +11,17 @@
 与 [06 布局防漂移](06-drift-protection.md)（机制层）互补：06 讲**怎么被机器拦住**，
 本页讲**版本号该不该动、动了怎么迁移**。
 
-## 1. 三套彼此独立的版本轴
+## 1. 彼此独立的版本轴
 
-契约里同时存在三条**互不等价**的版本轴，改任何一条前必须先确认动的是哪一轴：
+契约里同时存在多条**互不等价**的版本轴，改任何一条前必须先确认动的是哪一轴：
 
 | 版本轴 | 当前位置 | 语义 | 何时 bump |
 |--------|----------|------|-----------|
 | **ABI semver** | `0.1.0`（三处同步：`metadata.zig`、`build.zig.zon`、C 头 `ZLSTACK_ABI_VERSION_*`） | 面向 C/SDK 用户的**符号契约**稳定性 | 见 §2 规则表 |
 | **SHM 池布局版本** | `POOL_LAYOUT_VERSION = 7`（`shm_pool_types.zig`，取自合约 `versions.pool_layout`） | daemon↔app **共享内存二进制布局**兼容性 | 任何影响池布局的字段/常量/对齐改动 |
+| **Shard-Direct region 布局版本** | `shard_direct_layout_version = 1`（`shard_direct_shm.LAYOUT_VERSION`，取自合约 `defaults`） | 独立 `ZLSD` region 的 header/lane/desc 布局与 `layout_hash` | 任何影响 `ShardDirectRegionHeader`/`LaneControl`/`SubmitDesc`/几何的改动 |
 | **控制环 ABI 版本** | `SHM_ABI_VERSION_1`（固定 32768）/ `SHM_ABI_VERSION_2`（动态 65536/131072）（`shm_control.zig`） | `AppControlShm` accept/close 环的**容量寻址模式** | 需要动态环容量时按能力位协商，非破坏式 |
+| **IPC 注册请求版本** | `requested_abi_version = 5`（`ABI_VERSION_REQUEST_SHARD_DIRECT`） | `register_app` 能力门控轴（`3`=PeerAddr v2、`4`=per-worker RX efd、`5`=Shard-Direct） | 新注册期能力协商；只增不改 |
 
 > 关键区分：**ABI semver 不变不代表 SHM 布局可随意改**。两个进程即使链接同一
 > `zstack_abi.h`，只要 `ShmPoolHeader` 布局不同就会静默错位——这正是
@@ -68,6 +70,12 @@ v6 → v7 断点（wake_hint 拆行，append-only）：`ShmPoolHeader` 既有字
 睡眠槽。旧 `flags` 睡眠位与 `app_sleeping_count` 字段保留 offset 但 deprecated。
 旧 v6 池必须在停机排空后删除并由 v7 同批构建重建。
 
+Shard-Direct region 与 App 池布局版本相互独立：它由 `shard_direct_attach` 以独立
+memfd 下发（见 [03 §10](03-shm-contract.md#10-shard-direct-独立数据面-region布局版本-1)），
+`shard_direct_layout_version = 1` 与自身 `layout_hash` 门控，不改变 App 池的
+`POOL_LAYOUT_VERSION` 或 `layout_hash`。切换 Shard-Direct 布局版本时需同批更新
+daemon 与 app/SDK，并让 app 重新 attach（旧 region 随旧进程退出回收）。
+
 `ShmPoolHeader.layout_hash` 是 FNV-1a 64 位指纹（offset basis `0xcbf29ce484222325`、
 prime `0x100000001b3`），由 `computeLayoutHash()` 折叠：`POOL_LAYOUT_VERSION`、
 全部跨进程几何常量、以及 **11 个关键类型的 size/align 及每个字段的 offset**（F4 全量折叠）：
@@ -88,12 +96,13 @@ AppControlShm  AppAcceptEntry  AppCloseEntry
    按部署的所有权规则备份并移除旧池，再以同批构建启动 daemon 创建新池，随后启动
    同批 app/SDK。确认握手、流量和资源回收后再恢复负载。回滚也需停止并排空，再由
    对应版本重建池；不要把不同版本进程接到同一池，也不要覆盖仍被使用的池。
-4. **路径差异**：当前 `zlcore` 的 IPC 映射代码仍按零指纹选择旧偏移，且该路径未
-   使用 `ShmPool` opener 的指纹检查；不能假定它会拒绝旧池或其他指纹不匹配。
-   在消除此差异并完成端到端验证前，不支持将它视为统一的跨进程 fail-closed 防线。
+4. **路径一致性**：`zlcore` 的注册映射路径 `mapRegisteredPool` 已调用
+   `ShmPool.validateMappedPool` 校验 magic/version/`layout_hash`/pool_size/ring 参数
+   与控制环头（见 [13 §6.1](13-security-hardening.md#61-layout_hash-防护链)），
+   与 ABI opener 同一 fail-closed 语义。
 
 > 指纹与探针的分工：探针（`test-abi-c`）在**编译/CI 时**裁决「本次构建内 Zig↔C 一致」；
-> `layout_hash` 由 ABI `ShmPool` opener 在运行时检查；`zlcore` 独立映射路径目前不执行此检查。
+> `layout_hash` 由 ABI `ShmPool.validateMappedPool` 在运行时检查，`zlcore` 注册映射路径同样调用该入口。
 
 ## 4. 控制环 ABI v1 → v2 的兼容演进（非破坏范例）
 
@@ -128,7 +137,7 @@ AppControlShm  AppAcceptEntry  AppCloseEntry
 
 改动契约后按下表逐项确认（与 [06 §7 检查清单](06-drift-protection.md#7-修改契约时的检查清单)配合使用）：
 
-- [ ] 判定动的是哪一版本轴（ABI semver / `POOL_LAYOUT_VERSION` / 控制环 ABI 版本）；
+- [ ] 判定动的是哪一版本轴（ABI semver / `POOL_LAYOUT_VERSION` / `shard_direct_layout_version` / 控制环 ABI 版本 / IPC 请求版本）；
 - [ ] 字段是否只落在 reserved 区或尾部追加（否则 MAJOR + 全链路同批发布）；
 - [ ] 枚举/错误码/消息类型是否有改值或复用（禁止；只增不改不复用）；
 - [ ] 同步更新：C 头声明与宏 ↔ `c_layout_oracle.zig` 常量表 ↔ comptime 断言 ↔ docstring；
@@ -138,7 +147,10 @@ AppControlShm  AppAcceptEntry  AppCloseEntry
   `python3 tools/contract/generate.py` 刷新 7 个生成产物（含 4 个语言绑定常量文件）；
 - [ ] 跨仓魔数（"ZLST"）若必须改动，需在 `../zlstack`、`../zlcore` 同步（硬编码字面量校验，见
   [04 §0](04-control-plane.md#0-魔数命名空间f7)）；
-- [ ] 发布说明标注 daemon / app / SDK 的版本配对与重建要求；不可依赖所有映射路径自动拒绝混配。
+- [ ] 发布说明标注 daemon / app / SDK 的版本配对与重建要求；混配由池/region 的
+  `layout_hash` 与能力位 fail-closed 拒绝。
+- [ ] 改动 Shard-Direct 布局 → bump `shard_direct_layout_version` 并刷新
+  `contract.defaults.shard_direct_*`，同步 `shard_direct_shm` 常量与探针锁定项。
 
 ## 7. 相关页面
 

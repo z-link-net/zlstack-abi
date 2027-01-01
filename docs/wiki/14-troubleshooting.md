@@ -180,8 +180,8 @@ embedded 的收发路径是 SHM 环本身。
 1. **检查 worker 配置**：`worker_idle_spin_count`（默认 16）和
    `worker_idle_sleep_min_us`（默认 100）是否被修改
    （已知这两个值的修改会导致严重性能回退，不应修改）；
-2. **检查 accept 水位/批量**：accept 水位 85%、批量 64 是最优配置，
-   修改会导致塌陷（已知 92% 水位 + 128 批量导致 29K→459 QPS）；
+2. **检查 accept 水位/批量**：accept 水位 85%、批量 64 是推荐配置（需按负载复测，并非全局最优），
+   修改可能导致性能下降（历史实测 92% 水位 + 128 批量导致 29K→459 QPS）；
 3. **检查 P0-FASTPATH 回收路径**：`shardReclaimSingleConn` 应保持同步回收，
    移除会导致 live 连接积压；
 4. **检查 close_conn 双重调用**：`close_conn.zig` 中 `!is_runtime_handle` 守卫
@@ -271,7 +271,7 @@ embedded 的收发路径是 SHM 环本身。
 
 ### 7.1 探针 `checks` 数字变化
 
-**症状**：`ABI_C_PROBE_PASS checks=168` 中的 168 变成其他数字。
+**症状**：`ABI_C_PROBE_PASS checks=258` 中的 258 变成其他数字。
 
 **诊断**：
 - 若有意增删了受检常量/结构 → 需同步更新 `c_layout_oracle.zig` 常量表；

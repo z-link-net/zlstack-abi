@@ -49,10 +49,11 @@ bit 48-63 : shard index —— 0-65535
 | -10 | `ADDR_IN_USE` | `ZLSTACK_ERROR_ADDR_IN_USE` | EADDRINUSE |
 | -11 | `CLOSED` | `ZLSTACK_ERROR_CLOSED` | EPIPE/已关闭 |
 | -12 | `BUFFER_TOO_SMALL` | `ZLSTACK_ERROR_BUFFER_TOO_SMALL` | ENOBUFS/EMSGSIZE |
+| -13 | `DNS_NOT_CONFIGURED` | `ZLSTACK_ERROR_DNS_NOT_CONFIGURED` | daemon 尚未配置 DNS 服务器 |
 | -99 | `UNKNOWN` | `ZLSTACK_ERROR_UNKNOWN` | 兜底，永不复用 |
 
 `Error.fromZigError(anyerror) Error` 是 Zig `anyerror` → ABI 错误码的**唯一映射入口**
-（未命中已知变体一律落到 `UNKNOWN`），杜绝平行错误枚举。
+（未命中已知变体一律落到 `UNKNOWN`），避免平行错误枚举。
 
 ## 3. Event — 64 字节事件结构
 
