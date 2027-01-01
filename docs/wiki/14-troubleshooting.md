@@ -271,7 +271,7 @@ embedded 的收发路径是 SHM 环本身。
 
 ### 7.1 探针 `checks` 数字变化
 
-**症状**：`ABI_C_PROBE_PASS checks=168` 中的 168 变成其他数字。
+**症状**：`ABI_C_PROBE_PASS checks=258` 中的 258 变成其他数字。
 
 **诊断**：
 - 若有意增删了受检常量/结构 → 需同步更新 `c_layout_oracle.zig` 常量表；

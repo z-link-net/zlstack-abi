@@ -4,7 +4,7 @@
 > [tests/](../../tests/)、[scripts/ci_gate.sh](../../scripts/ci_gate.sh)、
 > [.github/workflows/abi-ci.yml](../../.github/workflows/abi-ci.yml)。
 > 本页描述的事实核验于本机 Zig 0.16.0 全量 `zig build test`（通过，
-> 探针输出 `ABI_C_PROBE_PASS checks=168 pointer_bits=64`）。
+> 探针输出 `ABI_C_PROBE_PASS checks=258 pointer_bits=64`，2026-12-30 实测）。
 
 zlstack-abi 被 zlstack / zlcore / zlstack-sdk 三方以**二进制**方式消费，
 daemon 与 app 可能是不同时间、不同源码版本编译的两个进程。防漂移体系的目标：
@@ -16,7 +16,7 @@ daemon 与 app 可能是不同时间、不同源码版本编译的两个进程�
 |----|------|----------|------|
 | L1 编译期断言 | comptime `@sizeOf/@offsetOf/@alignOf` 断言集；C 头 `typedef char ..._size_check` | 编译本仓时 | 各 `src/*.zig` 尾部、`include/zstack_abi.h` |
 | L2 Zig 单测 | drift check 测试（布局、Handle bit pattern、错误码值） | `zig build test` | [lib.zig](../../src/lib.zig)、[tests/drift_check.zig](../../tests/drift_check.zig) |
-| L3 C↔Zig 探针 | oracle 与真实 C 消费程序逐值交叉比对（168 项） | `zig build test-abi-c` | [c_layout_oracle.zig](../../src/c_layout_oracle.zig) + [tests/abi_layout_probe.c](../../tests/abi_layout_probe.c) |
+| L3 C↔Zig 探针 | oracle 与真实 C 消费程序逐值交叉比对（258 项，含 Shard-Direct 结构布局与常量） | `zig build test-abi-c` | [c_layout_oracle.zig](../../src/c_layout_oracle.zig) + [tests/abi_layout_probe.c](../../tests/abi_layout_probe.c) |
 | L4 跨仓门禁 | 依赖边界审计、头文件自洽、provider 符号矩阵、布局指纹 | ci_gate.sh / GitHub CI / **进程启动时** | `scripts/`、`.github/workflows/`、`shm_pool.computeLayoutHash` |
 
 ## 2. L1/L2：编译期与 Zig 端断言
@@ -53,11 +53,11 @@ size/offset 报告供双侧 diff；`c_abi_metadata.c` 单独验证元数据入�
 ### 3.1 探针真实输出（本机 Zig 0.16.0）
 
 ```
-ABI_C_PROBE_PASS checks=168 pointer_bits=64
+ABI_C_PROBE_PASS checks=258 pointer_bits=64
 P3 C ABI Metadata test passed
 ```
 
-- `checks=168`：oracle 与真实 C 消费程序逐项交叉比对的项目数（每个跨语言结构的
+- `checks=258`：oracle 与真实 C 消费程序逐项交叉比对的项目数（每个跨语言结构的
   size/align/逐字段 offset + 错误码/事件/IPC/flag/能力位/SHM 几何常量）；
 - `pointer_bits=64`：指针宽度（影响含指针字段的 `Event`/`zlstack_buf_t` 等布局）；
 - **两项负向夹具**在 `zig build test` 中以 `expectExitCode(1)` 验证「门禁自身会红」：
@@ -89,7 +89,7 @@ P3 C ABI Metadata test passed
 | 1 | `git diff --check` | 静态差异（空白/冲突标记） |
 | 2 | `zig build test --summary all` | 全量单测 + L3 探针（test 依赖 test-abi-c） |
 | 3 | `zig build test-abi-c` | 独立重复裁决探针步骤 |
-| 4 | 依赖边界审计 | `src/` 禁止 `@import("zlstack"|"zlcore"|"zlink"|"zlquic"|"zlwebserver")`（非注释行）——ABI 层零反向依赖 |
+| 4 | 依赖边界审计 | `src/` 禁止 `@import("zlstack"\|"zlcore"\|"zlink"\|"zlquic"\|"zlwebserver")`（非注释行）——ABI 层零反向依赖 |
 | 5 | 头文件自洽编译 | `zig cc -std=c11 -Wall -Wextra -Werror` 单独 include `zstack_abi.h`，保证头文件无隐藏依赖、自身断言全部成立 |
 | 6 | Provider 符号矩阵 | `tests/check_provider_matrix.py`：头文件声明的每个 `zstack_*` 运行时 API 必须至少被一个 provider（`../zlstack/src/abi/zstack_exports.zig` 或 `../zlstack-sdk/src/client.zig`）导出；禁止残留 `zlstack_<verb>(` 声明；client-only 零拷贝 5 件套必须由 client provider 提供。sibling 缺失时 SKIP |
 

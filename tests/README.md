@@ -1,8 +1,11 @@
-CURRENT — Native C ABI contract probes
+CURRENT — Native C ABI contract probes (verified 2026-12-30: `ABI_C_PROBE_PASS checks=258 pointer_bits=64`)
 
 `zig build test` includes `test-abi-c`. The C consumer includes the installed
 public header, compares every public struct field offset plus type size and
 alignment with a Zig oracle, and checks public error/event/IPC/flag values.
+It also mirrors the Shard-Direct attach request/response and v1 region records
+(header, lane control, submit descriptor) with independent C11 views so their
+wire layout and contract constants stay locked to `src/shard_direct_shm.zig`.
 It links the production `libzlstack_abi.a` metadata provider and calls its
 version and capability entry points. The oracle is test-only and is not installed.
 

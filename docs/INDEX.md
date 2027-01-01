@@ -1,7 +1,7 @@
 # zlstack-abi Repo Wiki
 
 > 本 Wiki 基于当前源码逐文件调研生成（Zig 0.16.0，`zig build test` 全量通过，
-> C↔Zig 布局探针 `ABI_C_PROBE_PASS checks=168` 核对）。
+> C↔Zig 布局探针 `ABI_C_PROBE_PASS checks=258` 核对；2026-12-30）。
 > 所有布局/常量事实均可在文中链接的源码位置与测试中得到验证。
 
 zlstack-abi 是 Z-Link-Net 用户态网络栈的 **v1 ABI 契约层**：为 `zlstackd` 守护进程、
@@ -16,8 +16,8 @@ zlstack-abi 是 Z-Link-Net 用户态网络栈的 **v1 ABI 契约层**：为 `zls
 |---|------|------|----------|
 | 01 | [架构与设计原则](wiki/01-architecture.md) | 契约分层、单一真相源纪律、符号命名规范、禁止类型 | `src/lib.zig` |
 | 02 | [核心类型契约](wiki/02-core-types.md) | Handle / Error / Event / Config / Capability 布局与编码 | `src/handle.zig` 等 |
-| 03 | [共享内存契约](wiki/03-shm-contract.md) | SHM 池布局、环、UMEM 借出、生命周期控制环、租约 | `src/shm_pool.zig` 等 |
-| 04 | [控制面协议](wiki/04-control-plane.md) | IPC/UDS 消息协议、管理/遥测协议、魔数命名空间 | `src/ipc.zig`、`src/mgmt_proto.zig` |
+| 03 | [共享内存契约](wiki/03-shm-contract.md) | SHM 池布局（v7）、环、UMEM 借出、生命周期控制环、租约、Shard-Direct 独立 region | `src/shm_pool.zig`、`src/shard_direct_shm.zig` 等 |
+| 04 | [控制面协议](wiki/04-control-plane.md) | IPC/UDS 消息协议（1..18 含 Shard-Direct attach）、能力协商、管理/遥测协议、魔数命名空间 | `src/ipc.zig`、`src/mgmt_proto.zig` |
 | 05 | [网络地址与硬件卸载](wiki/05-net-tls-offload.md) | 双栈 SocketAddr、PacketDesc、Inline TLS 卸载契约 | `src/net_addr.zig` 等 |
 | 06 | [布局防漂移与 CI 门禁](wiki/06-drift-protection.md) | layout oracle、drift check、ci_gate.sh 八层门禁 | `src/c_layout_oracle.zig`、`tests/` |
 | 07 | [消费方集成指南](wiki/07-integration.md) | Zig 模块导入、C 静态库链接、provider 符号供给、Go/Rust FFI | `build.zig`、`include/` |
@@ -64,6 +64,11 @@ zlstack-abi 是 Z-Link-Net 用户态网络栈的 **v1 ABI 契约层**：为 `zls
 | `AppAcceptEntry` | 128 B | [shm_control.zig](../src/shm_control.zig) | `zlstack_app_accept_entry_t` |
 | `AppCloseEntry` | 32 B | [shm_control.zig](../src/shm_control.zig) | `zlstack_app_close_entry_t` |
 | `IpcHeader` | 8 B | [ipc.zig](../src/ipc.zig) | `zstack_ipc_header_t` |
+| `ShardDirectAttachReq` | 16 B | [ipc.zig](../src/ipc.zig) | 无 C typedef（probe 独立 C11 视图锁定） |
+| `ShardDirectAttachResp` | 64 B | [ipc.zig](../src/ipc.zig) | 无 C typedef（probe 独立 C11 视图锁定） |
+| `ShardDirectSubmitDesc` | 64 B | [shard_direct_shm.zig](../src/shard_direct_shm.zig) | 无 C typedef（probe 独立 C11 视图锁定） |
+| `ShardDirectLaneControl` | 256 B | [shard_direct_shm.zig](../src/shard_direct_shm.zig) | 无 C typedef（probe 独立 C11 视图锁定） |
+| `ShardDirectRegionHeader` | 128 B | [shard_direct_shm.zig](../src/shard_direct_shm.zig) | 无 C typedef（probe 独立 C11 视图锁定） |
 
 管理/遥测协议结构（`mgmt_proto.zig`）为 **Zig↔Zig 内部契约**，不在 C 头中声明，
 不参与 C↔Zig 布局 oracle（详见 [04 控制面协议](wiki/04-control-plane.md)）。

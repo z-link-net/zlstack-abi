@@ -18,6 +18,8 @@
 | `AppControlShm` | `accept_write_index` / `accept_read_index` / `accept_drop_count` / `close_write_index` / `close_read_index` / `close_drop_count` / `app_sleeping_count` / `daemon_sleeping_flags`（每个各占一行，offset 见 [03 §5.2](03-shm-contract.md#52-环头部与协商元数据)） |
 | `ShmSlot` | `sequence: atomic(u64) align(64)`（Disruptor 序列号） |
 | `lease.SlotMutex` | comptime 断言 `@sizeOf(SlotMutex) == 64`——每把分片锁独占一行 |
+| `ShardDirectLaneControl` | 256 B（4 行）：`write_index` offset 0、`read_index` offset 64、`capacity..epoch` offset 128、唤醒字（`wake_seq`/claimed）位于 reserved 第 4 行 offset 192 |
+| Shard-Direct slots | 描述符 64 B 置于 `SLOT_BYTES = 128` 槽位，相邻槽位相隔 2 行，降低批量提交/消费时的伪共享 |
 
 条目大小也按缓存行对齐：`AppAcceptEntry` = **128 B**（跨 2 行，批量 accept 顺序读友好），
 `AppCloseEntry` = **32 B**（一行容 2 条）。
@@ -32,6 +34,8 @@
 | `DEFAULT_UDP_SUB_RING_CAPACITY` | 65536 | UDP 专属 RX 子环 |
 | `MAX_AF_XDP_QUEUES` / `MAX_SHM_SHARDS` | 4 / 16（实际 `shard_count` 由池创建参数决定，2 的幂） | `MAX_AF_XDP_QUEUES` 是硬件队列数组维度；SHM 子环表按 `shard_count` 动态分配，`DEFAULT_SHM_SHARDS=4` 仅作旧 API 兼容默认 |
 | `MAX_LEND_STACK_PER_QUEUE` | 16384 | 每队列 UMEM 借出 Treiber 栈深度 |
+| `shard_direct.max_lanes` | 64 | Shard-Direct lane 总数上限（`worker_count * shard_count * 2`） |
+| `shard_direct.ring_capacity` | 256（最大 65536） | Shard-Direct 每 lane 环容量；2 的幂，slot 步长固定 128 B |
 
 - **容量必须为 2 的幂**：`createOrOpenWithControlCapacity` 对非法容量返回
   `error.InvalidRingCapacity`；掩码 `capacity-1` 取代取模做环形回绕。
@@ -47,6 +51,7 @@
 | `ShmSlot` 数据环 | Disruptor sequence | 序列号比对判定槽是否已发布 | 防覆盖 / 防误读未发布槽 |
 | TX/close 批量推环 | claim 协议（CAS 预留 N 槽 → 登记 `*_claimant = pid` → 逐槽发布 → 清零） | release/acquire | 中途崩溃遗留死槽由 `repair*Claimant` 裁剪定稿（[03 §6](03-shm-contract.md#6-崩溃一致性机制汇总)） |
 | `lease.SlotMutex` | 分片自旋锁 | 短临界区自旋 + 超阈值让出 CPU | 256 片 × 每片 256 槽；状态检查与写入同锁内完成（TOCTOU 修复） |
+| Shard-Direct `app_tx_submit` / `app_result_release` | SPSC（按 `(worker, shard)` 坐标归属，无 CAS 抢占） | 写/读游标 `.release` / `.acquire` | 游标单调，槽位 `index & mask`；跨进程唤醒用 lane reserved 第 4 行 `wake_seq` + futex |
 
 双重归还防护（借出路径 O(1)）：`free_count ≤ chunk_count` 不变式 +
 「栈顶即待归还块 → 幂等丢弃」，杜绝自环节点导致的 pop 无限循环。
@@ -59,6 +64,10 @@
   才写 eventfd，高吞吐常态下消除每轮唤醒 syscall。
 - **有界自旋**：push 路径用 `tryLockBounded(max_spins)`，超阈值返回 false
   转化为**背压**，避免生产者持锁崩溃时消费端热旋烧核。
+- **Shard-Direct futex 唤醒**：`shardWakeSeqPtr` 返回 lane reserved 第 4 cache line
+  （offset 192）的 `atomic(u32)`，作为 futex `WAIT`/`WAKE` 比较字；`shardWakeClaimedPtr`
+  （offset 196）仅为历史兼容位，**生产者不得依据 claimed 位跳过通知**（迟到认领会抑制
+  新周期唤醒）。唤醒字与 App 池 v7 睡眠槽/事件通知是两套独立机制。
 - **布局指纹零运行时成本**：`computeLayoutHash()` 是 `comptime` 求值，
   校验只是启动时一次整数比较，不进热路径。
 
@@ -67,13 +76,13 @@
 | 上限 | 值 | 约束来源 |
 |------|-----|----------|
 | `ACCEPT_BATCH_MAX` | 64 | 每连接附带 rx/tx 一对 eventfd，经 `SCM_RIGHTS`：64×2 = 128 fd < 单条 cmsg ~253 fd 上限（P0-3 由 16 提升） |
-| `CLOSE_BATCH_MAX` | 32 | 载荷 `4+4+32×8 = 264 B`，受 `MAX_IPC_RECORD_BYTES = 1024` 预算约束（留裕量） |
-| `MAX_IPC_RECORD_BYTES` | 1024 | 单条控制记录（`sizeof(IpcHeader)+len`）上限；fd 经带外传递不计入 |
+| `CLOSE_BATCH_MAX` | 32 | 载荷 `4+4+32×8 = 264 B`，远小于 `MAX_IPC_RECORD_BYTES = 4096` 预算 |
+| `MAX_IPC_RECORD_BYTES` | 4096 | 单条控制记录（`sizeof(IpcHeader)+len`）上限；为 `AcceptBatchResp` v2 的 2504 B 载荷扩容；fd 经带外传递不计入 |
 | `lease.MAX_LEASES` | 65536 | 进程内零拷贝租约表容量，`LeaseEntry` 严格 32 B |
 | UMEM chunk | 4 KB（载荷前 256 B headroom） | `addr = chunk << 12 + headroom`（[04 §1.4](04-control-plane.md#14-批量与-fd-传递要点)） |
 
 > 高频事件收割走 SHM 环，UDS 仅承担低频控制通知——把每系统调用往返摊薄到批量，
-> 是这些上限存在的核心理由（详见 [04 §1.5](04-control-plane.md#15-异步事件daemon--app)）。
+> 是这些上限存在的核心理由（详见 [04 §1.6](04-control-plane.md#16-异步事件daemon--app)）。
 
 ## 6. 容量速查（规划用）
 
@@ -85,6 +94,7 @@
 每队列借出栈深度         : 16384
 零拷贝租约表容量         : 65536（256 分片 × 256 槽）
 accept / close 单批      : 64 / 32
+Shard-Direct lane 上限   : 64（lane 控制块 256 B，槽步长 128 B，默认环 256）
 ```
 
 ## 7. 相关页面

@@ -36,15 +36,16 @@ zlstack-abi 是 Z-Link-Net 生态的 **v1 ABI 契约层**，处于「守护进�
 | [event.zig](../../src/event.zig) | 64 B 事件结构与事件类型 1-8 | [02 核心类型](02-core-types.md#3-event--64-字节事件结构) |
 | [config.zig](../../src/config.zig) | 56 B 运行时配置 | [02 核心类型](02-core-types.md#4-config--56-字节运行时配置) |
 | [metadata.zig](../../src/metadata.zig) | ABI 版本 + 能力位 + 3 个 C 入口点 | [02 核心类型](02-core-types.md#5-capability--能力位与元数据) |
-| [shm_pool.zig](../../src/shm_pool.zig) / [shm_pool_lend.zig](../../src/shm_pool_lend.zig) | 共享大页池布局、环、UMEM 借出 | [03 共享内存契约](03-shm-contract.md) |
+| [shm_pool.zig](../../src/shm_pool.zig) / [shm_pool_types.zig](../../src/shm_pool_types.zig) / [shm_pool_layout.zig](../../src/shm_pool_layout.zig) / [shm_pool_lend.zig](../../src/shm_pool_lend.zig) / [shm_pool_drain.zig](../../src/shm_pool_drain.zig) / [shm_pool_repair.zig](../../src/shm_pool_repair.zig) | 共享大页池布局（v7）、环、UMEM 借出、drain 与崩溃修复 | [03 共享内存契约](03-shm-contract.md) |
+| [shard_direct_shm.zig](../../src/shard_direct_shm.zig) | Shard-Direct 独立数据面 region（`ZLSD`，布局版本 1）：header / lane / 提交描述符与唤醒字指针 | [03 §10](03-shm-contract.md#10-shard-direct-独立数据面-region布局版本-1) · [04 §1.5](04-control-plane.md) |
 | [shm_control.zig](../../src/shm_control.zig) | 跨进程无锁生命周期控制环 | [03 共享内存契约](03-shm-contract.md#5-appcontrolshm--跨进程无锁控制环) |
 | [lease.zig](../../src/lease.zig) | 租约 ID 编码、ZlstackBuf、LeaseTracker | [03 共享内存契约](03-shm-contract.md#7-租约-lease) |
-| [ipc.zig](../../src/ipc.zig) | zlstackd UDS 控制面协议 | [04 控制面协议](04-control-plane.md#1-ipcuds-控制面协议) |
+| [ipc.zig](../../src/ipc.zig) | zlstackd UDS 控制面协议（消息 1..18、能力位、ShardDirectAttachReq/Resp） | [04 控制面协议](04-control-plane.md#1-ipcuds-控制面协议) |
 | [mgmt_proto.zig](../../src/mgmt_proto.zig) | 管理/遥测协议（Zig↔Zig） | [04 控制面协议](04-control-plane.md#2-管理遥测协议mgmt_proto) |
 | [net_addr.zig](../../src/net_addr.zig) | IPv4/IPv6 双栈地址 | [05 网络与卸载](05-net-tls-offload.md#1-双栈网络地址net_addr) |
 | [backend_desc.zig](../../src/backend_desc.zig) | 8 B 统一报文描述符 | [05 网络与卸载](05-net-tls-offload.md#2-统一报文描述符backend_desc) |
 | [tls_offload.zig](../../src/tls_offload.zig) | Inline TLS 硬件卸载契约 | [05 网络与卸载](05-net-tls-offload.md#3-inline-tls-硬件卸载tls_offload) |
-| [c_layout_oracle.zig](../../src/c_layout_oracle.zig) | C 消费方测试 oracle（不安装） | [06 防漂移](06-drift-protection.md) |
+| [c_layout_oracle.zig](../../src/c_layout_oracle.zig) | C 消费方测试 oracle（不安装，含 Shard-Direct 结构布局与常量） | [06 防漂移](06-drift-protection.md) |
 
 测试文件（`*_test.zig`）与源码同目录放置，由 `lib.zig` 的 comptime 块统一挂入测试构建。
 
@@ -87,8 +88,9 @@ zlstack-abi 是 Z-Link-Net 生态的 **v1 ABI 契约层**，处于「守护进�
    布局由 comptime `@sizeOf`/`@offsetOf` 断言与 C 端 `typedef char ..._size_check` 双端锁定。
 2. **任何扩展必须 append** —— 新字段只能追加到末尾（或使用 reserved 区），
    绝不中间插入；SHM header 的新字段一律「append-only ABI」。
-3. **枚举值永不复用** —— 错误码 `SUCCESS=0` 至 `BUFFER_TOO_SMALL=-12`，`UNKNOWN=-99`
-   为兜底且永久保留；deprecated 值继续占位。
+3. **枚举值永不复用** —— 错误码 `SUCCESS=0` 至 `DNS_NOT_CONFIGURED=-13`，`UNKNOWN=-99`
+   为兜底且永久保留；deprecated 值继续占位（历史例：UDP ownership 消息 18/19 退役后，
+   消息值 18 已被重新分配给 `shard_direct_attach`，19 保持空缺）。
 4. **函数签名一旦发布不允许 break** —— 签名变化 = major bump（详见
    [lifecycle/abi-lifecycle.md](../lifecycle/abi-lifecycle.md)）。
 

@@ -1,10 +1,12 @@
 # 03 · 共享内存契约
 
 > 真相源：[src/shm_pool.zig](../../src/shm_pool.zig)、
+> [src/shm_pool_types.zig](../../src/shm_pool_types.zig)、
 > [src/shm_pool_lend.zig](../../src/shm_pool_lend.zig)、
-> [src/shm_control.zig](../../src/shm_control.zig)、[src/lease.zig](../../src/lease.zig)。
+> [src/shm_control.zig](../../src/shm_control.zig)、[src/lease.zig](../../src/lease.zig)、
+> [src/shard_direct_shm.zig](../../src/shard_direct_shm.zig)。
 > 跨进程几何常量在 C 头中有对应 `ZLSTACK_*` 宏，由布局探针双端锁定（见
-> [06 防漂移](06-drift-protection.md)）。
+> [06 防漂移](06-drift-protection.md)；当前 `ABI_C_PROBE_PASS checks=258`）。
 
 本页描述 daemon（zlstackd）与 app（zlcore/应用运行时）之间基于**共享大页内存**
 （HugePage memfd）的数据面与生命周期面契约。
@@ -278,7 +280,8 @@ creator (daemon)                          opener (app)
 ```
 
 关键约束：ABI `ShmPool` opener 使用 `poolRegionOffsets()` 并拒绝零指纹；
-`zlcore` IPC 自行映射的路径仍保留旧偏移分支，迁移限制见 [09 §3](09-versioning-migration.md)。
+`zlcore` 的注册映射路径已改为调用 `ShmPool.validateMappedPool`，同样 fail-closed，
+迁移限制见 [09 §3](09-versioning-migration.md)。
 
 ## 9. 数据面报文生命周期走查（端到端）
 
@@ -323,7 +326,129 @@ Daemon: 零拷贝直接提交网卡（不 memcpy）
 > 拷贝 vs 直写由 daemon 依据水位发布 `lend_tx_mode`（`copy`/`zero_copy`，§3.3）；
 > 旧版 App 不感知该字段，行为等同 `copy`（版本守卫）。
 
-## 10. 相关页面
+## 10. Shard-Direct 独立数据面 region（布局版本 1）
+
+> 真相源：[src/shard_direct_shm.zig](../../src/shard_direct_shm.zig)、
+> [src/ipc.zig](../../src/ipc.zig)（`ShardDirectAttachReq/Resp`）。
+> 该 region 由 daemon 通过 `shard_direct_attach`（IPC 18，见 [04 §1.5](04-control-plane.md)）
+> 以 memfd 下发，**独立于 App SHM 池**：不占池内区域、不改变 `POOL_LAYOUT_VERSION = 7`
+> 与池 `layout_hash`，也不参与 `ShmPool.validateMappedPool` 校验。
+
+### 10.1 布局几何
+
+```text
+ShardDirectRegion
+├─ header            ShardDirectRegionHeader   128 B（offset 0）
+├─ lanes[lane_count] ShardDirectLaneControl    256 B each（offset = lanes_offset = 128）
+└─ slots[lane_count][ring_capacity]            SLOT_BYTES = 128 B each（offset = slots_offset）
+
+lane_index(worker, shard, kind) = (worker * shard_count + shard) * 2 + kind
+lane_count = worker_count * shard_count * 2     // 每对 (worker, shard) 两条 lane
+lanes_offset  = @sizeOf(ShardDirectRegionHeader) = 128
+lanes_bytes   = lane_count * 256
+slots_offset  = alignForward(lanes_offset + lanes_bytes, 64)
+slots_bytes   = lane_count * ring_capacity * 128
+region_size   = slots_offset + slots_bytes
+```
+
+| 常量 | 值 |
+|------|-----|
+| `SHARD_DIRECT_MAGIC` | `"ZLSD"`（`0x5A4C5344`，见 `contract.magic.shard_direct`） |
+| `LAYOUT_VERSION` | `1` |
+| `MAX_LANES` | `64`（`worker_count * shard_count * 2` 上限） |
+| `DEFAULT_RING_CAPACITY` | `256`（非 0 时必须为 2 的幂且 `<= 65536`） |
+| `SLOT_BYTES` | `128`（描述符 64 B + 64 B 槽位间隔） |
+| `MAX_RING_CAPACITY` | `65536`（`ring_capacity` 上限） |
+| 工作方/分片上限 | `worker_count`、`shard_count` 均在 `1..max_shm_shards`（默认 16，`contract.defaults`）且 `worker_count * shard_count * 2 <= MAX_LANES=64` |
+
+默认几何（`worker_count=4`、`shard_count=4`、`ring_capacity=256`，测试冻结）：
+
+| 字段 | 值 |
+|------|-----|
+| `lane_count` | 32 |
+| `lanes_offset` / `lanes_bytes` | 128 / 8192 |
+| `slots_offset` / `slots_bytes` | 8320 / 1048576 |
+| `region_size` | 1056896 |
+| `layout_hash` | `0x381c1698385bf6a0` |
+
+`layout_hash` 为 FNV-1a 64（offset basis `0xcbf29ce484222325`），按序折叠 `magic`、
+`LAYOUT_VERSION`、`worker_count`、`shard_count`、`ring_capacity`、`slot_stride`、`lane_count`、
+`lanes_offset`、`lanes_bytes`、`slots_offset`、`slots_bytes`、`total_size`（共 12 个字段；
+`ring_mask` 由容量推导，不单独参与）。`validateHeader` 逐项 fail-closed 校验并重算 hash。
+
+### 10.2 `ShardDirectRegionHeader`（128 B）
+
+| 偏移 | 字段 | 说明 |
+|------|------|------|
+| 0 | `magic: u32` | `"ZLSD"` |
+| 4 | `layout_version: u32` | `1` |
+| 8 | `lane_count: u32` | `worker_count * shard_count * 2` |
+| 12 | `slot_stride: u32` | `128` |
+| 16 / 18 | `worker_count: u16` / `shard_count: u16` | 几何 |
+| 20 / 24 | `ring_capacity: u32` / `ring_mask: u32` | 每 lane 环容量与掩码 |
+| 28 / 30 | `app_id: u16` / `reserved0: u16` | 归属 App |
+| 32 | `app_generation: u64` | 与 app 实例代际绑定 |
+| 40 / 48 | `lanes_offset: u64` / `slots_offset: u64` | 区域偏移 |
+| 56 | `region_size: u64` | 总字节数 |
+| 64 | `layout_hash: u64` | 布局指纹 |
+| 72 | `reserved[56]u8` | 保留（append-only） |
+
+### 10.3 `ShardDirectLaneControl`（256 B，每条 lane 4 条 cache line）
+
+| 偏移 | 字段 | 说明 |
+|------|------|------|
+| 0 | `write_index: atomic(u64)` align 64 | 生产者游标 |
+| 64 | `read_index: atomic(u64)` align 64 | 消费者游标 |
+| 128 / 132 | `capacity: u32` / `mask: u32` | 容量 / 掩码（2 的幂） |
+| 136 / 138 | `worker_index: u16` / `shard_index: u16` | lane 归属 |
+| 140 / 141 / 142 | `kind: u8`（`LaneKind`）/ `flags: u8` / `_pad[2]` | `app_tx_submit = 0`、`app_result_release = 1` |
+| 144 | `epoch: u64` | 写入 `app_generation` |
+| 152 | `reserved[104]u8` | 保留；第 4 条 cache line 起点 192 存放跨进程唤醒字（§10.5） |
+
+初始化时 `write_index`、`read_index` 均为 0，`epoch` 置 `app_generation`；游标单调递增，
+槽位为 `index & ring_mask`。
+
+### 10.4 `ShardDirectSubmitDesc`（64 B）与提交语义
+
+| 偏移 | 字段 | 说明 |
+|------|------|------|
+| 0 | `conn_id: u64` | 连接 ID |
+| 8 / 12 | `submit_seq: u32` / `generation: u32` | 提交序号 / 连接代际（防 ABA） |
+| 16 / 20 / 24 | `buf_index: u32` / `buf_offset: u32` / `len: u32` | 载荷引用 |
+| 28 / 30 | `worker_index: u16` / `shard_index: u16` | 提交方 |
+| 32 / 34 | `flags: u16` / `kind: u8`（`SubmitKind`） | `copy_tx = 0`、`lent_tx = 1` |
+| 35 | `reserved0: u8` | 保留 |
+| 36 | `reserved1[28]u8` | 保留；其中 `[0..8]` 约定为 LE u64 `enqueueNs`（0=未采样，观测用，不改布局/hash） |
+
+提交路径约定：生产者写 `slots[slot]` → release 发布 `write_index` → 在 lane 唤醒字执行
+futex `WAKE`；消费者 acquire 读取 `write_index` 后消费并推进 `read_index`。禁止 CAS 抢占槽位
+（SPSC 唯一生产/消费归属由 lane 坐标确定）。
+
+### 10.5 跨进程唤醒字与认领位
+
+`shardWakeSeqPtr(region, layout, shard_index)` 返回该 shard 对应 **worker-0** 的
+`app_tx_submit` lane（`lane_index = shard * 2 + app_tx_submit`）偏移 192 的 `atomic(u32)`
+（独占第 4 条 cache line，futex `WAIT`/`WAKE` 非 private 共享映射）；
+`shardWakeClaimedPtr` 返回同一 lane 偏移 196 的保留认领位（历史语义；当前生产路径不读写，
+仅测试覆盖）。`shard_index` 越界时两个指针函数返回 `null`。
+
+纪律：**生产者不得依据 claimed 位跳过通知**——独立布尔位无法区分睡眠周期，迟到的上一周期
+认领会抑制当前已阻塞 waiter 的唯一 `WAKE`；当前实现保留该布局字段但不再用它做通知准入。
+唤醒字 `wake_seq` 由每轮 `WAKE` 递增，消费者在 `WAIT` 前以 `wake_seq` 为比较值。
+
+> 该唤醒约定与 App 池 v7 的 `app_sleep_slots[17]` / per-worker RX eventfd 是两套独立机制：
+> Shard-Direct region 服务 app→daemon 的 TX 提交唤醒；池睡眠槽服务 daemon→app 的 RX 唤醒。
+
+### 10.6 消费方接线现状（核查于 2026-12-31）
+
+- 本仓只定义布局、常量与校验函数；region 的创建、fd 下发与映射在 `zlstack`/`zlcore`。
+- 当前 `zlstack` 注册流程强制要求 `requested_abi_version >= 5` 并回置 `NEG_CAP_SHARD_DIRECT`，
+  `shard_direct_attach` 已接入 daemon handler 与 zlcore `attachShardDirectIn`；
+  zlcore 在 `initRuntime` 中校验能力位并 attach/映射/`validateHeader`。
+- `zlstack/src/io/shard_direct_route.zig`（路由快照预实现）尚未接入生产数据路径；
+  app TX 消费与 RX pull-only 路径见 zldoc 04/05 与 zlstack Wiki。
+
+## 11. 相关页面
 
 - 控制环如何与 UDS 注册流程协同（能力协商、offset 交付）：
   [04 控制面协议](04-control-plane.md)
