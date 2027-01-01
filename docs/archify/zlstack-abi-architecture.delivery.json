@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "receiptId": "252df910-f4d2-4885-9357-229cd9d3295b",
+  "status": "current",
+  "command": "deliver",
+  "type": "architecture",
+  "input": "/root/work1/z-link-net/zlstack-abi/docs/archify/zlstack-abi-architecture.json",
+  "output": "/root/work1/z-link-net/zlstack-abi/docs/archify/zlstack-abi-architecture.html",
+  "specification": {
+    "sha256": "dfb8aa06425c66886f9d5323293a121663a0edb1b5203a4fbbe9ac5c61f31baa",
+    "bytes": 5410
+  },
+  "artifact": {
+    "sha256": "a5f332ac5428e95189046fa3b55efa4a9c684d95d11ccdf5cc486621643788cd",
+    "bytes": 1225325
+  }
+}

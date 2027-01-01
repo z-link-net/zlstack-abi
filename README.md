@@ -17,7 +17,7 @@ Z-Link-Net 用户态网络栈的 ABI 与共享内存契约库。定义 C ABI、S
 
 - `src/` 下 32 个 `.zig` 文件，共 8,854 行。
 - 顶层测试静态声明：`src/` 169 个命名 + 1 个匿名，`tests/drift_check.zig` 1 个命名；`zig build test` 依赖 `test-abi-c`。C↔Zig 布局探针实测 `ABI_C_PROBE_PASS checks=258 pointer_bits=64`（本次核查运行 `zig build test-abi-c`）。
-- 文档：`docs/INDEX.md`；`docs/wiki/` 15 页。
+- 文档：`docs/index.md`；`docs/wiki/` 15 页；架构图：[docs/archify/zlstack-abi-architecture.html](docs/archify/zlstack-abi-architecture.html)。
 
 ## 契约版本
 
@@ -104,6 +104,6 @@ zig build test-abi-c
 
 ## 文档与许可
 
-- 文档索引：[docs/INDEX.md](docs/INDEX.md)
+- 文档索引：[docs/index.md](docs/index.md)
 - Wiki 首页：[docs/wiki/Home.md](docs/wiki/Home.md)
 - 许可证：[Apache 2.0](LICENSE)

@@ -1,5 +1,7 @@
 # zlstack-abi Repo Wiki
 
+> 架构图：[archify/zlstack-abi-architecture.html](archify/zlstack-abi-architecture.html)
+
 > 本 Wiki 基于当前源码逐文件调研生成（Zig 0.16.0，`zig build test` 全量通过，
 > C↔Zig 布局探针 `ABI_C_PROBE_PASS checks=258` 核对；2026-12-30）。
 > 所有布局/常量事实均可在文中链接的源码位置与测试中得到验证。

@@ -1,0 +1,250 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "zlstack-abi 契约层架构",
+    "locale": "zh-CN",
+    "output": "docs/archify/zlstack-abi-architecture.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/z-link-net/zlstack-abi",
+      "provider": "github",
+      "revision": "b0991eb95841a8d266b02a73349c6011c9e13e6f"
+    },
+    "views": [
+      {
+        "id": "contracts",
+        "label": "契约模块",
+        "focus": [
+          "abi",
+          "core_types",
+          "shm",
+          "ipc",
+          "net"
+        ],
+        "note": "ABI 导出的契约域。"
+      },
+      {
+        "id": "callers",
+        "label": "调用方",
+        "focus": [
+          "daemon",
+          "sdk",
+          "consumers",
+          "abi"
+        ],
+        "note": "daemon / SDK / C 消费方接入。"
+      }
+    ]
+  },
+  "layout": {
+    "mode": "auto"
+  },
+  "components": [
+    {
+      "id": "daemon",
+      "type": "external",
+      "label": "zlstack / zlstackd",
+      "sublabel": "daemon 侧实现"
+    },
+    {
+      "id": "sdk",
+      "type": "external",
+      "label": "zlstack-sdk",
+      "sublabel": "client provider"
+    },
+    {
+      "id": "consumers",
+      "type": "external",
+      "label": "C / Go / Rust / Envoy",
+      "sublabel": "C ABI 消费方"
+    },
+    {
+      "id": "abi",
+      "type": "frontend",
+      "label": "zlstack-abi 契约层",
+      "sublabel": "src/lib.zig · include/zstack_abi.h",
+      "emphasis": true,
+      "sources": [
+        {
+          "path": "docs/wiki/01-architecture.md",
+          "line": 6
+        },
+        {
+          "path": "src/lib.zig",
+          "line": 31
+        }
+      ]
+    },
+    {
+      "id": "core_types",
+      "type": "backend",
+      "label": "核心类型",
+      "sublabel": "Handle · Error · Event · Config · Metadata",
+      "sources": [
+        {
+          "path": "docs/wiki/01-architecture.md",
+          "line": 29
+        }
+      ]
+    },
+    {
+      "id": "shm",
+      "type": "messagebus",
+      "label": "SHM 契约",
+      "sublabel": "pool v7 · control ring · lease · shard-direct",
+      "sources": [
+        {
+          "path": "docs/wiki/01-architecture.md",
+          "line": 29
+        }
+      ]
+    },
+    {
+      "id": "ipc",
+      "type": "backend",
+      "label": "控制面协议",
+      "sublabel": "ipc.zig · mgmt_proto.zig",
+      "sources": [
+        {
+          "path": "docs/wiki/01-architecture.md",
+          "line": 29
+        }
+      ]
+    },
+    {
+      "id": "net",
+      "type": "backend",
+      "label": "网络 / 卸载契约",
+      "sublabel": "net_addr · backend_desc · tls_offload",
+      "sources": [
+        {
+          "path": "docs/wiki/01-architecture.md",
+          "line": 29
+        }
+      ]
+    },
+    {
+      "id": "oracle",
+      "type": "security",
+      "label": "C Layout Oracle",
+      "sublabel": "布局防漂移",
+      "sources": [
+        {
+          "path": "docs/wiki/01-architecture.md",
+          "line": 29
+        }
+      ]
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "region",
+      "label": "zlstack-abi",
+      "wraps": [
+        "abi",
+        "core_types",
+        "shm",
+        "ipc",
+        "net",
+        "oracle"
+      ]
+    },
+    {
+      "kind": "region",
+      "label": "调用方",
+      "wraps": [
+        "daemon",
+        "sdk",
+        "consumers"
+      ]
+    }
+  ],
+  "connections": [
+    {
+      "id": "daemon-abi",
+      "from": "daemon",
+      "to": "abi",
+      "label": "导出 zstack_* 符号",
+      "variant": "emphasis"
+    },
+    {
+      "id": "sdk-abi",
+      "from": "sdk",
+      "to": "abi",
+      "label": "共享类型与句柄编码",
+      "variant": "emphasis"
+    },
+    {
+      "id": "consumers-abi",
+      "from": "consumers",
+      "to": "abi",
+      "label": "include/zstack_abi.h",
+      "variant": "default"
+    },
+    {
+      "id": "abi-core",
+      "from": "abi",
+      "to": "core_types",
+      "label": "类型 / 句柄 / 错误",
+      "variant": "default"
+    },
+    {
+      "id": "abi-shm",
+      "from": "abi",
+      "to": "shm",
+      "label": "SHM 布局与租约",
+      "variant": "default"
+    },
+    {
+      "id": "abi-ipc",
+      "from": "abi",
+      "to": "ipc",
+      "label": "控制面消息",
+      "variant": "default"
+    },
+    {
+      "id": "abi-net",
+      "from": "abi",
+      "to": "net",
+      "label": "地址 / 描述符 / 卸载",
+      "variant": "default"
+    },
+    {
+      "id": "oracle-shm",
+      "from": "oracle",
+      "to": "shm",
+      "label": "C 布局校验",
+      "variant": "default"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "公共边界",
+      "items": [
+        "处于 daemon、应用运行时与多语言 SDK 的公共边界",
+        "上游必须通过本仓共享类型与句柄编码",
+        "下游 C-FFI 通过 include/zstack_abi.h 包含契约"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "单一真相源",
+      "items": [
+        "Handle / Error / Event / Config / SHM 布局唯一归属本仓",
+        "禁止平行镜像类型",
+        "布局版本与 layout_hash 防止静默漂移"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "零依赖",
+      "items": [
+        "不 @import 任何运行时模块",
+        "可独立编译裁决",
+        "CI stage 4 依赖边界审计"
+      ]
+    }
+  ]
+}
